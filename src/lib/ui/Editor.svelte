@@ -319,9 +319,11 @@
   const compact = $derived(step !== 'full');
   /** Whether a phone draws the tool's key: the hand is a cursor's tool — two fingers move the sheet (owner, 2026-10-07). */
   const toolDrawn = (tool: string): boolean => (tool !== 'pipette' || editor.pipetteOffered) && !(tool === 'drag' && touch);
+  /** Arrangement filtered for the active layer kind (kept whole while arranging). */
+  const layerPanels = $derived(editor.arranging ? editor.panels : editor.activePanels);
   const cut = $derived(
     compact
-      ? phoneLayout(editor.panels, presetPanels(DEFAULT_PRESET), {
+      ? phoneLayout(layerPanels, presetPanels(DEFAULT_PRESET), {
           tools: phoneTools(editor.ux),
           tall,
           // «Отправить», «⋯» and the colour; lying down, undo and redo and the
@@ -356,17 +358,22 @@
   // keys too many it is (measured below), folded behind «Другие инструменты».
   let leftSpill = $state(0);
   let leftEl = $state<HTMLElement>();
-  const over = $derived(foldColumn(cut ?? oneRowTop(editor.panels, topCut, { tools: phoneTools(editor.ux) }), editor.panels, compact || editor.arranging ? 0 : leftSpill));
-  const panels = $derived(over?.panels ?? editor.panels);
+  const over = $derived(foldColumn(cut ?? oneRowTop(layerPanels, topCut, { tools: phoneTools(editor.ux) }), layerPanels, compact || editor.arranging ? 0 : leftSpill));
+  const panels = $derived(over?.panels ?? layerPanels);
   /** Where the «+» stands: after the tools, on a desk — a phone's too — outside arranging. toonop's phone has no shelf: every tool is in hand. */
   const addAt = $derived<PanelSlot | null>(compact || editor.arranging ? null : toolSlot(panels));
   /** The tools on the shelf, for the «+»: only tools (owner, 2026-10-16), and on a phone only those it draws. */
-  const shelfTools = $derived(editor.panels.hidden.filter((id) => toolOfItem(id) !== null && (!compact || toolDrawn(toolOfItem(id) ?? ''))));
+  const shelfTools = $derived(layerPanels.hidden.filter((id) => toolOfItem(id) !== null && (!compact || toolDrawn(toolOfItem(id) ?? ''))));
   // Another arrangement, another text size: both rows are measured anew.
-  const topKey = $derived(`${editor.panels.top.join()}|${rootFont}|${!!onPublish}`);
+  const topKey = $derived(`${layerPanels.top.join()}|${rootFont}|${!!onPublish}`);
+  const leftKey = $derived(layerPanels.left.join());
   $effect(() => {
     void topKey;
     untrack(() => (topNeed = [0, 0]));
+  });
+  $effect(() => {
+    void leftKey;
+    untrack(() => (leftSpill = 0));
   });
   $effect(() => {
     void panels.top;
@@ -2244,11 +2251,11 @@
     saveNow().then((ok) => (megaDraftSaved = ok && !storageBlocked));
   });
 
-  // The bucket's one warning, on its first pick of the session (owner,
-  // 2026-10-16: «один раз при выборе и одно»): it is experimental, and pours
-  // over the whole area of the colour pressed.
+  // The bucket's one warning, on its first pick of the session on a vector
+  // layer (owner, 2026-10-16: «один раз при выборе и одно»): raster layers use
+  // native pixel flood fill and need no experimental vector-fill warning.
   $effect(() => {
-    if (editor.tool !== 'bucket' || editor.fillWarned) {
+    if (editor.tool !== 'bucket' || editor.fillWarned || editor.activeLayerIsRaster) {
       return;
     }
     editor.fillWarned = true;

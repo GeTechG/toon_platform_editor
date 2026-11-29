@@ -9,7 +9,7 @@ import type { DraftState } from '../draft/store';
 import { keepRasterAsset, withRasterStorage } from '../draft/raster-store';
 import type { BlendMode, Cell, Frame, Layer, RasterCel, Stroke, ToonDocument } from '../format/types';
 import { cellHasInk, keyOf, resolveCell } from '../model/cells';
-import { paintRasterStroke } from '../render/raster-paint';
+import { isRasterStrokeTool, paintRasterPixels, paintRasterStroke, type RasterPaint } from '../render/raster-paint';
 import { cellSize } from './thumb-size';
 import { zoomBy } from './strip-window';
 import {
@@ -197,8 +197,11 @@ import {
   anyToolVisible,
   addPanelItem,
   hidePanelItem,
+  isRasterTool,
   movePanelItem,
   normalizePanels,
+  panelsForLayer,
+  switchToolForLayerKind,
   toolSpec,
   visibleTools,
   toolKeyList,
@@ -305,11 +308,28 @@ interface CellSnapshot {
   last?: Stroke;
 }
 
+export interface RasterFillTarget {
+  readonly layerIndex: number;
+  readonly frameIndex: number;
+  readonly cel: RasterCel | undefined;
+}
+
+export interface RasterFillJobPayload {
+  resolve: (locateTarget: () => RasterFillTarget | null) => Promise<{
+    pixels: Uint8ClampedArray;
+    width: number;
+    height: number;
+    changed: boolean;
+  } | null>;
+  preview?: HTMLCanvasElement | null;
+}
+
 interface RasterStrokeJob {
   row: Layer;
   frame: number;
   original: Cell;
-  stroke: ResolvedStroke;
+  stroke?: ResolvedStroke;
+  fill?: RasterFillJobPayload;
   invalidated?: true;
   result?: { frame: number; cell: Cell };
 }
@@ -528,6 +548,8 @@ export class EditorState {
   private rasterJobs = $state.raw<RasterStrokeJob[]>([]);
   private rasterWrites = Promise.resolve();
   private rasterRevisions = new WeakMap<Frame, Frame>();
+  private lastVectorTool: Tool = 'pencil';
+  private lastRasterTool: Tool | null = null;
   private timelineRevision = 0;
   /** A move undo or redo made: where the layer is now, for the panel to say (a fresh object each time). */
   layerMoved = $state.raw<{ layer: number } | null>(null);
@@ -675,13 +697,23 @@ export class EditorState {
     return anyToolVisible(this.panels);
   }
 
+  /** The panels adapted for the active layer kind (raster layers drop vector-only tools and surface the raster bucket). */
+  get activePanels(): PanelLayout {
+    void this.pluginsVersion;
+    return panelsForLayer(this.panels, this.activeLayerIsRaster);
+  }
+
   /**
-   * The tools this editor has right now: whatever the arrangement places. The
-   * preset only chose where it started — a key put back by hand is a tool the
-   * editor has, hotkeys included.
+   * The tools this editor has right now: whatever the arrangement places for
+   * the active layer kind. The preset only chose where it started — a key put
+   * back by hand is a tool the editor has, hotkeys included.
    */
   get availableTools(): Tool[] {
-    return this.noShelf ? toolOrder() : visibleTools(this.panels);
+    if (this.noShelf) {
+      const all = toolOrder();
+      return this.activeLayerIsRaster ? all.filter(isRasterTool) : all;
+    }
+    return visibleTools(this.activePanels);
   }
 
   /** A phone's own cut (toonop): it has no shelf and no arranger, every tool is in hand (owner, 2026-10-18). */
@@ -1409,14 +1441,37 @@ export class EditorState {
     return text !== null;
   }
 
+  /**
+   * Keeps the active tool valid and remembers the last tool per layer kind
+   * when moving between vector and raster layers.
+   */
+  private syncToolForLayerKind(wasRaster: boolean): void {
+    const next = switchToolForLayerKind(
+      wasRaster,
+      this.activeLayerIsRaster,
+      this.tool,
+      this.previousDrawingTool,
+      this.availableTools,
+      { lastVectorTool: this.lastVectorTool, lastRasterTool: this.lastRasterTool },
+    );
+    this.lastVectorTool = next.memory.lastVectorTool;
+    this.lastRasterTool = next.memory.lastRasterTool;
+    this.previousDrawingTool = next.previousDrawingTool;
+    if (next.tool !== this.tool) {
+      this.hold(next.tool);
+    }
+  }
+
   selectLayer(index: number): void {
     if (index >= 0 && index < this.doc.layers.length && this.leaveTransform()) {
+      const wasRaster = this.activeLayerIsRaster;
       if (!keepsSelection(this.selection, { frame: this.activeFrame, layer: index })) {
         // The block being played stays: collapsed by a press on a row, the
         // next preview ran the whole mult instead of the range picked.
         this.selection = { frames: this.playing ? this.selection.frames : [this.activeFrame], layers: [index] };
       }
       this.activeLayer = index;
+      this.syncToolForLayerKind(wasRaster);
     }
   }
 
@@ -1466,6 +1521,7 @@ export class EditorState {
     if (this.playing || this.doc.layers.length >= MAX_LAYERS || !this.leaveTransform()) {
       return;
     }
+    const wasRaster = this.activeLayerIsRaster;
     const at = newLayerIndex(this.activeLayer, this.ux.newLayerPosition, ctrlKey);
     // One undo step, as a new frame is (critique, 2026-10-18): Z takes it back.
     const before = this.takeStructure();
@@ -1478,6 +1534,7 @@ export class EditorState {
     // shifted: left alone, the lasso and H took the layer under the old number.
     this.collapseSelection();
     this.pushStructure(before);
+    this.syncToolForLayerKind(wasRaster);
   }
 
   /** What the panel calls a layer: its stored name, or its position. */
@@ -1504,6 +1561,7 @@ export class EditorState {
     }
     const removed = this.activeLayer;
     this.whenConfirmed(t('layer.delete_confirm', { name: this.layerLabel(removed) }), () => {
+      const wasRaster = this.activeLayerIsRaster;
       const before = this.takeStructure();
       this.#write((doc) => removeLayer(doc, removed));
       this.layerColors.splice(removed, 1);
@@ -1511,6 +1569,7 @@ export class EditorState {
       this.activeLayer = activeLayerAfterRemove(this.activeLayer, removed, this.doc.layers.length);
       this.collapseSelection();
       this.pushStructure(before);
+      this.syncToolForLayerKind(wasRaster);
     }, t('ask.delete'));
   }
 
@@ -1681,8 +1740,11 @@ export class EditorState {
   /** What a press means now: the defaults with the person's changes over them. */
   keymap = $derived(buildKeymap(this.commands, this.settings.keymap));
 
-  /** The pen and the mega-eraser answer only on the panel; other tools' keys ask selectTool. */
+  /** On raster layers, only raster-capable tools answer; otherwise the pen and mega-eraser answer only on the panel. */
   commandHere(id: string): boolean {
+    if (id.startsWith('tool:') && this.activeLayerIsRaster) {
+      return this.availableTools.includes(id.slice('tool:'.length));
+    }
     return id === toolCommand('feather') || id === toolCommand('mega-eraser')
       ? this.availableTools.includes(id.slice('tool:'.length))
       : true;
@@ -2010,6 +2072,7 @@ export class EditorState {
 
   /** Replaces the document (restored draft); not a user edit, so `touched` stays as is. */
   replaceDoc(doc: ToonDocument): void {
+    const wasRaster = this.activeLayerIsRaster;
     // A session open on the old drawing would be applied to this one.
     this.transform = null;
     this.doc = doc;
@@ -2019,6 +2082,8 @@ export class EditorState {
     this.resetView();
     this.activeFrame = 0;
     this.activeLayer = 0;
+    this.lastVectorTool = 'pencil';
+    this.lastRasterTool = null;
     this.playing = false;
     this.playbackFrame = 0;
     this.undone = [];
@@ -2027,6 +2092,7 @@ export class EditorState {
     this.copiedCells = null;
     this.copiedMarks = new Set();
     this.copiedPart = null;
+    this.syncToolForLayerKind(wasRaster);
   }
 
   selectFrame(index: number): void {
@@ -2874,6 +2940,7 @@ export class EditorState {
     // 14th audit); give the others one if anyone asks.
     const structure = this.restorableStructure;
     if (structure) {
+      const wasRaster = this.activeLayerIsRaster;
       this.edits = this.edits.slice(0, -1);
       this.#write((doc) => restoreStructure(doc, structure.snap));
       ({ layerColors: this.layerColors, layerLocks: this.layerLocks } = deskAfter(structure, this));
@@ -2891,6 +2958,7 @@ export class EditorState {
       if (structure.moved) {
         this.layerMoved = { layer: structure.moved.from };
       }
+      this.syncToolForLayerKind(wasRaster);
       this.touched = true;
       return;
     }
@@ -2979,6 +3047,7 @@ export class EditorState {
     if (this.playing || this.rasterJobs.length) return;
     const again = this.redoableStructure;
     if (again) {
+      const wasRaster = this.activeLayerIsRaster;
       const { edit } = again;
       const after = edit.redo!;
       this.redoStructure = null;
@@ -2992,6 +3061,7 @@ export class EditorState {
       if (edit.moved) {
         this.layerMoved = { layer: edit.moved.to };
       }
+      this.syncToolForLayerKind(wasRaster);
       this.touched = true;
       return;
     }
@@ -3048,7 +3118,7 @@ export class EditorState {
     }
     const row = this.doc.layers[layerIndex];
     if (row?.kind === 'raster') {
-      if (stroke.tool.kind === 'pencil' || stroke.tool.kind === 'eraser') {
+      if (isRasterStrokeTool(stroke.tool)) {
         this.queueRasterStroke(row, frame, stroke);
       }
       return;
@@ -3077,7 +3147,7 @@ export class EditorState {
 
   get pendingRasterStroke(): RasterStrokeJob | undefined {
     const row = this.doc.layers[this.activeLayer];
-    return this.rasterJobs.find((job) => job.row === row && this.rasterStrokeFrame(job) === this.activeFrame);
+    return this.rasterJobs.filter((job) => job.row === row && this.rasterStrokeFrame(job) === this.activeFrame).at(-1);
   }
 
   settleRasterStrokes(): Promise<void> {
@@ -3157,9 +3227,46 @@ export class EditorState {
     }).catch((err) => console.warn('timeline edit failed:', err));
   }
 
+  /**
+   * Reserves a raster flood-fill slot synchronously in the serialized raster
+   * queue at release time so consecutive fills on continuations and subsequent
+   * strokes execute in exact release order without overwriting newer edits.
+   */
+  commitRasterFill(
+    resolve: RasterFillJobPayload['resolve'],
+    layerIndex = this.activeLayer,
+    frame = this.activeFrame,
+    preview?: HTMLCanvasElement | null,
+  ): void {
+    const disposePreview = () => {
+      if (preview) {
+        preview.width = 0;
+        preview.height = 0;
+      }
+    };
+    if (this.playing || !this.mayEdit([layerIndex])) {
+      disposePreview();
+      return;
+    }
+    const row = this.doc.layers[layerIndex];
+    if (row?.kind !== 'raster') {
+      disposePreview();
+      return;
+    }
+    this.queueRasterJob(row, frame, { fill: { resolve, preview } });
+  }
+
   private queueRasterStroke(row: Layer, frame: number, stroke: ResolvedStroke): void {
+    this.queueRasterJob(row, frame, { stroke });
+  }
+
+  private queueRasterJob(
+    row: Layer,
+    frame: number,
+    payload: Pick<RasterStrokeJob, 'stroke' | 'fill'>,
+  ): void {
     const before = this.rasterJobs.filter((job) => job.row === row && this.rasterStrokeFrame(job) === frame).at(-1);
-    const job: RasterStrokeJob = { row, frame, stroke, original: row.frames[frame] };
+    const job: RasterStrokeJob = { row, frame, ...payload, original: row.frames[frame] };
     this.rasterJobs = [...this.rasterJobs, job];
     this.rasterWrites = this.rasterWrites.then(async () => {
       if (job.invalidated) return;
@@ -3170,7 +3277,30 @@ export class EditorState {
       const shown = resolveCell(row, at);
       job.result = { frame: at, cell: row.frames[at] };
       const { width, height } = this.doc;
-      const paint = await paintRasterStroke({ width, height }, shown.raster, stroke);
+      let paint: RasterPaint = { changed: false };
+      if (job.stroke) {
+        paint = await paintRasterStroke({ width, height }, shown.raster, job.stroke);
+      } else if (job.fill) {
+        const locateTarget = (): RasterFillTarget | null => {
+          if (job.invalidated) return null;
+          const liveLayer = this.doc.layers.indexOf(row);
+          if (liveLayer < 0) return null;
+          const liveFrame = this.rasterStrokeFrame(job);
+          if (liveFrame < 0) return null;
+          const liveBase = job.result?.cell;
+          if (liveBase !== undefined && row.frames[liveFrame] !== liveBase) return null;
+          const liveShown = resolveCell(row, liveFrame);
+          if (liveBase === null && liveShown !== shown) return null;
+          return { layerIndex: liveLayer, frameIndex: liveFrame, cel: liveShown.raster };
+        };
+        const output = await job.fill.resolve(locateTarget);
+        if (job.invalidated) return;
+        if (output?.changed) {
+          const current = locateTarget();
+          if (!current) return;
+          paint = await paintRasterPixels(output.pixels, output.width, output.height, current.cel);
+        }
+      }
       if (!paint.changed) return;
       const base = job.result.cell;
       await withRasterStorage(async () => {
@@ -3190,9 +3320,14 @@ export class EditorState {
         if (!durable) this.canvasHint = { text: t('canvas.raster_storage') };
       });
     }).catch((err) => {
-      console.warn('raster stroke could not be finished:', err);
+      console.warn('raster edit could not be finished:', err);
       this.canvasHint = { text: t('canvas.raster_unavailable') };
     }).finally(() => {
+      if (job.fill?.preview) {
+        job.fill.preview.width = 0;
+        job.fill.preview.height = 0;
+        job.fill.preview = null;
+      }
       this.rasterJobs = this.rasterJobs.filter((pending) => pending !== job);
     });
   }

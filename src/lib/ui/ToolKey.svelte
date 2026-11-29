@@ -41,7 +41,9 @@
   const title = $derived(
     tool === 'pipette' && 'EyeDropper' in globalThis && editor.settings.browserPipette
       ? t('tool.pipette.title_screen')
-      : spec?.title ?? '',
+      : tool === 'bucket' && editor.activeLayerIsRaster
+        ? t('tool.bucket.title_raster')
+        : spec?.title ?? '',
   );
 </script>
 

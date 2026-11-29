@@ -525,13 +525,121 @@ export function anyToolVisible(layout: PanelLayout): boolean {
 }
 
 /**
+ * Tools that work natively on raster layers: drawing/erasing brushes, raster
+ * flood fill, rasterized shapes/pixel, and canvas navigation/colour picking.
+ * Vector-only tools (mega-eraser, transform, lasso, magnet, distort, and
+ * gesture-only vector plugins) are excluded on raster layers.
+ */
+const RASTER_BUILTIN_TOOLS = new Set([
+  'pencil',
+  'eraser',
+  'feather',
+  'bucket',
+  'shapes',
+  'pixel',
+  'pipette',
+  'drag',
+]);
+
+/** Whether a tool works on a raster layer. */
+export function isRasterTool(tool: string): boolean {
+  if (RASTER_BUILTIN_TOOLS.has(tool)) {
+    return true;
+  }
+  const spec = toolSpec(tool);
+  return !!spec?.stroke && !spec.press;
+}
+
+/**
+ * The panel layout adapted for the active layer kind. Vector layers keep the
+ * layout as stored; raster layers hide vector-only tools from every panel and
+ * the shelf, and promote the raster bucket out of the shelf into the tool slot
+ * so flood fill is immediately at hand.
+ */
+export function panelsForLayer(layout: PanelLayout, raster: boolean): PanelLayout {
+  if (!raster) {
+    return layout;
+  }
+  const keep = (id: string): boolean => {
+    const tool = toolOfItem(id);
+    return tool === null || isRasterTool(tool);
+  };
+  const filtered: PanelLayout = {
+    left: layout.left.filter(keep),
+    right: layout.right.filter(keep),
+    top: layout.top.filter(keep),
+    rows: layout.rows.map((row) => row.filter(keep)).filter((row) => row.length > 0),
+    float: layout.float.filter(keep),
+    hidden: layout.hidden.filter(keep),
+  };
+  const bucketId = toolItem('bucket');
+  if (!filtered.hidden.includes(bucketId)) {
+    return filtered;
+  }
+  const slot = toolSlot(filtered) ?? toolSlot(layout) ?? 'left';
+  const items = itemsOf(filtered, slot);
+  const anchor = items.indexOf(toolItem('feather'));
+  const at = anchor >= 0
+    ? anchor + 1
+    : (() => {
+        const eraser = items.indexOf(toolItem('eraser'));
+        if (eraser >= 0) return eraser + 1;
+        let lastTool = 0;
+        items.forEach((id, i) => {
+          if (toolOfItem(id) !== null) lastTool = i + 1;
+        });
+        return lastTool;
+      })();
+  return movePanelItem(filtered, bucketId, slot, at);
+}
+
+export interface LayerToolMemory {
+  readonly lastVectorTool: string;
+  readonly lastRasterTool: string | null;
+}
+
+/**
+ * Resolves the active tool and updated per-layer-kind memory when moving
+ * between vector and raster layers.
+ */
+export function switchToolForLayerKind(
+  wasRaster: boolean,
+  nowRaster: boolean,
+  currentTool: string,
+  previousDrawingTool: string,
+  available: readonly string[],
+  memory: LayerToolMemory,
+): { tool: string; previousDrawingTool: string; memory: LayerToolMemory } {
+  if (wasRaster === nowRaster) {
+    return {
+      tool: currentTool !== 'pencil' && !available.includes(currentTool) ? 'pencil' : currentTool,
+      previousDrawingTool: available.includes(previousDrawingTool) ? previousDrawingTool : 'pencil',
+      memory,
+    };
+  }
+  const nextMemory: LayerToolMemory = {
+    lastVectorTool: !wasRaster && currentTool !== 'lasso' ? currentTool : memory.lastVectorTool,
+    lastRasterTool: wasRaster ? currentTool : memory.lastRasterTool,
+  };
+  const preferred = nowRaster
+    ? (nextMemory.lastRasterTool ?? (available.includes(currentTool) ? currentTool : 'pencil'))
+    : nextMemory.lastVectorTool;
+  return {
+    tool: available.includes(preferred) ? preferred : 'pencil',
+    previousDrawingTool: available.includes(previousDrawingTool) ? previousDrawingTool : 'pencil',
+    memory: nextMemory,
+  };
+}
+
+/**
  * The tools the editor actually has: every tool key the arrangement still
  * places. A preset chooses what that arrangement starts with (presets.ts) —
  * after that it is the panels' business, so a key put back by hand draws and
  * works, and one put away is gone from the hotkeys too.
  */
 export function visibleTools(layout: PanelLayout): string[] {
-  return toolOrder().filter((tool) => panelItemVisible(layout, toolItem(tool)));
+  const placed = new Set(allPlaced({ ...layout, hidden: [] }));
+  return toolOrder().filter((tool) => placed.has(toolItem(tool)));
 }
 
 /**

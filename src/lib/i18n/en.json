@@ -170,7 +170,8 @@
     },
     "bucket": {
       "label": "Fill",
-      "title": "Fill (N) — fills the area under its lines"
+      "title": "Fill (N) — fills the area under its lines",
+      "title_raster": "Fill (N) — fills an area with color; press and drag sideways to adjust threshold"
     },
     "shapes": {
       "label": "Shapes",
@@ -515,7 +516,7 @@
   },
   "canvas": {
     "hidden_layer": "Layer is hidden — click its eye to edit",
-    "raster_tools": "Draw on this raster layer with the brush or eraser.",
+    "raster_tools": "This tool works on vector layers only.",
     "raster_unavailable": "Couldn't process this raster drawing.",
     "raster_storage": "Couldn't save the raster drawing on this device. Download the project to keep it.",
     "raster_paste": "Paste raster drawings into raster layers. Use Replace to paste over another drawing.",
@@ -1161,6 +1162,8 @@
     "canvas": "On the whole canvas",
     "tolerance": "Color tolerance",
     "tolerance_number": "Color tolerance, %",
+    "tolerance_raster_hint": "How much a color can differ from the one under the tap; on a raster layer you can also press and drag left or right",
+    "threshold_hud": "Fill threshold: {{n}}%",
     "gap": "Gaps",
     "gap_number": "Gaps, px"
   },

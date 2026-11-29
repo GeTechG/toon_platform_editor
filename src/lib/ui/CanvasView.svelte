@@ -1,19 +1,19 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { toolSpec } from './panels';
+  import { isRasterTool, toolSpec } from './panels';
   import { pastDragThreshold } from './draggable';
   import { dismissedOnly } from './dismiss-press';
   import { PENCIL } from '../plugins';
-  import { toonopRules } from '../tools/brush';
   import type { EditorState, Tool } from './editor-state.svelte';
   import { BACKGROUND_COLOR, CANVAS_LOGICAL_WIDTH, FIXED_POINT_SCALE, ONION_BLEND_ALPHA } from '../format/constants';
-  import type { Cell, Frame, Layer } from '../format/types';
+  import type { Cell, Frame, Layer, RasterCel } from '../format/types';
   import { hasRasterLayers } from '../format/studio-document';
   import { resolveCell } from '../model/cells';
   import { stillStart } from '../model/stills';
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
   import { rasterImages, visibleRasterCells } from '../render/raster-images';
+  import { isRasterEraserTool, readRasterFillBuffers } from '../render/raster-paint';
   import {
     renderRawPolyline,
     renderResolvedPreview,
@@ -93,6 +93,14 @@
   import { shapeStroke } from '../tools/shapes';
   import { alongRuler, hitRuler, movedRuler, rulerAcross, turnedRuler, RULER_THICKNESS_PX, type Ruler, type RulerHit } from '../tools/ruler';
   import { colourDistance, distanceField, fillRegion, growRim, keyhole, lowestSeenSlot, oldFillsIn, pureOf, recolouredFill, smoothRing, traceRings } from '../tools/fill';
+  import { parseFillColor } from '../tools/raster-fill';
+  import {
+    RasterFillCoalescer,
+    RasterFillGestureController,
+    resolveQueuedRasterFill,
+    runRasterFillOffThread,
+    type RasterFillOutput,
+  } from '../tools/raster-fill-runner';
   import { applyMatrix, clampCoord } from '../model/geom';
   import { SIZE_TRACK, positionOfSize, sizeAtRail, sizeByKey, sizeFromDrag } from './size-scale';
   import { opacityOf, type LineToolDescriptor } from '../format/types';
@@ -331,6 +339,10 @@
     composer.dispose();
     glComposer?.dispose();
     glComposer = null;
+    if (rasterFillGesture) {
+      rasterFillGesture.controller.cancel();
+      disposeRasterFill(rasterFillGesture);
+    }
     try {
       glContext?.getExtension('WEBGL_lose_context')?.loseContext();
     } catch {
@@ -441,7 +453,6 @@
    * business — the canvas only asks for the rules.
    */
   function activeRules(): StrokeRules {
-    if (editor.activeLayerIsRaster) return toonopRules(editor.pluginBrush);
     return editor.brushRules;
   }
 
@@ -454,8 +465,7 @@
     // The opacity is the brush's, not the tool's: whichever tool builds the
     // descriptor, a brush that paints lays it down as faint as it is set.
     const width = brushWidthDoc(editor.brushSizeLogical);
-    if (editor.activeLayerIsRaster && editor.tool === 'eraser') return { kind: 'eraser', geometry: 'smooth', width };
-    const primitive = editor.activeLayerIsRaster ? PENCIL : toolSpec(editor.brushTool)?.stroke ?? PENCIL;
+    const primitive = toolSpec(editor.brushTool)?.stroke ?? PENCIL;
     return withOpacity(primitive.descriptor({
       ...editor.pluginBrush,
       width,
@@ -598,6 +608,36 @@
   let warmTimer: ReturnType<typeof setTimeout> | undefined;
   /** Scratch the bucket reads the active layer back from. */
   let fillEl: HTMLCanvasElement | null = null;
+  type RasterFillPrepared = {
+    readonly width: number;
+    readonly height: number;
+    readonly sampledCel: RasterCel | undefined;
+    readonly sampledLayers: readonly Layer[];
+    readonly commitPromise: Promise<RasterFillOutput | null> | null;
+  };
+  /** Actively held raster flood-fill gesture (detached immediately on pointerup). */
+  type RasterFillGesture = {
+    controller: RasterFillGestureController;
+    docOpens: number;
+    layer: Layer;
+    cell: CellMark;
+    ux: number;
+    uy: number;
+    fillGap: number;
+    wholeCanvas: boolean;
+    fillRgba: [number, number, number, number];
+    width: number;
+    height: number;
+    preview: HTMLCanvasElement | null;
+    dragged: boolean;
+    tolerance: number;
+    revision: number;
+    prepared: Promise<RasterFillPrepared | null>;
+    resolvePrepared: (value: RasterFillPrepared | null) => void;
+  };
+  let rasterFillGesture = $state.raw<RasterFillGesture | null>(null);
+  /** Horizontal drag distance (px) before raster fill enters threshold-adjust mode. */
+  const FILL_DRAG_SLOP = 8;
   /** The paper the bucket sees the colours on: BACKGROUND_COLOR. */
   const PAPER = [1, 3, 5].map((i) => parseInt(BACKGROUND_COLOR.slice(i, i + 2), 16));
   /** How many rings of a border's soft edge the fill reaches over. */
@@ -1295,17 +1335,46 @@
         },
       };
     }
+    if (rasterFillGesture && rasterFillGesture.preview && stillActive(rasterFillGesture.cell)) {
+      const gesture = rasterFillGesture;
+      const preview = gesture.preview!;
+      const { width, height } = gesture;
+      return {
+        id: nodeId(gesture.controller) * 10000 + gesture.revision,
+        erase: false,
+        replace: true,
+        paint: (target) => {
+          const k = viewport.scale * viewport.dpr;
+          target.setTransform(k, 0, 0, k, (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr);
+          target.drawImage(preview, 0, 0, width * FIXED_POINT_SCALE, height * FIXED_POINT_SCALE);
+        },
+      };
+    }
     const session = pointer.session;
     if (!session) {
       const pending = editor.pendingRasterStroke;
-      if (pending && !editor.playing) {
+      if (pending && !editor.playing && pending.stroke) {
         const { stroke } = pending;
         return {
           id: nodeId(pending),
-          erase: stroke.tool.kind === 'eraser',
+          erase: isRasterEraserTool(stroke.tool),
           paint: (target) => renderStrokesLayer({
             strokes: [{ points: stroke.points, pressure: stroke.pressure, tool_id: 0 }],
           }, [stroke.tool], target, viewport),
+        };
+      }
+      if (pending && !editor.playing && pending.fill?.preview) {
+        const preview = pending.fill.preview;
+        const { width, height } = preview;
+        return {
+          id: nodeId(pending),
+          erase: false,
+          replace: true,
+          paint: (target) => {
+            const k = viewport.scale * viewport.dpr;
+            target.setTransform(k, 0, 0, k, (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr);
+            target.drawImage(preview, 0, 0, width * FIXED_POINT_SCALE, height * FIXED_POINT_SCALE);
+          },
         };
       }
     }
@@ -1749,6 +1818,151 @@
     return picked;
   }
 
+  function disposeRasterFill(gesture: RasterFillGesture): void {
+    const active = rasterFillGesture?.controller === gesture.controller ? rasterFillGesture : gesture;
+    if (active.preview) {
+      active.preview.width = 0;
+      active.preview.height = 0;
+      active.preview = null;
+    }
+    if (rasterFillGesture?.controller === gesture.controller) {
+      rasterFillGesture = null;
+    }
+    if (gesturePointerId === gesture.controller.pointerId) {
+      gesturePointerId = -1;
+    }
+    gesture.resolvePrepared(null);
+  }
+
+  /**
+   * Pixel-level raster flood fill at native 1:1 sheet resolution (Procreate
+   * Dreams style): captures the gesture immediately before any async stroke
+   * settle or native bitmap decode, computes threshold updates off-thread with
+   * coalescing, detaches from pointer routing immediately on release, and
+   * reserves its slot in the raster write queue synchronously at release time.
+   */
+  function startRasterFill(
+    [ux, uy]: [number, number],
+    fillSwatch: boolean,
+    pressEvent: { pointerId: number; clientX: number; clientY: number },
+  ): void {
+    const row = editor.doc.layers[editor.activeLayer];
+    if (!row || row.kind !== 'raster') {
+      return;
+    }
+    if (rasterFillGesture) {
+      rasterFillGesture.controller.cancel();
+      disposeRasterFill(rasterFillGesture);
+    }
+
+    // Capture the queue tail BEFORE this fill can ever reserve its own job so
+    // awaiting priorWrites never deadlocks when released during preparation.
+    const priorWrites = editor.settleRasterStrokes();
+    const baseTolerance = editor.settings.fillTolerance;
+    const fillGap = editor.settings.fillGap;
+    const wholeCanvas = editor.settings.fillSource === 'canvas';
+    const colour = fillSwatch ? editor.fillColor : editor.brushColor;
+    const fillRgba = parseFillColor(colour);
+
+    const controller = new RasterFillGestureController(
+      pressEvent.pointerId,
+      pressEvent.clientX,
+      baseTolerance,
+      FILL_DRAG_SLOP,
+    );
+    let resolvePrepared!: (value: RasterFillPrepared | null) => void;
+    const prepared = new Promise<RasterFillPrepared | null>((resolve) => { resolvePrepared = resolve; });
+    const gesture: RasterFillGesture = {
+      controller,
+      docOpens: editor.docOpens,
+      layer: row,
+      cell: markActive(),
+      ux,
+      uy,
+      fillGap,
+      wholeCanvas,
+      fillRgba,
+      width: 0,
+      height: 0,
+      preview: null,
+      dragged: false,
+      tolerance: baseTolerance,
+      revision: 0,
+      prepared,
+      resolvePrepared,
+    };
+    rasterFillGesture = gesture;
+    capturePointer(pressEvent.pointerId);
+    gesturePointerId = pressEvent.pointerId;
+
+    void (async () => {
+      try {
+        await priorWrites;
+        if (destroyed || controller.cancelled || editor.docOpens !== gesture.docOpens) {
+          disposeRasterFill(gesture);
+          return;
+        }
+        const layerIdx = editor.doc.layers.indexOf(gesture.layer);
+        const frameIdx = frameOfMark(layerIdx, gesture.cell);
+        if (layerIdx < 0 || frameIdx < 0 || !editor.mayEdit([layerIdx])) {
+          controller.cancel();
+          disposeRasterFill(gesture);
+          return;
+        }
+        const sampledLayers = [...editor.doc.layers];
+        const buffers = await readRasterFillBuffers(editor.doc, layerIdx, frameIdx, wholeCanvas);
+        if (destroyed || controller.cancelled || editor.docOpens !== gesture.docOpens || !buffers) {
+          controller.cancel();
+          disposeRasterFill(gesture);
+          return;
+        }
+        const sampledCel = buffers.targetCel;
+
+        const { width: w, height: h, source, target } = buffers;
+        gesture.width = w;
+        gesture.height = h;
+        if (rasterFillGesture?.controller === controller) {
+          rasterFillGesture = { ...rasterFillGesture, width: w, height: h };
+        }
+        const seedX = Math.min(w - 1, Math.max(0, Math.floor(ux / FIXED_POINT_SCALE)));
+        const seedY = Math.min(h - 1, Math.max(0, Math.floor(uy / FIXED_POINT_SCALE)));
+
+        const coalescer = new RasterFillCoalescer(
+          { width: w, height: h, seedX, seedY, gap: fillGap, source, target, fillRgba },
+          (output) => {
+            if (destroyed || controller.cancelled || rasterFillGesture?.controller !== controller) {
+              return;
+            }
+            const preview = buffer(rasterFillGesture.preview, w, h);
+            preview.getContext('2d')?.putImageData(
+              new ImageData(new Uint8ClampedArray(output.pixels), w, h),
+              0,
+              0,
+            );
+            gesture.preview = preview;
+            rasterFillGesture = {
+              ...rasterFillGesture,
+              width: w,
+              height: h,
+              preview,
+              revision: rasterFillGesture.revision + 1,
+            };
+            scheduleDraw();
+          },
+        );
+
+        const commitPromise = controller.attach(coalescer);
+        resolvePrepared({ width: w, height: h, sampledCel, sampledLayers, commitPromise });
+      } catch (err) {
+        console.warn('raster fill failed:', err);
+        editor.canvasHint = { text: t('canvas.raster_unavailable') };
+        controller.cancel();
+        disposeRasterFill(gesture);
+        scheduleDraw();
+      }
+    })();
+  }
+
   /**
    * The bucket's press: the colour seen under it — on the active cell or, by the
    * bucket's box, on every visible one, paper under them — and the whole
@@ -2053,6 +2267,10 @@
     grab = null;
     megaGesture = null;
     shapeGesture = null;
+    if (rasterFillGesture) {
+      rasterFillGesture.controller.cancel();
+      disposeRasterFill(rasterFillGesture);
+    }
     // A ruler let go of by a lost capture stays where the hand left it.
     if (rulerGrab && rulerLive) editor.placeRuler(rulerLive);
     rulerGrab = null;
@@ -2489,7 +2707,7 @@
       playing: editor.playing,
       transform: editor.transform !== null,
       tool: editor.tool,
-      ownGesture: !!toolSpec(editor.tool)?.press,
+      ownGesture: !!toolSpec(editor.tool)?.press || (editor.activeLayerIsRaster && editor.tool === 'bucket'),
       onSheet: e.pointerType === 'touch' && !offSheet(e),
       penBusy: editor.penSeen && penBusy(),
     })) {
@@ -2518,7 +2736,7 @@
     if (editor.playing || !e.isPrimary || pointer.session) {
       return;
     }
-    if (editor.activeLayerIsRaster && !['pencil', 'eraser', 'pipette', 'drag'].includes(editor.tool)) {
+    if (editor.activeLayerIsRaster && !isRasterTool(editor.tool)) {
       editor.canvasHint = { text: t('canvas.raster_tools') };
       return;
     }
@@ -2635,7 +2853,15 @@
     if (editor.tool === 'bucket') {
       // The table beside the sheet is nobody's area.
       if (!offSheet(e) && editor.mayEdit()) {
-        pour(toDocUnits(e), e.button === 2);
+        if (editor.activeLayerIsRaster) {
+          startRasterFill(toDocUnits(e), e.button === 2, {
+            pointerId: e.pointerId,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          });
+        } else {
+          pour(toDocUnits(e), e.button === 2);
+        }
       }
       return;
     }
@@ -2708,7 +2934,7 @@
     // gesture here, or the stroke follows the hover and refuses the next press.
     // A finger has no hover — its moves are always pressed.
     if (e.pointerType !== 'touch' && e.buttons === 0
-      && (pointer.session || grab || megaGesture || shapeGesture || rulerGrab || loopGesture || pluginGrab || magnetHeld || panning || sizing)) {
+      && (pointer.session || grab || megaGesture || shapeGesture || (rasterFillGesture && !rasterFillGesture.controller.released) || rulerGrab || loopGesture || pluginGrab || magnetHeld || panning || sizing)) {
       // Firefox on Windows sends a Wacom pen's light line one move with no
       // buttons while the tip stays down: the line goes on. Whether the pen
       // really left is told by its next press (onPointerDown).
@@ -2789,6 +3015,16 @@
     if (e.buttons === 0 && !pointer.session) {
       const part = editor.tool !== 'drag' ? rulerHitAt(e, rect)?.part ?? null : null;
       if (part !== rulerHover) rulerHover = part;
+    }
+    if (rasterFillGesture && e.pointerId === rasterFillGesture.controller.pointerId) {
+      if (rasterFillGesture.controller.move(e.clientX)) {
+        rasterFillGesture = {
+          ...rasterFillGesture,
+          dragged: rasterFillGesture.controller.dragged,
+          tolerance: rasterFillGesture.controller.tolerance,
+        };
+      }
+      return;
     }
     if (shapeGesture && e.pointerId === shapeGesture.pointerId) {
       shapeGesture = { ...shapeGesture, b: toDocUnits(e, rect), square: e.shiftKey, fromCentre: e.altKey };
@@ -2972,6 +3208,87 @@
       rulerGrab = null;
       rulerLive = null;
       gesturePointerId = -1;
+      return;
+    }
+    if (rasterFillGesture && e.pointerId === rasterFillGesture.controller.pointerId) {
+      const current = rasterFillGesture;
+      const preview = current.preview;
+      current.preview = null;
+      // Detach immediately so subsequent strokes on the same pointer are never intercepted.
+      rasterFillGesture = null;
+      gesturePointerId = -1;
+      const dismissed = onlyDismissed(e);
+      if (dismissed) {
+        current.controller.cancel();
+        current.resolvePrepared(null);
+        if (preview) {
+          preview.width = 0;
+          preview.height = 0;
+        }
+        scheduleDraw();
+        return;
+      }
+      const directCommit = current.controller.release(false);
+      if (current.controller.dragged && current.controller.tolerance !== editor.settings.fillTolerance) {
+        editor.setSetting('fillTolerance', current.controller.tolerance);
+      }
+      const layerIdx = editor.doc.layers.indexOf(current.layer);
+      const frameIdx = frameOfMark(layerIdx, current.cell);
+      if (layerIdx < 0 || frameIdx < 0) {
+        current.controller.cancel();
+        if (preview) {
+          preview.width = 0;
+          preview.height = 0;
+        }
+        scheduleDraw();
+        return;
+      }
+      // Reserve queue position synchronously at release time so rapid clicks on
+      // continuations and later strokes serialize in exact release order.
+      editor.commitRasterFill(async (locateTarget) => {
+        if (destroyed || current.controller.cancelled || editor.docOpens !== current.docOpens) {
+          return null;
+        }
+        const ready = await current.prepared;
+        if (!ready || destroyed || current.controller.cancelled || editor.docOpens !== current.docOpens) {
+          return null;
+        }
+        const commitPromise = directCommit ?? ready.commitPromise ?? null;
+        const output = commitPromise ? await commitPromise : null;
+        const precomputed = output
+          ? { pixels: output.pixels, width: ready.width, height: ready.height, changed: output.changed }
+          : null;
+        const precomputedValid = !current.wholeCanvas
+          || (ready.sampledLayers.length === editor.doc.layers.length
+            && ready.sampledLayers.every((layer, index) => editor.doc.layers[index] === layer));
+        return resolveQueuedRasterFill(locateTarget, ready.sampledCel, precomputed, async (target) => {
+          const fresh = await readRasterFillBuffers(editor.doc, target.layerIndex, target.frameIndex, current.wholeCanvas);
+          if (!fresh) return null;
+          const sx = Math.min(fresh.width - 1, Math.max(0, Math.floor(current.ux / FIXED_POINT_SCALE)));
+          const sy = Math.min(fresh.height - 1, Math.max(0, Math.floor(current.uy / FIXED_POINT_SCALE)));
+          const res = await runRasterFillOffThread(
+            {
+              width: fresh.width,
+              height: fresh.height,
+              seedX: sx,
+              seedY: sy,
+              gap: current.fillGap,
+              source: fresh.source,
+              target: fresh.target,
+              fillRgba: current.fillRgba,
+            },
+            current.controller.tolerance,
+          );
+          return {
+            pixels: res.pixels,
+            width: fresh.width,
+            height: fresh.height,
+            changed: res.changed,
+            sampledCel: fresh.targetCel,
+          };
+        }, precomputedValid);
+      }, layerIdx, frameIdx, preview);
+      scheduleDraw();
       return;
     }
     if (shapeGesture && e.pointerId === shapeGesture.pointerId) {
@@ -3245,6 +3562,14 @@
   <!-- Always in the tree: a live region mounted with its words is not
        announced by most screen readers; one that is there already is. -->
   <p class="hint" class:shown={hint} role="status" aria-live="polite">{hint}</p>
+  {#if rasterFillGesture?.dragged}
+    <div class="fill-threshold" role="status" aria-live="off">
+      <span class="fill-threshold-label">{t('fill.threshold_hud', { n: rasterFillGesture.tolerance })}</span>
+      <span class="fill-threshold-track" aria-hidden="true">
+        <span class="fill-threshold-bar" style:width="{rasterFillGesture.tolerance}%"></span>
+      </span>
+    </div>
+  {/if}
   {#if cursorVisible && !editor.playing && editor.tool === 'pipette' && pickPreview}
     <span
       class="pick-preview"
@@ -3681,5 +4006,38 @@
   .hint:not(.shown) {
     padding: 0;
     background: none;
+  }
+  .fill-threshold {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: var(--z-cursor);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    min-width: 170px;
+    padding: 6px 12px;
+    border-radius: var(--r-pill);
+    background: var(--ink);
+    color: var(--canvas);
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .fill-threshold-track {
+    width: 100%;
+    height: 4px;
+    border-radius: var(--r-pill);
+    background: var(--ink-2);
+    overflow: hidden;
+  }
+  .fill-threshold-bar {
+    display: block;
+    height: 100%;
+    border-radius: var(--r-pill);
+    background: var(--accent);
   }
 </style>

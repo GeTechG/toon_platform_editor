@@ -79,6 +79,8 @@ export interface LiveLine {
   readonly id: number;
   /** Set when the line cuts the alpha of its layer instead of painting on it. */
   readonly erase?: boolean;
+  /** Set when `paint` draws the full replacement layer instead of overlaying `#active`. */
+  readonly replace?: boolean;
   /** paint() uses the alpha supplied by the composer, which applies opacity once per coat. */
   readonly flat?: FlatPaint;
   /** Paints the line whole onto a target. Absent means it can be added to. */
@@ -656,7 +658,11 @@ export class FrameComposer {
       return buffer;
     }
     if (live.paint) {
-      reseed();
+      if (live.replace) {
+        buffer.clear();
+      } else {
+        reseed();
+      }
       this.#liveSeed = '';
       this.#livePainted = 0;
       ctx.globalCompositeOperation = live.erase ? 'destination-out' : 'source-over';

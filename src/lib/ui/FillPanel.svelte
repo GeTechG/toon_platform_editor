@@ -63,7 +63,7 @@
       e.currentTarget.value = String(editor.settings.fillTolerance);
     }}
   />
-  <p class="hint">{t('settings.fill_tolerance_hint')}</p>
+  <p class="hint">{t(editor.activeLayerIsRaster ? 'fill.tolerance_raster_hint' : 'settings.fill_tolerance_hint')}</p>
   <h2>{t('fill.gap')}</h2>
   <input
     type="range"

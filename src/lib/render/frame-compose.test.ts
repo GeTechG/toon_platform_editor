@@ -917,5 +917,35 @@ describe('the composer lays each layer with its look', () => {
     const ghost = ghostIn(made);
     expect(ghost.log.some((entry) => entry.includes('@0.2'))).toBe(false);
   });
+
+  it('replaces the active layer buffer instead of compositing over it when live.replace is set', () => {
+    const built = doc(1);
+    const { instance, made } = composer();
+    const target = new Recorder('target');
+    instance.compose(target.ctx, 100, 50, {
+      doc: built,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: built.tools,
+      paper,
+      live: {
+        id: 1,
+        replace: true,
+        paint: (ctx) => {
+          ctx.fillStyle = '#00ff00';
+          ctx.fillRect(0, 0, 10, 10);
+        },
+      },
+    });
+    const active = made.find((b) => b.log.some((entry) => entry.startsWith('stroke #000000')));
+    const liveBuf = made.find((b) => b.log.some((entry) => entry.includes('#00ff00')));
+    expect(active).toBeDefined();
+    expect(liveBuf).toBeDefined();
+    // Must NOT have blitted `#active` (or any layer) underneath the replacement bitmap
+    expect(liveBuf!.log.some((entry) => entry.startsWith(`blit ${active!.name}`))).toBe(false);
+    expect(liveBuf!.log.filter((entry) => entry.startsWith('blit '))).toEqual([]);
+    expect(target.log).toEqual([`blit ${liveBuf!.name}`]);
+  });
 });
 

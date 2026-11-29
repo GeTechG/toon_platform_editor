@@ -233,8 +233,8 @@ describe('the studio draws one markup, given the arrangement', () => {
   });
 
   it('a phone’s cut is toonop’s arrangement, and everything is drawn from `panels`', () => {
-    expect(editorUi).toContain('const cut = $derived(\n    compact\n      ? phoneLayout(editor.panels, presetPanels(DEFAULT_PRESET), {');
-    expect(editorUi).toContain('const panels = $derived(over?.panels ?? editor.panels);');
+    expect(editorUi).toContain('const cut = $derived(\n    compact\n      ? phoneLayout(layerPanels, presetPanels(DEFAULT_PRESET), {');
+    expect(editorUi).toContain('const panels = $derived(over?.panels ?? layerPanels);');
     const markup = editorUi.slice(editorUi.indexOf('<div\n  class="editor studio"'), editorUi.indexOf('<style>'));
     expect(markup).not.toContain('editor.panels');
     // No branch of the markup is the desktop's alone — only the bar's stored height and its divider.
@@ -442,8 +442,8 @@ describe('the desktop’s bar over the canvas stays one row', () => {
   it('the studio measures what each row needs and picks the cut by the width — no wrap to detect, no flicker on the way back', () => {
     expect(editorUi).toContain('const topCut = $derived<TopCut>(compact || editor.arranging || boxW >= topNeed[0] ? 0 : boxW >= topNeed[1] ? 1 : 2);');
     // …and the column of tools folds by its height the same way (critique 2026-10-13).
-    expect(editorUi).toContain('const over = $derived(foldColumn(cut ?? oneRowTop(editor.panels, topCut, { tools: phoneTools(editor.ux) }), editor.panels, compact || editor.arranging ? 0 : leftSpill));');
-    expect(editorUi).toContain('const panels = $derived(over?.panels ?? editor.panels);');
+    expect(editorUi).toContain('const over = $derived(foldColumn(cut ?? oneRowTop(layerPanels, topCut, { tools: phoneTools(editor.ux) }), layerPanels, compact || editor.arranging ? 0 : leftSpill));');
+    expect(editorUi).toContain('const panels = $derived(over?.panels ?? layerPanels);');
     expect(editorUi).toContain('{#if over && moreOpen}');
   });
 });
