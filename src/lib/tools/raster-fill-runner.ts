@@ -366,6 +366,8 @@ export interface QueuedRasterFillResult {
   readonly width: number;
   readonly height: number;
   readonly changed: boolean;
+  /** Content-sensitive reference stack fingerprint captured when this fill was computed. */
+  readonly referenceKey?: string;
 }
 
 export interface QueuedRasterFillRecomputeResult extends QueuedRasterFillResult {

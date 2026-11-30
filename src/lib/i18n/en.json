@@ -106,7 +106,18 @@
     "opacity": "Opacity",
     "opacity_hint": "Lower opacity lets the paint underneath show through. Turn off stroke buildup to keep consecutive strokes of the same colour and opacity even where they overlap.",
     "buildup": "Stroke buildup",
-    "pen_pressure": "Pen pressure"
+    "pen_pressure": "Pen pressure",
+    "raster_preset": "Raster brush",
+    "raster_preset_of": "Raster brush: {{label}}",
+    "tip_missing": "This brush tip asset is missing or invalid.",
+    "flow": "Flow",
+    "flow_hint": "How much paint each dab deposits along the stroke",
+    "hardness": "Hardness",
+    "hardness_hint": "Edge sharpness of the brush tip: lower is softer, higher is crisper",
+    "spacing": "Spacing",
+    "spacing_hint": "Distance between brush dabs as a percentage of brush size",
+    "dab_mode_wash": "Wash",
+    "dab_mode_buildup": "Build-up"
   },
   "plugin": {
     "unnamed": "<no id>",
@@ -519,6 +530,7 @@
     "raster_tools": "This tool works on vector layers only.",
     "raster_unavailable": "Couldn't process this raster drawing.",
     "raster_storage": "Couldn't save the raster drawing on this device. Download the project to keep it.",
+    "raster_memory_limit": "This raster frame is too large to edit on a low-memory device. Viewing and playback remain available.",
     "raster_paste": "Paste raster drawings into raster layers. Use Replace to paste over another drawing.",
     "hold_picked": "Outline color: {{color}}",
     "hold_empty": "Nothing here — no color picked",

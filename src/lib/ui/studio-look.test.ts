@@ -158,6 +158,7 @@ describe('nothing that lies in the studio casts a soft shadow', () => {
     'Editor.svelte .updating',
     'BrushPanel.svelte .types',
     'BrushPanel.svelte .note',
+    'RasterBrushPicker.svelte .types',
     'ColourPicker.svelte .picker',
     'PanelArranger.svelte .ghost',
     'Timeline.svelte .frame-menu',

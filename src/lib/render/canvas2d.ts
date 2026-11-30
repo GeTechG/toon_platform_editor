@@ -48,6 +48,17 @@ export interface Canvas2DLike extends PathSink {
   clearRect(x: number, y: number, w: number, h: number): void;
   drawImage(image: CanvasImageSource, dx: number, dy: number): void;
   drawImage(image: CanvasImageSource, dx: number, dy: number, width: number, height: number): void;
+  drawImage(
+    image: CanvasImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void;
   beginPath(): void;
   arc(x: number, y: number, radius: number, startAngle: number, endAngle: number): void;
   /** Without a path, the current one; with one, that path (stroke-path cache). */

@@ -13,7 +13,11 @@
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
   import { rasterImages, visibleRasterCells } from '../render/raster-images';
-  import { isRasterEraserTool, readRasterFillBuffers } from '../render/raster-paint';
+  import { readRasterFillBuffers } from '../render/raster-paint';
+  import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
+  import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
+  import { docSampleToDabSample, StrokeInterpolator } from '../raster-brushes/interpolator';
+  import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
   import {
     renderRawPolyline,
     renderResolvedPreview,
@@ -111,6 +115,7 @@
     previewStrokePressure,
     drawsPressure,
     withOpacity,
+    unpackPointerSamples,
     type PointerSample,
   } from '../tools/profiles';
   import type { StrokeRules } from '../plugins/contract';
@@ -612,7 +617,7 @@
     readonly width: number;
     readonly height: number;
     readonly sampledCel: RasterCel | undefined;
-    readonly sampledLayers: readonly Layer[];
+    readonly sampledReferenceKey: string;
     readonly commitPromise: Promise<RasterFillOutput | null> | null;
   };
   /** Actively held raster flood-fill gesture (detached immediately on pointerup). */
@@ -632,6 +637,9 @@
     dragged: boolean;
     tolerance: number;
     revision: number;
+    sampledCel?: RasterCel;
+    sampledReferenceKey?: string;
+    sampledReady: boolean;
     prepared: Promise<RasterFillPrepared | null>;
     resolvePrepared: (value: RasterFillPrepared | null) => void;
   };
@@ -895,9 +903,36 @@
     ctx.setTransform(k * Math.cos(a), k * Math.sin(a), -k * Math.sin(a), k * Math.cos(a), x, y);
   }
 
-  let pendingRasterKey = '';
+  const rasterDecodeGate = new RasterDecodeGate();
   let cancelRasterLoad: AbortController | undefined;
   let prefetchedRasterKey = '';
+  const rasterHandoff = new RasterDisplayHandoff();
+  let rasterHandoffBase: { layer: number; frame: number; cel: RasterCel | undefined } | null = null;
+  let activeDabSession: {
+    readonly pointerId: number;
+    readonly layer: Layer;
+    readonly cell: CellMark;
+    readonly preset: RasterBrushPresetBodyV1;
+    readonly color: string;
+    readonly opacity: number;
+    readonly tipPixels?: import('../raster-brushes/renderer').DabTipPixels;
+    readonly interpolator: StrokeInterpolator;
+    rebuildVersion: number;
+  } | null = null;
+  $effect(() => {
+    const currentEditor = editor;
+    currentEditor.onRasterJobCommitted = (row, committedFrame, newCel, op) => {
+      rasterHandoff.recordCommitted(row, committedFrame, newCel, op);
+    };
+    return () => {
+      if (currentEditor.onRasterJobCommitted) {
+        currentEditor.onRasterJobCommitted = null;
+      }
+      rasterHandoff.reset();
+      rasterDecodeGate.reset();
+      rasterHandoffBase = null;
+    };
+  });
 
   function draw(): void {
     if (!canvasEl || destroyed) {
@@ -964,43 +999,67 @@
         ...(ghosts?.frames.flatMap((ghost) => visibleRasterCells(editor.doc, ghost.index, ghosts.layers)) ?? []),
       ]
       : [], viewport, sampleScale);
-    if (pendingRasterKey !== images.key) {
+    if (rasterDecodeGate.pendingKey && rasterDecodeGate.pendingKey !== images.key) {
       cancelRasterLoad?.abort();
-      pendingRasterKey = '';
-      if (!images.ready) {
-        const controller = new AbortController();
-        cancelRasterLoad = controller;
-        pendingRasterKey = images.key;
-        void images.load({ priority: 2, signal: controller.signal }).then(() => {
-          if (controller.signal.aborted || destroyed) return;
-          pendingRasterKey = '';
-          redrawLoadedRaster();
-        }, (err) => {
-          if (controller.signal.aborted || destroyed) return;
-          pendingRasterKey = '';
-          console.warn('raster frame unavailable:', err);
-          editor.canvasHint = { text: t('canvas.raster_unavailable') };
-        });
-      }
+      rasterDecodeGate.abortPending();
     }
-    if (!images.ready) return;
+    if (rasterDecodeGate.shouldLoad(images.key, images.ready)) {
+      const controller = new AbortController();
+      cancelRasterLoad = controller;
+      const loadKey = images.key;
+      rasterDecodeGate.beginLoad(loadKey);
+      void images.load({ priority: 2, signal: controller.signal }).then(() => {
+        if (controller.signal.aborted || destroyed) return;
+        rasterDecodeGate.markSucceeded(loadKey);
+        redrawLoadedRaster();
+      }, (err) => {
+        if (controller.signal.aborted || destroyed) return;
+        rasterDecodeGate.markFailed(loadKey);
+        rasterHandoff.markDecodeError();
+        console.warn('raster frame unavailable:', err);
+        editor.canvasHint = { text: t('canvas.raster_unavailable') };
+        redrawLoadedRaster();
+      });
+    }
+    const activeRow = editor.doc.layers[editor.activeLayer];
+    const activeLiveCel = activeRow?.kind === 'raster' && frame < activeRow.frames.length
+      ? resolveCell(activeRow, frame).raster
+      : undefined;
+    const handoff = rasterHandoff.sync({
+      layer: activeRow,
+      frame,
+      liveCel: activeLiveCel,
+      imagesReady: images.ready,
+      viewport: images.viewport,
+      retainViewport: images.retain,
+      activePendingOps: editor.playing ? [] : editor.pendingRasterOps,
+    });
+    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0) return;
     if (mixed && editor.playing && prefetchedRasterKey !== images.key) {
       prefetchedRasterKey = images.key;
       const nextFrame = (frame + 1) % frameCount(editor.doc);
       const next = rasterImages(visibleRasterCells(editor.doc, nextFrame), viewport, sampleScale);
       if (!next.ready) void next.load().catch(() => {});
     }
-    const live = liveLine(images.viewport);
-    const still = editor.playing && !ghosts && !live;
+    const drawViewport = images.ready ? images.viewport : handoff.viewport;
+    rasterHandoffBase = !images.ready && activeRow?.kind === 'raster'
+      ? { layer: editor.activeLayer, frame, cel: handoff.displayBase.kind === 'cel' ? handoff.displayBase.cel : undefined }
+      : null;
+    const live = liveLine(drawViewport);
+    const pendingLayerOps = !editor.playing && handoff.pendingOps.length > 0
+      ? buildPendingLayerOps(handoff.pendingOps, drawViewport)
+      : undefined;
+    const still = editor.playing && !ghosts && !live && !pendingLayerOps;
     const playKey = still ? stillStart(editor.doc, frame) : frame;
     const scene: FrameScene = {
       doc: editor.doc,
       frame,
       activeLayer: editor.activeLayer,
-      viewport: images.viewport,
+      viewport: drawViewport,
       tools: previewTools,
       cellAt: stackCell,
       ghosts,
+      pendingOps: pendingLayerOps,
       live,
       alpha: editor.playing ? 1 : editor.onionBlends ? ONION_BLEND_ALPHA : editor.ux.activeFrameAlpha,
       blend: editor.onionBlends,
@@ -1202,6 +1261,9 @@
    * place with a preview on top.
    */
   function stackCell(layer: number, frame: number): Frame | undefined {
+    if (rasterHandoffBase && rasterHandoffBase.layer === layer && rasterHandoffBase.frame === frame) {
+      return { strokes: [], ...(rasterHandoffBase.cel ? { raster: rasterHandoffBase.cel } : {}) };
+    }
     const row = editor.doc.layers[layer];
     const cell = row && frame < row.frames.length ? resolveCell(row, frame) : undefined;
     const open = editor.transform;
@@ -1335,8 +1397,18 @@
         },
       };
     }
-    if (rasterFillGesture && rasterFillGesture.preview && stillActive(rasterFillGesture.cell)) {
+    if (rasterFillGesture && rasterFillGesture.preview && rasterFillGesture.sampledReady && stillActive(rasterFillGesture.cell)) {
       const gesture = rasterFillGesture;
+      const liveCel = resolveCell(gesture.layer, editor.activeFrame).raster;
+      const liveRefValid = !gesture.wholeCanvas
+        || rasterReferenceStackKey(editor.doc, editor.activeFrame, true) === gesture.sampledReferenceKey;
+      const sameTarget = (liveCel === undefined && gesture.sampledCel === undefined)
+        || (liveCel !== undefined && gesture.sampledCel !== undefined && liveCel.hash === gesture.sampledCel.hash
+          && liveCel.x === gesture.sampledCel.x && liveCel.y === gesture.sampledCel.y
+          && liveCel.width === gesture.sampledCel.width && liveCel.height === gesture.sampledCel.height);
+      if (!liveRefValid || !sameTarget) {
+        return null;
+      }
       const preview = gesture.preview!;
       const { width, height } = gesture;
       return {
@@ -1350,34 +1422,27 @@
         },
       };
     }
-    const session = pointer.session;
-    if (!session) {
-      const pending = editor.pendingRasterStroke;
-      if (pending && !editor.playing && pending.stroke) {
-        const { stroke } = pending;
-        return {
-          id: nodeId(pending),
-          erase: isRasterEraserTool(stroke.tool),
-          paint: (target) => renderStrokesLayer({
-            strokes: [{ points: stroke.points, pressure: stroke.pressure, tool_id: 0 }],
-          }, [stroke.tool], target, viewport),
-        };
+    if (activeDabSession) {
+      if (activeDabSession.layer !== editor.doc.layers[editor.activeLayer] || !stillActive(activeDabSession.cell)) {
+        return null;
       }
-      if (pending && !editor.playing && pending.fill?.preview) {
-        const preview = pending.fill.preview;
-        const { width, height } = preview;
-        return {
-          id: nodeId(pending),
-          erase: false,
-          replace: true,
-          paint: (target) => {
-            const k = viewport.scale * viewport.dpr;
-            target.setTransform(k, 0, 0, k, (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr);
-            target.drawImage(preview, 0, 0, width * FIXED_POINT_SCALE, height * FIXED_POINT_SCALE);
+      return {
+        id: nodeId(activeDabSession),
+        incremental: buildLiveDabIncremental(
+          {
+            preset: activeDabSession.preset,
+            color: activeDabSession.color,
+            dabs: activeDabSession.interpolator.dabs(),
+            count: activeDabSession.interpolator.count,
+            opacity: activeDabSession.opacity,
+            tipPixels: activeDabSession.tipPixels,
+            rebuildVersion: activeDabSession.rebuildVersion,
           },
-        };
-      }
+          viewport,
+        ),
+      };
     }
+    const session = pointer.session;
     if (!session || strokeLayer !== editor.doc.layers[editor.activeLayer] || !strokeCell || !stillActive(strokeCell)) {
       return null;
     }
@@ -1554,7 +1619,7 @@
     void editor.ux;
     void editor.view;
     void editor.transform;
-    void editor.pendingRasterStroke;
+    void editor.pendingRasterOps;
     composer.invalidate();
     glComposer?.invalidate();
     scheduleDraw();
@@ -1888,6 +1953,7 @@
       dragged: false,
       tolerance: baseTolerance,
       revision: 0,
+      sampledReady: false,
       prepared,
       resolvePrepared,
     };
@@ -1909,7 +1975,7 @@
           disposeRasterFill(gesture);
           return;
         }
-        const sampledLayers = [...editor.doc.layers];
+        const sampledReferenceKey = rasterReferenceStackKey(editor.doc, frameIdx, wholeCanvas);
         const buffers = await readRasterFillBuffers(editor.doc, layerIdx, frameIdx, wholeCanvas);
         if (destroyed || controller.cancelled || editor.docOpens !== gesture.docOpens || !buffers) {
           controller.cancel();
@@ -1917,6 +1983,11 @@
           return;
         }
         const sampledCel = buffers.targetCel;
+        const stillMatchesAfterRead = !wholeCanvas
+          || rasterReferenceStackKey(editor.doc, frameIdx, true) === sampledReferenceKey;
+        gesture.sampledCel = sampledCel;
+        gesture.sampledReferenceKey = sampledReferenceKey;
+        gesture.sampledReady = stillMatchesAfterRead;
 
         const { width: w, height: h, source, target } = buffers;
         gesture.width = w;
@@ -1952,7 +2023,7 @@
         );
 
         const commitPromise = controller.attach(coalescer);
-        resolvePrepared({ width: w, height: h, sampledCel, sampledLayers, commitPromise });
+        resolvePrepared({ width: w, height: h, sampledCel, sampledReferenceKey, commitPromise });
       } catch (err) {
         console.warn('raster fill failed:', err);
         editor.canvasHint = { text: t('canvas.raster_unavailable') };
@@ -2267,6 +2338,10 @@
     grab = null;
     megaGesture = null;
     shapeGesture = null;
+    if (activeDabSession) {
+      activeDabSession = null;
+      strokeLayer = undefined;
+    }
     if (rasterFillGesture) {
       rasterFillGesture.controller.cancel();
       disposeRasterFill(rasterFillGesture);
@@ -2589,13 +2664,13 @@
    * A pan is not in it: it moves the view and lays nothing down.
    */
   function drawingBusy(): boolean {
-    return pointer.session !== null || grab !== null || megaGesture !== null || loopGesture !== null || pluginGrab !== null
+    return pointer.session !== null || activeDabSession !== null || grab !== null || megaGesture !== null || loopGesture !== null || pluginGrab !== null
       || shapeGesture !== null || rulerGrab !== null || magnetHeld || sizing !== null;
   }
 
   /** The pen (or mouse) is in the middle of something on the sheet. */
   function penBusy(): boolean {
-    return pointer.session !== null || grab !== null || gesturePointerId !== -1 || sizing !== null
+    return pointer.session !== null || activeDabSession !== null || grab !== null || gesturePointerId !== -1 || sizing !== null
       || (panning !== null && !touches.has(panning.pointerId));
   }
 
@@ -2684,6 +2759,12 @@
       // the pen draws.
       if (pointer.session && touches.has(pointer.session.pointerId) && pointer.discard()) {
         strokeLayer = undefined;
+        scheduleDraw();
+      }
+      if (activeDabSession && touches.has(activeDabSession.pointerId)) {
+        activeDabSession = null;
+        strokeLayer = undefined;
+        if (touches.has(gesturePointerId)) gesturePointerId = -1;
         scheduleDraw();
       }
       if (touches.has(gesturePointerId)) {
@@ -2918,6 +2999,42 @@
       rulerLock = { pointerId: e.pointerId, lay: alongRuler(shownRuler, toDocUnits(e)) };
     }
     (captureStageEl ?? canvasEl).setPointerCapture(e.pointerId);
+    const dabPreset = editor.isDabBrushActive ? editor.activeDabPreset : null;
+    if (dabPreset && strokeLayer && strokeCell) {
+      const tipState = editor.resolveDabTipPixels(dabPreset);
+      if (tipState.status === 'missing' || tipState.status === 'loading') {
+        scheduleDraw();
+        return;
+      }
+      const tipPixels = tipState.status === 'ready' ? tipState.tipPixels : undefined;
+      const useFill = strokeButton !== 0;
+      const color = useFill ? editor.fillColor : editor.brushColor;
+      const seed = (Date.now() ^ Math.imul(e.pointerId + 1, 2654435761)) >>> 0;
+      const interpolator = new StrokeInterpolator(dabPreset, {
+        size: dabPreset.size.default,
+        opacity: dabPreset.paint.opacity,
+        flow: dabPreset.paint.flow,
+        seed,
+        pressureEnabled: editor.settings.penPressure,
+      });
+      const sample = toPointerSample(e, true);
+      const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
+      const res = interpolator.pushBatch(batch);
+      activeDabSession = {
+        pointerId: e.pointerId,
+        layer: strokeLayer,
+        cell: strokeCell,
+        preset: dabPreset,
+        color,
+        opacity: dabPreset.paint.opacity,
+        tipPixels,
+        interpolator,
+        rebuildVersion: res.rebuilt ? 1 : 0,
+      };
+      gesturePointerId = e.pointerId;
+      scheduleDraw();
+      return;
+    }
     pointer.pointerDown(toPointerSample(e, true));
     scheduleDraw();
   }
@@ -2934,7 +3051,7 @@
     // gesture here, or the stroke follows the hover and refuses the next press.
     // A finger has no hover — its moves are always pressed.
     if (e.pointerType !== 'touch' && e.buttons === 0
-      && (pointer.session || grab || megaGesture || shapeGesture || (rasterFillGesture && !rasterFillGesture.controller.released) || rulerGrab || loopGesture || pluginGrab || magnetHeld || panning || sizing)) {
+      && (pointer.session || activeDabSession || grab || megaGesture || shapeGesture || (rasterFillGesture && !rasterFillGesture.controller.released) || rulerGrab || loopGesture || pluginGrab || magnetHeld || panning || sizing)) {
       // Firefox on Windows sends a Wacom pen's light line one move with no
       // buttons while the tip stays down: the line goes on. Whether the pen
       // really left is told by its next press (onPointerDown).
@@ -3087,6 +3204,14 @@
         lastPickPreview = now;
         pickPreview = pickColor(e) ?? null;
       }
+    }
+    if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
+      const sample = toPointerSample(e, true);
+      const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
+      const res = activeDabSession.interpolator.pushBatch(batch);
+      if (res.rebuilt) activeDabSession.rebuildVersion += 1;
+      scheduleDraw();
+      return;
     }
     if (!pointer.session || !e.isPrimary) {
       return;
@@ -3243,6 +3368,8 @@
         scheduleDraw();
         return;
       }
+      const sampledCel = current.sampledCel;
+      const referenceKey = current.sampledReady ? current.sampledReferenceKey : undefined;
       // Reserve queue position synchronously at release time so rapid clicks on
       // continuations and later strokes serialize in exact release order.
       editor.commitRasterFill(async (locateTarget) => {
@@ -3256,14 +3383,25 @@
         const commitPromise = directCommit ?? ready.commitPromise ?? null;
         const output = commitPromise ? await commitPromise : null;
         const precomputed = output
-          ? { pixels: output.pixels, width: ready.width, height: ready.height, changed: output.changed }
+          ? {
+              pixels: output.pixels,
+              width: ready.width,
+              height: ready.height,
+              changed: output.changed,
+              referenceKey: ready.sampledReferenceKey,
+            }
           : null;
-        const precomputedValid = !current.wholeCanvas
-          || (ready.sampledLayers.length === editor.doc.layers.length
-            && ready.sampledLayers.every((layer, index) => editor.doc.layers[index] === layer));
+        const targetNow = locateTarget();
+        const precomputedValid = !!targetNow
+          && (!current.wholeCanvas
+            || rasterReferenceStackKey(editor.doc, targetNow.frameIndex, true) === ready.sampledReferenceKey);
         return resolveQueuedRasterFill(locateTarget, ready.sampledCel, precomputed, async (target) => {
+          const freshRefKey = rasterReferenceStackKey(editor.doc, target.frameIndex, current.wholeCanvas);
           const fresh = await readRasterFillBuffers(editor.doc, target.layerIndex, target.frameIndex, current.wholeCanvas);
           if (!fresh) return null;
+          if (current.wholeCanvas && rasterReferenceStackKey(editor.doc, target.frameIndex, true) !== freshRefKey) {
+            return null;
+          }
           const sx = Math.min(fresh.width - 1, Math.max(0, Math.floor(current.ux / FIXED_POINT_SCALE)));
           const sy = Math.min(fresh.height - 1, Math.max(0, Math.floor(current.uy / FIXED_POINT_SCALE)));
           const res = await runRasterFillOffThread(
@@ -3279,15 +3417,19 @@
             },
             current.controller.tolerance,
           );
+          if (current.wholeCanvas && rasterReferenceStackKey(editor.doc, target.frameIndex, true) !== freshRefKey) {
+            return null;
+          }
           return {
             pixels: res.pixels,
             width: fresh.width,
             height: fresh.height,
             changed: res.changed,
             sampledCel: fresh.targetCel,
+            referenceKey: freshRefKey,
           };
         }, precomputedValid);
-      }, layerIdx, frameIdx, preview);
+      }, layerIdx, frameIdx, preview, { sampledCel, referenceKey, wholeCanvas: current.wholeCanvas });
       scheduleDraw();
       return;
     }
@@ -3324,6 +3466,33 @@
       gesturePointerId = -1;
       composer.invalidate();
       glComposer?.invalidate();
+      scheduleDraw();
+      return;
+    }
+    if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
+      const current = activeDabSession;
+      activeDabSession = null;
+      if (gesturePointerId === current.pointerId) gesturePointerId = -1;
+      if (onlyDismissed(e)) {
+        scheduleDraw();
+        return;
+      }
+      const rawUp = toPointerSample(e, true);
+      const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
+      const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
+      current.interpolator.pushBatch(batch);
+      const layerIdx = editor.doc.layers.indexOf(current.layer);
+      const frameIdx = frameOfMark(layerIdx, current.cell);
+      if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
+        editor.commitRasterDabStroke(layerIdx, {
+          preset: current.preset,
+          color: current.color,
+          dabs: current.interpolator.snapshot(),
+          count: current.interpolator.count,
+          opacity: current.opacity,
+          tipPixels: current.tipPixels,
+        }, frameIdx);
+      }
       scheduleDraw();
       return;
     }
@@ -3426,6 +3595,11 @@
       scheduleDraw();
       return;
     }
+    if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
+      activeDabSession = null;
+      scheduleDraw();
+      return;
+    }
     if (!pointer.session || !e.isPrimary) {
       return;
     }
@@ -3444,6 +3618,15 @@
     // Only a pen knows how hard it is pressed: a mouse reports a constant, and
     // a finger whatever its screen guesses.
     const pressed = e.pointerType === 'pen' && editor.settings.penPressure;
+    const isPen = e.pointerType === 'pen';
+    const sensorFields = (src: PointerEvent) => ({
+      pressure: pressed ? src.pressure : undefined,
+      tiltX: isPen && Number.isFinite(src.tiltX) ? src.tiltX : undefined,
+      tiltY: isPen && Number.isFinite(src.tiltY) ? src.tiltY : undefined,
+      twist: isPen && Number.isFinite(src.twist) ? src.twist : undefined,
+      timeStamp: Number.isFinite(src.timeStamp) ? src.timeStamp : undefined,
+      pointerType: src.pointerType,
+    });
     // «Режим мышки» is the reference `oldPen`: one point per event, no
     // coalesced batch. What a brush does with the samples a browser held back
     // is its own rule — one takes them all, one keeps only the event itself —
@@ -3453,12 +3636,22 @@
       ? e.getCoalescedEvents?.().map((sample) => {
           const [sampleX, sampleY] = place(toDocUnits(sample, rect));
           return {
-            pointerId: sample.pointerId, isPrimary: sample.isPrimary, x: sampleX, y: sampleY,
-            pressure: pressed ? sample.pressure : undefined,
+            pointerId: sample.pointerId,
+            isPrimary: sample.isPrimary,
+            x: sampleX,
+            y: sampleY,
+            ...sensorFields(sample),
           };
         })
       : undefined;
-    return { pointerId: e.pointerId, isPrimary: e.isPrimary, x, y, coalesced, pressure: pressed ? e.pressure : undefined };
+    return {
+      pointerId: e.pointerId,
+      isPrimary: e.isPrimary,
+      x,
+      y,
+      coalesced,
+      ...sensorFields(e),
+    };
   }
 </script>
 

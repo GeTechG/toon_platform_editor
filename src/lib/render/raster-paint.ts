@@ -5,8 +5,31 @@ import { rasterSheetSize } from '../format/studio-document';
 import type { RasterCel, ToolDescriptor, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
 import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operations';
+import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
+import { dabStreamBounds, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
+import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
 import { encodeRasterPixels } from './raster-encode';
+
+export class RasterMemoryLimitError extends Error {
+  constructor(
+    readonly kind: 'work-rect' | 'bucket-sheet',
+    readonly bytes: number,
+    readonly limitBytes: number,
+  ) {
+    super(`Raster ${kind} (${bytes} bytes) exceeds device memory limit (${limitBytes} bytes)`);
+    this.name = 'RasterMemoryLimitError';
+  }
+}
+
+export interface DabStrokeCommitPayload {
+  readonly preset: RasterBrushPresetBodyV1;
+  readonly color: string;
+  readonly dabs: Float32Array;
+  readonly count: number;
+  readonly opacity?: number;
+  readonly tipPixels?: DabTipPixels;
+}
 
 export interface Rect {
   x: number;
@@ -130,6 +153,7 @@ interface RasterFillSurface {
 export interface ReadRasterFillDeps {
   readonly decodeCel?: (cel: RasterCel) => Promise<NativeRasterBitmap>;
   readonly createSurface?: (width: number, height: number) => RasterFillSurface;
+  readonly deviceMemory?: number;
 }
 
 async function decodeNativeRasterCel(cel: RasterCel): Promise<ImageBitmap> {
@@ -164,6 +188,10 @@ export async function readRasterFillBuffers(
   if (!row || row.kind !== 'raster' || !activeCell) return null;
 
   const { width, height } = rasterSheetSize(doc);
+  const bucketAdmitted = admitsBucketSheet(width, height, deps.deviceMemory);
+  if (!bucketAdmitted.ok) {
+    throw new RasterMemoryLimitError('bucket-sheet', bucketAdmitted.bytes, bucketAdmitted.limitBytes);
+  }
   const decodeCel = deps.decodeCel ?? decodeNativeRasterCel;
   const createSurface = deps.createSurface ?? defaultFillSurface;
 
@@ -312,13 +340,154 @@ export async function paintRasterPixels(
   return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
 }
 
+export function rasterDabArea(
+  sheet: Pick<Rect, 'width' | 'height'>,
+  previous: RasterCel | undefined,
+  dabs: Float32Array,
+  count: number,
+  erase: boolean,
+  tip?: RasterBrushPresetBodyV1['tip'],
+): Rect | null {
+  const area = dabStreamBounds(dabs, count, sheet, tip);
+  if (!area) return null;
+  if (erase) {
+    if (!previous || previous.x + previous.width <= area.x || previous.y + previous.height <= area.y ||
+        area.x + area.width <= previous.x || area.y + area.height <= previous.y) return null;
+    return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
+  }
+  if (previous) {
+    const right = Math.max(area.x + area.width, previous.x + previous.width);
+    const bottom = Math.max(area.y + area.height, previous.y + previous.height);
+    const x = Math.min(area.x, previous.x);
+    const y = Math.min(area.y, previous.y);
+    return { x, y, width: right - x, height: bottom - y };
+  }
+  return area;
+}
+
+export async function paintRasterDabs(
+  doc: Pick<ToonDocument, 'width' | 'height'>,
+  previous: RasterCel | undefined,
+  payload: DabStrokeCommitPayload,
+  deviceMemory?: number,
+  readAsset: (hash: string) => Promise<Blob | undefined> = readRasterAsset,
+): Promise<RasterPaint> {
+  const erase = payload.preset.paint.op === 'erase';
+  const wash = payload.preset.paint.mode === 'wash';
+  const area = rasterDabArea(rasterSheetSize(doc), previous, payload.dabs, payload.count, erase, payload.preset.tip);
+  if (!area) return { changed: false };
+
+  const admitted = admitsWorkRect(area.width, area.height, deviceMemory);
+  if (!admitted.ok) {
+    throw new RasterMemoryLimitError('work-rect', admitted.bytes, admitted.limitBytes);
+  }
+
+  const canvas = typeof OffscreenCanvas !== 'undefined'
+    ? new OffscreenCanvas(area.width, area.height)
+    : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
+  let scratch: HTMLCanvasElement | OffscreenCanvas | undefined;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true }) as
+      CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+    if (!ctx) throw new Error('Canvas is unavailable');
+    if (previous) {
+      const blob = await readAsset(previous.hash);
+      if (!blob) throw new Error('Raster drawing is unavailable');
+      const image = await createImageBitmap(blob);
+      try {
+        ctx.drawImage(image, previous.x - area.x, previous.y - area.y);
+      } finally {
+        image.close();
+      }
+    }
+    if (!wash) {
+      renderDabsToCanvas2D(
+        ctx as unknown as DabCanvasTarget,
+        payload.dabs,
+        0,
+        payload.count,
+        payload.preset,
+        payload.color,
+        {
+          tipPixels: payload.tipPixels,
+          maskMode: 'none',
+          offsetX: -area.x,
+          offsetY: -area.y,
+          scale: 1,
+        },
+      );
+    } else {
+      scratch = typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(area.width, area.height)
+        : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
+      const sctx = scratch.getContext('2d') as
+        CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+      if (!sctx) throw new Error('Canvas is unavailable');
+      renderDabsToCanvas2D(
+        sctx as unknown as DabCanvasTarget,
+        payload.dabs,
+        0,
+        payload.count,
+        payload.preset,
+        payload.color,
+        {
+          tipPixels: payload.tipPixels,
+          maskMode: 'wash-scratch',
+          offsetX: -area.x,
+          offsetY: -area.y,
+          scale: 1,
+        },
+      );
+      ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+      ctx.globalAlpha = payload.opacity ?? payload.preset.paint.opacity;
+      try {
+        ctx.drawImage(scratch as unknown as CanvasImageSource, 0, 0);
+      } finally {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    const pixels = ctx.getImageData(0, 0, area.width, area.height);
+    const crop = alphaBounds(pixels);
+    if (!crop) return { changed: previous !== undefined };
+    const cropped = crop.width === area.width && crop.height === area.height ? pixels
+      : ctx.getImageData(crop.x, crop.y, crop.width, crop.height);
+    canvas.width = 0;
+    canvas.height = 0;
+    if (scratch) {
+      scratch.width = 0;
+      scratch.height = 0;
+    }
+    const bytes = await encodeRasterPixels(cropped);
+    const hash = await hashRasterBytes(bytes.buffer);
+    const cel = { hash, x: area.x + crop.x, y: area.y + crop.y, width: crop.width, height: crop.height };
+    if (sameRasterCel(cel, previous)) return { changed: false };
+    return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (scratch) {
+      scratch.width = 0;
+      scratch.height = 0;
+    }
+  }
+}
+
 export async function paintRasterStroke(
   doc: Pick<ToonDocument, 'width' | 'height'>,
   previous: RasterCel | undefined,
   stroke: ResolvedStroke,
+  deviceMemory?: number,
+  readAsset: (hash: string) => Promise<Blob | undefined> = readRasterAsset,
 ): Promise<RasterPaint> {
   const area = rasterStrokeArea(rasterSheetSize(doc), previous, stroke);
   if (!area) return { changed: false };
+
+  const admitted = admitsWorkRect(area.width, area.height, deviceMemory);
+  if (!admitted.ok) {
+    throw new RasterMemoryLimitError('work-rect', admitted.bytes, admitted.limitBytes);
+  }
 
   const canvas = typeof OffscreenCanvas !== 'undefined'
     ? new OffscreenCanvas(area.width, area.height)
@@ -328,7 +497,7 @@ export async function paintRasterStroke(
       CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
     if (!ctx) throw new Error('Canvas is unavailable');
     if (previous) {
-      const blob = await readRasterAsset(previous.hash);
+      const blob = await readAsset(previous.hash);
       if (!blob) throw new Error('Raster drawing is unavailable');
       const image = await createImageBitmap(blob);
       try {

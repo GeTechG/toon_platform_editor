@@ -19,6 +19,7 @@ import { frameCount } from '../lib/model/operations';
 import { stillStart } from '../lib/model/stills';
 import { buildCorpus, syntheticRawPoints } from './corpus';
 import { frameTiming, heapGrowthBytes, percentile, type HeapSample } from './metrics';
+import { runRasterDabBench, type RasterDabSummary } from './raster-dab';
 
 export type Verdict = 'PASS' | 'FAIL' | 'SKIP';
 
@@ -35,6 +36,7 @@ export interface BenchResult {
   backendFallbackReason?: RenderBackendReason;
   corpus: { layers: number; frames: number; strokesPerFrame: number; totalStrokes: number };
   metrics: MetricResult[];
+  rasterDab?: RasterDabSummary;
   overall: 'PASS' | 'FAIL';
 }
 
@@ -176,6 +178,9 @@ class BenchCanvas {
 }
 
 export async function runBench(canvas: HTMLCanvasElement, cfg: BenchConfig): Promise<BenchResult> {
+  if (cfg.profile === 'raster-dab') {
+    return runRasterDabBench(canvas, cfg);
+  }
   const doc = buildCorpus({
     layers: cfg.layers,
     frames: cfg.frames,

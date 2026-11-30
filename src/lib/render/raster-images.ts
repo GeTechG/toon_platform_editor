@@ -2,17 +2,51 @@ import { readRasterAsset } from '../draft/raster-store';
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { RasterCel, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
+import { rasterMemoryBudgets } from '../raster-brushes/memory-tier';
 import type { Viewport } from './contract';
 import type { Canvas2DFrameRenderer, Canvas2DLike } from './canvas2d';
 
-const DECODED_BUDGET = 64 * 1024 * 1024;
-const COMPRESSED_BUDGET = 32 * 1024 * 1024;
+const initialBudgets = rasterMemoryBudgets();
+const DECODED_BUDGET = initialBudgets.decodedRasterBytes;
+const COMPRESSED_BUDGET = initialBudgets.compressedRasterBytes;
 
-class RasterCache<T> {
+export class RasterCache<T> {
   readonly #entries = new Map<string, { value: T; bytes: number }>();
+  readonly #pins = new Map<T, number>();
+  readonly #deferredDispose = new Set<T>();
   #bytes = 0;
 
   constructor(readonly budget: number, readonly dispose?: (value: T) => void) {}
+
+  #disposeOrDefer(value: T): void {
+    if ((this.#pins.get(value) ?? 0) > 0) {
+      this.#deferredDispose.add(value);
+      return;
+    }
+    this.dispose?.(value);
+  }
+
+  /**
+   * Pins a cached value so LRU eviction removes it from the cache map without
+   * disposing/closing it until the returned idempotent release callback runs.
+   */
+  pin(value: T): () => void {
+    this.#pins.set(value, (this.#pins.get(value) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.#pins.get(value) ?? 0) - 1;
+      if (next > 0) {
+        this.#pins.set(value, next);
+        return;
+      }
+      this.#pins.delete(value);
+      if (this.#deferredDispose.delete(value)) {
+        this.dispose?.(value);
+      }
+    };
+  }
 
   get(key: string): T | undefined {
     const entry = this.#entries.get(key);
@@ -24,21 +58,21 @@ class RasterCache<T> {
 
   add(key: string, value: T, bytes: number): void {
     if (bytes > this.budget) {
-      this.dispose?.(value);
+      this.#disposeOrDefer(value);
       return;
     }
     const existing = this.#entries.get(key);
     if (existing) {
       this.#entries.delete(key);
       this.#bytes -= existing.bytes;
-      if (existing.value !== value) this.dispose?.(existing.value);
+      if (existing.value !== value) this.#disposeOrDefer(existing.value);
     }
-    while (this.#bytes + bytes > this.budget) {
+    while (this.#bytes + bytes > this.budget && this.#entries.size > 0) {
       const oldest = this.#entries.keys().next().value!;
       const before = this.#entries.get(oldest)!;
       this.#entries.delete(oldest);
       this.#bytes -= before.bytes;
-      this.dispose?.(before.value);
+      this.#disposeOrDefer(before.value);
     }
     this.#entries.set(key, { value, bytes });
     this.#bytes += bytes;
@@ -48,7 +82,7 @@ class RasterCache<T> {
 const compressed = new RasterCache<Blob>(COMPRESSED_BUDGET);
 const decoded = new RasterCache<ImageBitmap>(DECODED_BUDGET, (image) => image.close());
 
-type RasterRequest = { key: string; cel: RasterCel; width: number; height: number };
+type RasterRequest = { key: string; cel: RasterCel; width: number; height: number; read?: (hash: string) => Promise<Blob> };
 type LoadOptions = { priority?: number; signal?: AbortSignal };
 type DecodeJob = {
   request: RasterRequest;
@@ -119,7 +153,7 @@ async function drainDecodes(): Promise<void> {
     const { key, width, height } = next.request;
     try {
       if (!decoded.get(key)) {
-        const bitmap = await decode(next.request);
+        const bitmap = await decode(next.request, next.request.read ?? rasterBlob);
         if (decodePriority(next) < 0) {
           bitmap.close();
         } else if (bitmap.width !== width || bitmap.height !== height) {
@@ -177,13 +211,31 @@ export function visibleRasterCells(doc: ToonDocument, frame: number, layers?: re
   return result;
 }
 
-export function rasterImages(cells: readonly RasterCel[], viewport: Viewport, sampleScale = displayScale(viewport)): {
+export function rasterImages(
+  cells: readonly RasterCel[],
+  viewport: Viewport,
+  sampleScale = displayScale(viewport),
+  read?: (hash: string) => Promise<Blob>,
+): {
   viewport: Viewport;
   key: string;
   ready: boolean;
   load: (options?: LoadOptions) => Promise<void>;
+  /**
+   * Snapshots and pins the currently decoded bitmaps for this visible set so
+   * LRU eviction cannot close them while a display handoff is showing them.
+   */
+  retain: () => { viewport: Viewport; release: () => void };
 } {
-  if (!cells.length) return { viewport, key: '', ready: true, load: () => Promise.resolve() };
+  if (!cells.length) {
+    return {
+      viewport,
+      key: '',
+      ready: true,
+      load: () => Promise.resolve(),
+      retain: () => ({ viewport, release: () => {} }),
+    };
+  }
   const unique = new Map(cells.map((cel) => [cel.hash, cel]));
   let pixels = 0;
   for (const cel of unique.values()) pixels += cel.width * cel.height;
@@ -191,7 +243,7 @@ export function rasterImages(cells: readonly RasterCel[], viewport: Viewport, sa
   const requests = new Map<string, RasterRequest>();
   for (const cel of unique.values()) {
     const { width, height } = imageSize(cel, scale);
-    requests.set(cel.hash, { key: `${cel.hash}:${width}x${height}`, cel, width, height });
+    requests.set(cel.hash, { key: `${cel.hash}:${width}x${height}`, cel, width, height, read });
   }
   const pending = [...requests.values()].filter(({ key }) => !decoded.get(key));
   return {
@@ -206,6 +258,28 @@ export function rasterImages(cells: readonly RasterCel[], viewport: Viewport, sa
     ready: pending.length === 0,
     load: async (options = {}) => {
       await Promise.all(pending.map((request) => load(request, options)));
+    },
+    retain: () => {
+      const snapshot = new Map<string, ImageBitmap>();
+      const releases: Array<() => void> = [];
+      for (const [hash, req] of requests) {
+        const bmp = decoded.get(req.key);
+        if (bmp) {
+          snapshot.set(hash, bmp);
+          releases.push(decoded.pin(bmp));
+        }
+      }
+      return {
+        viewport: {
+          ...viewport,
+          raster: (cel) => snapshot.get(cel.hash),
+        },
+        release: () => {
+          for (const release of releases) release();
+          releases.length = 0;
+          snapshot.clear();
+        },
+      };
     },
   };
 }

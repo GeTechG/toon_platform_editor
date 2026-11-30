@@ -12,6 +12,7 @@
 import { readOverrides, type KeyOverrides } from './keymap';
 import { CANVAS_LOGICAL_WIDTH, MAX_BRUSH_SIZE_LOGICAL } from '../format/constants';
 import { NORMAL_BRUSH_TYPE, type BrushType } from '../plugins/brush-types';
+import { DEFAULT_RASTER_BRUSH_ID } from '../raster-brushes/builtins';
 import { plugins } from '../plugins';
 import { FORMER_TOONOP_PANELS } from '../plugins/builtins';
 import { OFFICIAL_CATALOG } from '../plugins/catalog';
@@ -141,6 +142,8 @@ export interface DrawingUiConfig {
   byTool: Record<BrushToolId, BrushRecord>;
   /** The type picked in the brush box; the preset's own until one is picked. */
   brushType: BrushType;
+  /** Active raster brush ID from `RasterBrushRegistry` on raster layers (absent = default). */
+  rasterBrushId?: string;
   /** Where the pipette reads its color from: the visible composite or the active layer. */
   pickSource: PickSource;
   /** Studio bottom-panel height in CSS px, set by dragging its divider; null until it is — the bar then stands by its layers. */
@@ -869,10 +872,14 @@ function normalizeDrawingConfig(value: unknown, defaultBrush: string, brushType:
     const one = shared === 'tonio' ? record(drawing.tonio) : { width: drawing.multatorWidth };
     buckets.push({ canvas: Number(canvas), brushes: storedBrushes(drawing[legacy], one) });
   }
+  const rasterBrushId = typeof drawing.rasterBrushId === 'string' && drawing.rasterBrushId.trim().length > 0
+    ? drawing.rasterBrushId
+    : undefined;
   return {
     defaultBrush,
     byTool: brushRecords(drawing.byTool !== undefined ? record(drawing.byTool) : fromCanvasBuckets(buckets)),
     brushType: typeof drawing.brushType === 'string' ? drawing.brushType : brushType,
+    ...(rasterBrushId && rasterBrushId !== DEFAULT_RASTER_BRUSH_ID ? { rasterBrushId } : {}),
     pickSource: drawing.pickSource === 'layer' ? 'layer' : DEFAULT_DRAWING_UI_CONFIG.pickSource,
     panelHeight: storedPanelHeight(drawing.panelHeight),
     sides: parseSides(drawing.sides),

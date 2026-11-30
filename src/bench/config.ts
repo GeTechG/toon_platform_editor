@@ -38,6 +38,20 @@ export interface BenchConfig {
   heapWarmupMs: number;
   /** Render backend to benchmark: 'canvas2d' (default) or 'webgl2'. */
   backend: 'canvas2d' | 'webgl2';
+  /** Benchmark profile: 'vector' (default) or 'raster-dab'. */
+  profile: 'vector' | 'raster-dab';
+  /** Logical sheet width for raster-dab profile (e.g. 1280 or 1920). */
+  sheetWidth: number;
+  /** Logical sheet height for raster-dab profile (e.g. 720 or 1920). */
+  sheetHeight: number;
+  /** Dab paint mode for raster-dab profile: 'build-up' or 'wash'. */
+  dabMode: 'build-up' | 'wash';
+  /** Target dab count per measured stroke series (100..1000). */
+  dabCount: number;
+  /** Number of rapid consecutive dab strokes queued to measure settlement/durability. */
+  dabStrokes: number;
+  /** Simulated `navigator.deviceMemory` tier (GiB) used for raster admission/cache policy. */
+  deviceMemory: number;
 }
 
 export const DEFAULT_CONFIG: BenchConfig = {
@@ -62,6 +76,13 @@ export const DEFAULT_CONFIG: BenchConfig = {
   heapGrowthMaxBytes: 8 * 1024 * 1024,
   heapWarmupMs: 1000,
   backend: 'canvas2d',
+  profile: 'vector',
+  sheetWidth: 1280,
+  sheetHeight: 720,
+  dabMode: 'build-up',
+  dabCount: 400,
+  dabStrokes: 6,
+  deviceMemory: 2,
 };
 
 /** Reads overrides from a query string, falling back to `base` per field. */
@@ -76,6 +97,18 @@ export function configFromQuery(search: string, base: BenchConfig = DEFAULT_CONF
     if (key === 'backend') {
       if (raw === 'canvas2d' || raw === 'webgl2') {
         result.backend = raw;
+      }
+      continue;
+    }
+    if (key === 'profile') {
+      if (raw === 'vector' || raw === 'raster-dab') {
+        result.profile = raw;
+      }
+      continue;
+    }
+    if (key === 'dabMode') {
+      if (raw === 'build-up' || raw === 'wash') {
+        result.dabMode = raw;
       }
       continue;
     }

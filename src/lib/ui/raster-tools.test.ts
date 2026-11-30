@@ -147,6 +147,7 @@ describe('UI and canvas wiring for raster tools and raster flood fill', () => {
     const fillPanelSrc = await Bun.file(new URL('./FillPanel.svelte', import.meta.url)).text();
     const canvasSrc = await Bun.file(new URL('./CanvasView.svelte', import.meta.url)).text();
     const stateSrc = await Bun.file(new URL('./editor-state.svelte.ts', import.meta.url)).text();
+    const queueSrc = await Bun.file(new URL('../render/raster-queue.ts', import.meta.url)).text();
 
     // Editor filters visible panels, phone layout, and shelf by layer kind and skips vector bucket warning on raster
     expect(editorSrc).toContain('const layerPanels = $derived(editor.arranging ? editor.panels : editor.activePanels)');
@@ -171,8 +172,8 @@ describe('UI and canvas wiring for raster tools and raster flood fill', () => {
     // EditorState commits raster strokes for all rasterizable primitives and commits raster fills via the raster queue
     expect(stateSrc).toContain('if (isRasterStrokeTool(stroke.tool))');
     expect(stateSrc).toContain('commitRasterFill(');
-    expect(stateSrc).toContain('this.queueRasterJob(row, frame, { fill: { resolve, preview } })');
-    expect(stateSrc).toContain('return this.rasterJobs.filter((job) => job.row === row && this.rasterStrokeFrame(job) === this.activeFrame).at(-1)');
+    expect(stateSrc).toContain('this.queueRasterJob(row, frame, { fill: { resolve, preview, ...meta } })');
+    expect(stateSrc).toContain('get pendingRasterOps(): readonly PendingRasterOp[]');
 
     // F7: CanvasView detaches rasterFillGesture synchronously on pointerup before committing
     // F2 + F8: CanvasView reserves commitRasterFill synchronously on pointerup and checks stale cel via resolveQueuedRasterFill
@@ -180,7 +181,7 @@ describe('UI and canvas wiring for raster tools and raster flood fill', () => {
     expect(onPointerUpStart).toBeGreaterThan(-1);
     const pointerUpIdx = canvasSrc.indexOf('if (rasterFillGesture && e.pointerId === rasterFillGesture.controller.pointerId)', onPointerUpStart);
     expect(pointerUpIdx).toBeGreaterThan(onPointerUpStart);
-    const pointerUpBlock = canvasSrc.slice(pointerUpIdx, pointerUpIdx + 3800);
+    const pointerUpBlock = canvasSrc.slice(pointerUpIdx, pointerUpIdx + 4400);
     expect(pointerUpBlock.indexOf('rasterFillGesture = null;')).toBeGreaterThan(-1);
     expect(pointerUpBlock.indexOf('editor.commitRasterFill(')).toBeGreaterThan(pointerUpBlock.indexOf('rasterFillGesture = null;'));
     expect(pointerUpBlock).toContain('resolveQueuedRasterFill(locateTarget,');
@@ -191,6 +192,7 @@ describe('UI and canvas wiring for raster tools and raster flood fill', () => {
     expect(canvasSrc).not.toContain('computeRasterFillMask(');
     expect(canvasSrc).not.toContain('applyRasterFillMask(');
     expect(canvasSrc).toContain('const priorWrites = editor.settleRasterStrokes();');
-    expect(stateSrc).toContain('const locateTarget = (): RasterFillTarget | null =>');
+    expect(queueSrc).toContain('const locateTarget = (): RasterFillTarget | null =>');
+    expect(stateSrc).toContain('new RasterWriteQueue(');
   });
 });

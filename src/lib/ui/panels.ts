@@ -12,6 +12,8 @@
 
 import { plugins } from '../plugins';
 import type { RegisteredTool } from '../plugins/registry';
+import { DEFAULT_RASTER_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
+import type { RasterBrushEntry, RasterBrushRegistry } from '../raster-brushes/registry';
 import { t } from '../i18n';
 
 /** What the rail draws for a tool, whoever added it. */
@@ -548,6 +550,20 @@ export function isRasterTool(tool: string): boolean {
   }
   const spec = toolSpec(tool);
   return !!spec?.stroke && !spec.press;
+}
+
+/**
+ * Resolves the active raster brush entry on a raster layer with safe fallback
+ * when the stored `rasterBrushId` was removed. Returns `null` on vector layers
+ * so vector tools remain unaffected.
+ */
+export function resolveRasterBrushEntry(
+  rasterBrushId: string | null | undefined,
+  isRasterLayer: boolean,
+  registry: RasterBrushRegistry = rasterBrushes,
+): RasterBrushEntry | null {
+  if (!isRasterLayer) return null;
+  return registry.resolve(rasterBrushId, DEFAULT_RASTER_BRUSH_ID) ?? null;
 }
 
 /**

@@ -541,3 +541,77 @@ describe('brush opacity', () => {
     expect(controller.takeCommitted()!.tool).toEqual({ kind: 'contour', geometry: 'line', color: '#ff0000', opacity: 30 });
   });
 });
+
+describe('extended PointerSample metadata and coalesced unpacking', () => {
+  it('preserves tiltX, tiltY, twist, timeStamp, pointerType on coalesced samples without affecting vector profiles', async () => {
+    const event: profiles.PointerSample = {
+      pointerId: 7,
+      isPrimary: true,
+      x: 100,
+      y: 200,
+      pressure: 0.6,
+      tiltX: 15,
+      tiltY: -20,
+      twist: 45,
+      timeStamp: 120,
+      pointerType: 'pen',
+      coalesced: [
+        {
+          pointerId: 7,
+          isPrimary: true,
+          x: 80,
+          y: 160,
+          pressure: 0.4,
+          tiltX: 10,
+          tiltY: -10,
+          twist: 30,
+          timeStamp: 105,
+          pointerType: 'pen',
+        },
+        {
+          pointerId: 99,
+          isPrimary: false,
+          x: 999,
+          y: 999,
+          timeStamp: 110,
+          pointerType: 'touch',
+        },
+        {
+          pointerId: 7,
+          isPrimary: true,
+          x: 100,
+          y: 200,
+          pressure: 0.6,
+          tiltX: 15,
+          tiltY: -20,
+          twist: 45,
+          timeStamp: 120,
+          pointerType: 'pen',
+        },
+      ],
+    };
+
+    const unpacked = profiles.unpackPointerSamples(event);
+    expect(unpacked).toHaveLength(2);
+    expect(unpacked[0]).toMatchObject({ x: 80, y: 160, pressure: 0.4, tiltX: 10, tiltY: -10, twist: 30, timeStamp: 105, pointerType: 'pen' });
+    expect(unpacked[1]).toMatchObject({ x: 100, y: 200, pressure: 0.6, tiltX: 15, tiltY: -20, twist: 45, timeStamp: 120, pointerType: 'pen' });
+
+    // Vector PointerStrokeController remains unaffected by extended fields
+    const controller = new profiles.PointerStrokeController(() => ({
+      descriptor: { kind: 'pencil', geometry: 'smooth', width: 24, color: '#000000' },
+      rules: toonopRules({ width: 24, color: '#000000', fill: '#ffffff', smooth: 1, minDistance: 0 }),
+    }));
+    expect(controller.pointerDown(event)).toBe(true);
+    expect(controller.pointerUp({ ...event, x: 140, y: 220, coalesced: undefined })).toBe(true);
+    const committed = controller.takeCommitted();
+    expect(committed).not.toBeNull();
+    expect(committed!.points.length).toBeGreaterThanOrEqual(4);
+
+    // CanvasView.svelte captures extended PointerSample fields in toPointerSample
+    const canvasSrc = await Bun.file(new URL('../ui/CanvasView.svelte', import.meta.url)).text();
+    const fn = canvasSrc.match(/function toPointerSample[^]*?\n {2}}/)?.[0] ?? '';
+    for (const field of ['tiltX', 'tiltY', 'twist', 'timeStamp', 'pointerType']) {
+      expect(fn).toContain(field);
+    }
+  });
+});

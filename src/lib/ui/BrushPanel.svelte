@@ -9,6 +9,7 @@
   import { SIZE_TRACK, positionOfSize, sizeAtPosition, sizeByKey } from './size-scale';
   import { tick } from 'svelte';
   import Icon from './Icon.svelte';
+  import RasterBrushPicker from './RasterBrushPicker.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { t } from '../i18n';
 
@@ -42,6 +43,11 @@
   let trigger = $state<HTMLButtonElement | null>(null);
   let picking = $state(false);
   let at = $state<{ x: number; y: number; room: number | null }>({ x: 0, y: 0, room: null });
+
+  const showRasterPresets = $derived(
+    editor.activeLayerIsRaster && (editor.tool === 'pencil' || editor.tool === 'eraser'),
+  );
+  const activeDab = $derived(editor.activeDabPreset);
 
   /**
    * Under the button, or above it when the bottom of the window is too near.
@@ -274,6 +280,23 @@
 <svelte:window onresize={() => picking && place()} onscrollcapture={() => picking && place()} onpointerdown={pressedElsewhere} />
 
 <div class="box brush-box" role="group" aria-label={t('brush.box')}>
+  {#if showRasterPresets}
+    <RasterBrushPicker {editor} />
+  {/if}
+  {#if activeDab}
+    {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
+    {@render slider(t('brush.sizes_group'), activeDab.size.min, activeDab.size.max, editor.dabSize, (v) => editor.setDabSize(v), true)}
+    {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
+    {@render slider(t('brush.opacity'), 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
+    {@render heading(t('brush.flow'), t('brush.flow_hint'))}
+    {@render slider(t('brush.flow'), 1, 100, editor.dabFlowPct, (v) => editor.setDabFlow(v))}
+    {#if activeDab.tip.kind === 'procedural'}
+      {@render heading(t('brush.hardness'), t('brush.hardness_hint'))}
+      {@render slider(t('brush.hardness'), 0, 100, editor.dabHardnessPct, (v) => editor.setDabHardness(v))}
+    {/if}
+    {@render heading(t('brush.spacing'), t('brush.spacing_hint'))}
+    {@render slider(t('brush.spacing'), 2, 500, editor.dabSpacingPct, (v) => editor.setDabSpacing(v))}
+  {:else}
   <!-- Only where there is something to switch to: the feather and the pixel
        have no other form, so the list would offer a choice of one. -->
   {#if offered}
@@ -372,6 +395,7 @@
         onchange={(e) => editor.setBrushBuildup(e.currentTarget.checked)}
       />
     </label>
+  {/if}
   {/if}
   <!-- One switch for every brush: it says whether the pen's pressure is
        listened to at all, and it is where the line is set up, not in the

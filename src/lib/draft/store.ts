@@ -73,6 +73,8 @@ export interface DraftState {
   layerColors?: number[];
   /** Layers locked against new edits, bottom-up; absent on records written before locks existed. */
   layerLocks?: boolean[];
+  /** Selected raster brush preset ID on raster layers; safely falls back if removed. */
+  rasterBrushId?: string;
 }
 
 /** One saved session: the document plus when it was last written. */

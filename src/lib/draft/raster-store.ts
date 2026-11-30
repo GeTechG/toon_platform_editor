@@ -1,4 +1,5 @@
 import type { ReadRasterAsset } from '../format/project';
+import { rasterMemoryBudgets } from '../raster-brushes/memory-tier';
 
 const DB_NAME = 'toon-editor-raster';
 const STORE = 'raster-cels';
@@ -13,7 +14,9 @@ type StoredRaster = { id: string; bytes: ArrayBuffer };
 let shared: { factory: IDBFactory; db: Promise<IDBDatabase> } | undefined;
 const unsaved = new Map<string, Blob>();
 let unsavedBytes = 0;
-const UNSAVED_BUDGET = 32 * 1024 * 1024;
+function unsavedBudget(): number {
+  return rasterMemoryBudgets().unsavedRasterBytes;
+}
 const WORKSPACES = Symbol.for('toonop.raster.workspaces');
 const realm = globalThis as typeof globalThis & { [WORKSPACES]?: Map<string, () => Iterable<string>> };
 const workspaces = realm[WORKSPACES] ??= new Map();
@@ -165,7 +168,7 @@ export async function keepRasterAsset(hash: string, blob: Blob): Promise<boolean
     return true;
   } catch (err) {
     if (!unsaved.has(hash)) {
-      if (unsavedBytes + blob.size > UNSAVED_BUDGET) throw err;
+      if (unsavedBytes + blob.size > unsavedBudget()) throw err;
       unsaved.set(hash, blob);
       unsavedBytes += blob.size;
     }

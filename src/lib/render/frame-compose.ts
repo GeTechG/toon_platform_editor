@@ -74,6 +74,34 @@ export interface GhostFrame {
  * shape decides what it paints — an eraser cutting alpha, a pen filling what
  * it encloses — brings `paint`, and the composer draws it whole every frame.
  */
+/**
+ * One tool-agnostic queued layer operation replayed in order into the shared
+ * `#pendingSettled` buffer (and optionally `#liveMask` for masked paint/erase)
+ * before the active layer's opacity/blend look is applied.
+ */
+export interface PendingLayerOp {
+  readonly key: string;
+  readonly mode: 'direct' | 'masked' | 'replace';
+  readonly erase?: boolean;
+  readonly alpha?: number;
+  readonly paint: (target: Canvas2DLike) => void;
+}
+
+/**
+ * Tool-agnostic incremental live painting interface (e.g. `Δdabs` each frame)
+ * using either `#live` directly or the shared `#liveMask` scratch buffer.
+ */
+export interface LiveIncremental {
+  readonly count: number;
+  readonly rebuildVersion?: number;
+  readonly masked?: boolean;
+  readonly erase?: boolean;
+  readonly alpha?: number;
+  readonly paintRange: (target: Canvas2DLike, fromIndex: number, toIndex: number) => void;
+  /** Optional canvas-space bounding box of `[fromIndex, toIndex)` for dirty-rect compositing. */
+  readonly dirtyRect?: (fromIndex: number, toIndex: number) => { x: number; y: number; width: number; height: number } | null;
+}
+
 export interface LiveLine {
   /** The gesture this line belongs to; a new one starts the buffer over. */
   readonly id: number;
@@ -87,6 +115,8 @@ export interface LiveLine {
   readonly paint?: (target: Canvas2DLike) => void;
   /** Declarative equivalent of `paint` for non-Canvas2D backends (WebGL2). */
   readonly spec?: DeclarativeLiveStroke;
+  /** Incremental range-painted live operation (e.g. raster dab stroke). */
+  readonly incremental?: LiveIncremental;
   /** Points of an incremental line, or the outline a flat stroke may fill. */
   readonly points?: readonly number[];
   readonly geometry?: StrokeGeometry;
@@ -107,6 +137,8 @@ export interface FrameScene {
   readonly cellAt?: (layer: number, frame: number) => Frame | undefined;
   /** Ghost frames, and the layers each of them is flattened from. */
   readonly ghosts?: { readonly frames: readonly GhostFrame[]; readonly layers: readonly number[] };
+  /** Ordered pending layer operations replayed before `live` and layer look. */
+  readonly pendingOps?: readonly PendingLayerOp[];
   readonly live?: LiveLine | null;
   /** What the whole frame is blitted at; a profile dims the frame being drawn. */
   readonly alpha?: number;
@@ -212,6 +244,13 @@ export class FrameComposer {
 
   /** The active layer plus the settled part of the line under the hand. */
   #live: ComposeBuffer | undefined;
+  /** Single reusable buffer holding active base + ordered pending raster operations. */
+  #pendingSettled: ComposeBuffer | undefined;
+  #pendingSeed = '';
+  /** Single reusable scratch/mask buffer shared by erase positive masks and wash strokes. */
+  #liveMask: ComposeBuffer | undefined;
+  #liveDabPainted = 0;
+  #liveDabRebuild = 0;
   /** The whole frame, when it is blitted at an alpha below one. */
   #composite: ComposeBuffer | undefined;
   /** The ghosts flattened at their alphas, over the layers below when the stack takes them in. */
@@ -277,23 +316,26 @@ export class FrameComposer {
    */
   dispose(): void {
     const buffers = [...this.#belowBuffers, this.#active, ...this.#aboveBuffers, this.#looked, this.#scratch, this.#mask, this.#coatBase, this.#coatMarks,
-      this.#live, this.#composite, this.#under, ...this.#ghosts.drain()];
+      this.#live, this.#pendingSettled, this.#liveMask, this.#composite, this.#under, ...this.#ghosts.drain()];
     this.#cells?.dispose();
     for (const buffer of buffers) {
       buffer?.size(0, 0);
     }
-    this.#active = this.#looked = this.#scratch = this.#live = this.#composite = this.#under = undefined;
+    this.#active = this.#looked = this.#scratch = this.#live = this.#pendingSettled = this.#liveMask = this.#composite = this.#under = undefined;
     this.#mask = this.#coatBase = this.#coatMarks = undefined;
     this.#belowBuffers = [];
     this.#aboveBuffers = [];
     this.#belowChunks = [];
     this.#aboveChunks = [];
     this.#underSeed = '';
+    this.#pendingSeed = '';
     this.#stale = true;
     this.#width = 0;
     this.#height = 0;
     this.#liveSeed = '';
     this.#livePainted = 0;
+    this.#liveDabPainted = 0;
+    this.#liveDabRebuild = 0;
   }
 
   /**
@@ -325,7 +367,8 @@ export class FrameComposer {
       this.#width = width;
       this.#height = height;
     }
-    const active = this.#withLive(scene, width, height);
+    const pendingBase = this.#withPending(scene, width, height);
+    const active = this.#withLive(scene, width, height, pendingBase);
     const alpha = scene.alpha ?? 1;
     const paper = !scene.blend && scene.paper !== undefined && showsBlend(scene.doc) ? scene.paper : undefined;
     // The layers below flatten with the ghosts when they are one plain buffer;
@@ -596,27 +639,182 @@ export class FrameComposer {
   }
 
   /**
+   * Replays all ordered pending layer operations onto a single reusable
+   * `#pendingSettled` buffer over `this.#active` (releasing both `#pendingSettled`
+   * and `#liveMask` to `0×0` when the queue empties).
+   */
+  #withPending(scene: FrameScene, width: number, height: number): ComposeBuffer {
+    const ops = scene.pendingOps;
+    if (!ops || ops.length === 0) {
+      if (this.#pendingSettled) {
+        this.#pendingSettled.size(0, 0);
+      }
+      this.#pendingSeed = '';
+      if (!scene.live?.incremental && this.#liveMask) {
+        this.#liveMask.size(0, 0);
+      }
+      return this.#active!;
+    }
+    const { viewport } = scene;
+    const opKey = ops.map((op) => op.key).join(',');
+    const seed = `${this.#serial}:${width}x${height}@${viewport.scale}:${viewport.dpr}:${viewport.panX ?? 0}:${viewport.panY ?? 0}|${opKey}`;
+    const settled = (this.#pendingSettled ??= this.#make());
+    if (seed === this.#pendingSeed) {
+      return settled;
+    }
+    this.#pendingSeed = '';
+    settled.size(width, height);
+    settled.clear();
+    blitLayer(this.#active!.image, settled.ctx);
+
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.mode === 'replace') {
+        settled.clear();
+        op.paint(settled.ctx);
+      } else if (op.mode === 'masked') {
+        const mask = (this.#liveMask ??= this.#make());
+        mask.size(width, height);
+        mask.clear();
+        op.paint(mask.ctx);
+        const sctx = settled.ctx as ComposeTarget;
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.globalCompositeOperation = op.erase ? 'destination-out' : 'source-over';
+        sctx.globalAlpha = op.alpha ?? 1;
+        try {
+          sctx.drawImage(mask.image, 0, 0);
+        } finally {
+          sctx.globalCompositeOperation = 'source-over';
+          sctx.globalAlpha = 1;
+        }
+      } else {
+        settled.ctx.globalCompositeOperation = op.erase ? 'destination-out' : 'source-over';
+        try {
+          op.paint(settled.ctx);
+        } finally {
+          settled.ctx.globalCompositeOperation = 'source-over';
+        }
+      }
+    }
+    this.#pendingSeed = seed;
+    return settled;
+  }
+
+  /**
    * The active layer with the line under the hand on it. A line that can be
    * added to leaves its settled part here between frames; one that cannot is
    * laid down whole, every frame, over a fresh copy of the layer.
    */
-  #withLive(scene: FrameScene, width: number, height: number): ComposeBuffer {
+  #withLive(scene: FrameScene, width: number, height: number, base: ComposeBuffer): ComposeBuffer {
     const live = scene.live;
     if (!live) {
       this.#liveSeed = '';
       this.#livePainted = 0;
-      return this.#active!;
+      this.#liveDabPainted = 0;
+      this.#liveDabRebuild = 0;
+      return base;
     }
     const buffer = (this.#live ??= this.#make());
     buffer.size(width, height);
     const ctx = buffer.ctx;
     const { viewport } = scene;
-    const seed = `${live.id}:${this.#serial}:${width}x${height}`
+    const seed = `${live.id}:${this.#serial}:${this.#pendingSeed}:${width}x${height}`
       + `@${viewport.scale}:${viewport.panX}:${viewport.panY}`;
     const reseed = (): void => {
       buffer.clear();
-      ctx.drawImage(this.#active!.image, 0, 0);
+      ctx.drawImage(base.image, 0, 0);
     };
+    if (live.incremental) {
+      const inc = live.incremental;
+      const rebuildVersion = inc.rebuildVersion ?? 0;
+      const needsReset = seed !== this.#liveSeed
+        || rebuildVersion !== this.#liveDabRebuild
+        || inc.count < this.#liveDabPainted;
+
+      if (!inc.masked) {
+        if (needsReset) {
+          reseed();
+          this.#liveSeed = seed;
+          this.#liveDabPainted = 0;
+          this.#liveDabRebuild = rebuildVersion;
+        }
+        if (inc.count > this.#liveDabPainted) {
+          inc.paintRange(ctx, this.#liveDabPainted, inc.count);
+          this.#liveDabPainted = inc.count;
+        }
+        return buffer;
+      }
+
+      const mask = (this.#liveMask ??= this.#make());
+      mask.size(width, height);
+      if (needsReset) {
+        mask.clear();
+        this.#liveSeed = seed;
+        this.#liveDabPainted = 0;
+        this.#liveDabRebuild = rebuildVersion;
+        if (inc.count > 0) {
+          inc.paintRange(mask.ctx, 0, inc.count);
+          this.#liveDabPainted = inc.count;
+        }
+        reseed();
+        const lctx = ctx as ComposeTarget;
+        lctx.setTransform(1, 0, 0, 1, 0, 0);
+        lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+        lctx.globalAlpha = inc.alpha ?? 1;
+        try {
+          lctx.drawImage(mask.image, 0, 0);
+        } finally {
+          lctx.globalCompositeOperation = 'source-over';
+          lctx.globalAlpha = 1;
+        }
+        return buffer;
+      }
+
+      if (inc.count <= this.#liveDabPainted) {
+        return buffer;
+      }
+
+      const prevPainted = this.#liveDabPainted;
+      inc.paintRange(mask.ctx, prevPainted, inc.count);
+      this.#liveDabPainted = inc.count;
+
+      const lctx = ctx as ComposeTarget;
+      const dirty = inc.dirtyRect?.(prevPainted, inc.count);
+      if (dirty) {
+        const rx = Math.max(0, Math.floor(dirty.x));
+        const ry = Math.max(0, Math.floor(dirty.y));
+        const rx2 = Math.min(width, Math.ceil(dirty.x + dirty.width));
+        const ry2 = Math.min(height, Math.ceil(dirty.y + dirty.height));
+        const rw = rx2 - rx;
+        const rh = ry2 - ry;
+        if (rw > 0 && rh > 0) {
+          lctx.setTransform(1, 0, 0, 1, 0, 0);
+          lctx.clearRect(rx, ry, rw, rh);
+          lctx.drawImage(base.image, rx, ry, rw, rh, rx, ry, rw, rh);
+          lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+          lctx.globalAlpha = inc.alpha ?? 1;
+          try {
+            lctx.drawImage(mask.image, rx, ry, rw, rh, rx, ry, rw, rh);
+          } finally {
+            lctx.globalCompositeOperation = 'source-over';
+            lctx.globalAlpha = 1;
+          }
+        }
+        return buffer;
+      }
+
+      reseed();
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+      lctx.globalAlpha = inc.alpha ?? 1;
+      try {
+        lctx.drawImage(mask.image, 0, 0);
+      } finally {
+        lctx.globalCompositeOperation = 'source-over';
+        lctx.globalAlpha = 1;
+      }
+      return buffer;
+    }
     if (live.flat && live.paint) {
       const tool = live.flat;
       const coatSeed = seed + ':' + tool.color + ':' + tool.opacity + ':' + ('fill' in tool ? tool.fill : '');
@@ -626,10 +824,10 @@ export class FrameComposer {
         while (start > 0 && sameFlatPaint(tool, scene.tools[strokes[start - 1].tool_id])) start--;
         this.#extendsCoat = start < strokes.length;
         if (this.#extendsCoat) {
-          const base = this.#coatBase ??= this.#make();
-          base.size(width, height);
-          base.clear();
-          renderStrokesLayer({ strokes: strokes.slice(0, start) }, scene.tools, base.ctx, viewport,
+          const coatBase = this.#coatBase ??= this.#make();
+          coatBase.size(width, height);
+          coatBase.clear();
+          renderStrokesLayer({ strokes: strokes.slice(0, start) }, scene.tools, coatBase.ctx, viewport,
             undefined, STUDIO_PATHS, () => this.#paintMask(width, height));
           const marks = this.#coatMarks ??= this.#make();
           marks.size(width, height);
@@ -653,7 +851,7 @@ export class FrameComposer {
       if (this.#extendsCoat) blitLayer(this.#coatMarks!.image, mask.ctx);
       live.paint(mask.ctx);
       buffer.clear();
-      blitLayer((this.#extendsCoat ? this.#coatBase! : this.#active!).image, ctx);
+      blitLayer((this.#extendsCoat ? this.#coatBase! : base).image, ctx);
       layLayer(mask.image, ctx, tool);
       return buffer;
     }
@@ -703,7 +901,7 @@ export class FrameComposer {
   /** The end of the live line, still moving: it goes over the frame, not into it. */
   #paintLiveTail(target: ComposeTarget, scene: FrameScene): void {
     const live = scene.live;
-    if (!live || live.paint) {
+    if (!live || live.paint || live.incremental) {
       return;
     }
     const points = live.points ?? [];

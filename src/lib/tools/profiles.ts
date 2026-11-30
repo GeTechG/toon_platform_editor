@@ -33,8 +33,27 @@ export interface PointerSample {
   y: number;
   /** Pen pressure 0..1 — only a pen reports it, and only when the setting is on. */
   pressure?: number;
+  /** Stylus X tilt in degrees (-90..90), when reported. */
+  tiltX?: number;
+  /** Stylus Y tilt in degrees (-90..90), when reported. */
+  tiltY?: number;
+  /** Stylus barrel rotation twist in degrees (0..359), when reported. */
+  twist?: number;
+  /** DOMHighResTimeStamp in milliseconds, when reported. */
+  timeStamp?: number;
+  /** Pointer device category ('mouse' | 'pen' | 'touch' | string). */
+  pointerType?: string;
   /** Already unpacked coalesced samples, when supported. */
   coalesced?: PointerSample[];
+}
+
+/**
+ * Unpacks coalesced samples belonging to `event.pointerId`, falling back to
+ * `[event]` when coalesced input is absent or empty.
+ */
+export function unpackPointerSamples(event: PointerSample): readonly PointerSample[] {
+  const coalesced = event.coalesced?.filter((sample) => sample.pointerId === event.pointerId);
+  return coalesced && coalesced.length > 0 ? coalesced : [event];
 }
 
 /**

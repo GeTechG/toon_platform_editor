@@ -9,7 +9,35 @@ import type { DraftState } from '../draft/store';
 import { keepRasterAsset, withRasterStorage } from '../draft/raster-store';
 import type { BlendMode, Cell, Frame, Layer, RasterCel, Stroke, ToonDocument } from '../format/types';
 import { cellHasInk, keyOf, resolveCell } from '../model/cells';
-import { isRasterStrokeTool, paintRasterPixels, paintRasterStroke, type RasterPaint } from '../render/raster-paint';
+import {
+  isRasterStrokeTool,
+  RasterMemoryLimitError,
+  type DabStrokeCommitPayload,
+} from '../render/raster-paint';
+import {
+  RasterWriteQueue,
+  type RasterFillJobPayload,
+  type RasterFillTarget,
+  type RasterQueueJob,
+} from '../render/raster-queue';
+import type { PendingRasterOp } from '../render/raster-pending-ops';
+import { DEFAULT_RASTER_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
+import type { DabRasterBrushEntry, RasterBrushEntry } from '../raster-brushes/registry';
+import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import {
+  isDabEntryCompatibleWithTool,
+  isNonBrushRasterTool,
+  planRasterBrushActivation,
+  planRestoredRasterBrush,
+  rememberRasterBrushSelection,
+  resolveLayerSwitchRasterBrush,
+  resolveRestoredRasterBrushId,
+  shouldActivateHydratedRasterBrush,
+  syncRasterBrushForBrushType,
+  syncRasterBrushForToolChange,
+  type RasterBrushToolMemory,
+} from '../raster-brushes/selection';
+import { RasterTipResolver, type ResolvedTipState } from '../raster-brushes/tip-resolver';
 import { cellSize } from './thumb-size';
 import { zoomBy } from './strip-window';
 import {
@@ -308,31 +336,8 @@ interface CellSnapshot {
   last?: Stroke;
 }
 
-export interface RasterFillTarget {
-  readonly layerIndex: number;
-  readonly frameIndex: number;
-  readonly cel: RasterCel | undefined;
-}
-
-export interface RasterFillJobPayload {
-  resolve: (locateTarget: () => RasterFillTarget | null) => Promise<{
-    pixels: Uint8ClampedArray;
-    width: number;
-    height: number;
-    changed: boolean;
-  } | null>;
-  preview?: HTMLCanvasElement | null;
-}
-
-interface RasterStrokeJob {
-  row: Layer;
-  frame: number;
-  original: Cell;
-  stroke?: ResolvedStroke;
-  fill?: RasterFillJobPayload;
-  invalidated?: true;
-  result?: { frame: number; cell: Cell };
-}
+export type { RasterFillTarget, RasterFillJobPayload };
+type RasterStrokeJob = RasterQueueJob;
 
 interface RasterRedo {
   snapshots: CellSnapshot[];
@@ -384,6 +389,27 @@ export class EditorState {
    * state, like the tool — a preset only says what it opens with.
    */
   brushType = $state<BrushType>('normal');
+  /** Active raster brush ID from `RasterBrushRegistry` on raster layers. */
+  rasterBrushId = $state<string>(DEFAULT_RASTER_BRUSH_ID);
+  /** Reactive bump whenever `RasterBrushRegistry` entries change. */
+  rasterBrushesVersion = $state(0);
+  /** Reactive bump whenever decoded bitmap/pipe tips change. */
+  rasterTipsVersion = $state(0);
+  /** Session-level quick slider overrides per dab preset ID (size, opacity, flow, hardness, spacing). */
+  dabOverrides = $state<Record<string, { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }>>({});
+  private rasterBrushMemory: RasterBrushToolMemory = {
+    lastPaintId: DEFAULT_RASTER_BRUSH_ID,
+    lastEraseId: 'geometry:eraser',
+  };
+  private pendingHydratedBrushId: string | null = null;
+  private pendingHydratedFallbackTool: Tool | null = null;
+  private syncingRasterBrush = false;
+  private readonly rasterTipResolver = new RasterTipResolver({
+    onChange: () => {
+      this.rasterTipsVersion += 1;
+      this.rasterBrushesVersion += 1;
+    },
+  });
   /**
    * Whether the mega-eraser has already warned this session. Session state,
    * not a setting: the reference warns again in the next tab.
@@ -545,9 +571,42 @@ export class EditorState {
   /** A layer move undo took back, with the shape undo left — redo offers it while that stands. */
   redoStructure = $state.raw<{ edit: StructureEdit; back: StructureSnapshot } | null>(null);
   private rasterRedo = $state.raw<RasterRedo[]>([]);
-  private rasterJobs = $state.raw<RasterStrokeJob[]>([]);
-  private rasterWrites = Promise.resolve();
-  private rasterRevisions = new WeakMap<Frame, Frame>();
+  private rasterJobs = $state.raw<readonly RasterStrokeJob[]>([]);
+  /** True while at least one committed raster cel is held session-only in memory pending IDB flush. */
+  hasSessionOnlyRasterAssets = $state(false);
+  /** Display handoff hook invoked synchronously right after a raster job commits to `doc`. */
+  onRasterJobCommitted: ((row: Layer, frame: number, newCel: RasterCel | undefined, op: PendingRasterOp) => void) | null = null;
+  private readonly rasterQueue = new RasterWriteQueue({
+    doc: () => this.doc,
+    keepAsset: keepRasterAsset,
+    withStorage: withRasterStorage,
+    applyCel: (layer, at, cel, durable) => {
+      const snapshots = this.snapshotCells({ layers: [layer], frames: [at] });
+      this.#write((doc) => replaceRasterCel(doc, layer, at, cel));
+      this.pushEdit(snapshots);
+      if (!durable) {
+        this.hasSessionOnlyRasterAssets = true;
+        this.canvasHint = { text: t('canvas.raster_storage') };
+      }
+    },
+    onCommitted: (row, at, newCel, op) => {
+      this.onRasterJobCommitted?.(row, at, newCel, op);
+    },
+    onJobsChange: (jobs) => {
+      this.rasterJobs = jobs;
+    },
+    onRejected: () => {
+      this.canvasHint = { text: t('canvas.raster_unavailable') };
+    },
+    onError: (err) => {
+      console.warn('raster edit could not be finished:', err);
+      this.canvasHint = {
+        text: err instanceof RasterMemoryLimitError
+          ? t('canvas.raster_memory_limit')
+          : t('canvas.raster_unavailable'),
+      };
+    },
+  });
   private lastVectorTool: Tool = 'pencil';
   private lastRasterTool: Tool | null = null;
   private timelineRevision = 0;
@@ -729,6 +788,22 @@ export class EditorState {
       this.defaultBrush = saved.drawing.defaultBrush;
       this.byTool = copyBrushes(saved.drawing.byTool);
       this.brushType = saved.drawing.brushType;
+      if (saved.drawing.rasterBrushId) {
+        rasterBrushes.syncPluginPrimitives(plugins.tools());
+        const restored = resolveRestoredRasterBrushId(
+          saved.drawing.rasterBrushId,
+          rasterBrushes,
+          typeof indexedDB === 'undefined',
+          DEFAULT_RASTER_BRUSH_ID,
+        );
+        this.rasterBrushId = restored.brushId;
+        this.pendingHydratedBrushId = restored.pendingHydrationId;
+        this.pendingHydratedFallbackTool = restored.pendingHydrationId !== null && this.activeLayerIsRaster && !isNonBrushRasterTool(this.tool)
+          ? this.tool
+          : null;
+      } else {
+        this.rasterBrushId = DEFAULT_RASTER_BRUSH_ID;
+      }
       this.pickSource = saved.drawing.pickSource;
       this.panelHeight = saved.drawing.panelHeight;
       this.sides = saved.drawing.sides;
@@ -753,6 +828,9 @@ export class EditorState {
     // Without a name here the row falls back to its position, and the moment
     // a second layer slid in under it both rows would read «Слой 2».
     this.#write((doc) => renameLayer(doc, 0, t('layer.default_name', { n: 1 })));
+    if (typeof indexedDB !== 'undefined') {
+      void this.refreshRasterBrushPresets();
+    }
   }
 
   /** Behavior profile of the active preset (palette, eraser rule, onion side, frames, playback). */
@@ -808,6 +886,8 @@ export class EditorState {
   get brushRange(): { min: number; max: number } {
     // The magnet's size is its radius, on the same sliders (owner, 2026-11-11).
     if (this.tool === 'magnet') return { min: MAGNET_RADIUS_MIN, max: MAGNET_RADIUS_MAX };
+    const dab = this.activeDabPreset;
+    if (dab) return { min: Math.max(1, Math.round(dab.size.min)), max: Math.max(1, Math.round(dab.size.max)) };
     return widthRange(this.widthRules?.range, brushCeiling(this.ux));
   }
 
@@ -870,7 +950,10 @@ export class EditorState {
    * (owner, 2026-11-11: the strip must size the magnet too).
    */
   get brushSizeLogical(): number {
-    return this.tool === 'magnet' ? this.settings.magnetRadius : this.brush.width;
+    if (this.tool === 'magnet') return this.settings.magnetRadius;
+    const dab = this.activeDabPreset;
+    if (dab) return Math.round(dab.size.default);
+    return this.brush.width;
   }
 
   /**
@@ -888,6 +971,10 @@ export class EditorState {
       this.setMagnetRadius(value);
       return;
     }
+    if (this.activeDabEntry) {
+      this.setDabSize(value);
+      return;
+    }
     const range = this.brushRange;
     this.editBrush({ width: Math.min(range.max, Math.max(range.min, Math.round(value))) });
   }
@@ -895,7 +982,182 @@ export class EditorState {
   /** The type picked in the brush box: it stays until the next preset, reloads included. */
   setBrushType(type: BrushType): void {
     this.brushType = type;
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.rasterBrushId = syncRasterBrushForBrushType(type, this.rasterBrushId, rasterBrushes);
     this.persistUiConfig();
+  }
+
+  /** Reloads persisted `toonop-brushes` presets from IndexedDB into the studio registry. */
+  async refreshRasterBrushPresets(): Promise<number> {
+    const loaded = await this.rasterTipResolver.hydrateRegistry(rasterBrushes);
+    if (this.pendingHydratedBrushId) {
+      const requested = this.pendingHydratedBrushId;
+      const fallbackTool = this.pendingHydratedFallbackTool;
+      this.pendingHydratedBrushId = null;
+      this.pendingHydratedFallbackTool = null;
+      rasterBrushes.syncPluginPrimitives(plugins.tools());
+      const resolved = resolveRestoredRasterBrushId(requested, rasterBrushes, true, DEFAULT_RASTER_BRUSH_ID);
+      if (this.rasterBrushId === requested) {
+        this.rasterBrushId = resolved.brushId;
+        const entry = rasterBrushes.get(resolved.brushId);
+        if (entry) {
+          rememberRasterBrushSelection(entry, this.rasterBrushMemory);
+          if (shouldActivateHydratedRasterBrush(this.activeLayerIsRaster, this.tool, fallbackTool)) {
+            const plan = planRasterBrushActivation(entry, isRasterTool);
+            if (plan.ok) {
+              this.syncingRasterBrush = true;
+              try {
+                if (plan.brushType) this.brushType = plan.brushType;
+                if (this.tool !== plan.tool) this.hold(plan.tool);
+              } finally {
+                this.syncingRasterBrush = false;
+              }
+            }
+          }
+        }
+      }
+    }
+    const active = this.activeDabPreset;
+    if (active && active.tip.kind !== 'procedural') {
+      void this.ensureRasterBrushTipReady(active);
+    }
+    return loaded;
+  }
+
+  /** Resolves bitmap/pipe tip pixels synchronously from the bounded cache (or starts async decode). */
+  resolveDabTipPixels(preset: RasterBrushPresetBodyV1): ResolvedTipState {
+    void this.rasterTipsVersion;
+    const state = this.rasterTipResolver.resolve(preset);
+    if (state.status === 'missing') {
+      this.canvasHint = { text: t('brush.tip_missing') };
+    }
+    return state;
+  }
+
+  /** Ensures a bitmap/pipe tip asset is decoded into the bounded cache; surfaces missing/corrupt assets. */
+  async ensureRasterBrushTipReady(preset: RasterBrushPresetBodyV1): Promise<boolean> {
+    const res = await this.rasterTipResolver.ensureReady(preset);
+    if (!res.ok) {
+      this.canvasHint = { text: t('brush.tip_missing') };
+      return false;
+    }
+    return true;
+  }
+
+  /** All registered raster brushes (classic `geometry` and declarative `dab` presets). */
+  get rasterBrushList(): readonly RasterBrushEntry[] {
+    void this.pluginsVersion;
+    void this.rasterBrushesVersion;
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    return rasterBrushes.list();
+  }
+
+  /** Resolved raster brush entry for the active raster layer (with safe fallback). */
+  get activeRasterBrush(): RasterBrushEntry | null {
+    if (!this.activeLayerIsRaster) return null;
+    void this.pluginsVersion;
+    void this.rasterBrushesVersion;
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    return rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID) ?? null;
+  }
+
+  /** Active `dab` brush entry when on a raster layer using a `dab` preset with a matching paint/erase tool. */
+  get activeDabEntry(): DabRasterBrushEntry | null {
+    if (!this.activeLayerIsRaster) return null;
+    const entry = this.activeRasterBrush;
+    return isDabEntryCompatibleWithTool(entry, this.tool) ? entry : null;
+  }
+
+  get isDabBrushActive(): boolean {
+    return this.activeDabEntry !== null;
+  }
+
+  /** Active `dab` preset with quick slider overrides applied (for live preview & commit). */
+  get activeDabPreset(): RasterBrushPresetBodyV1 | null {
+    const entry = this.activeDabEntry;
+    if (!entry) return null;
+    const base = entry.preset;
+    const ov = this.dabOverrides[entry.id];
+    if (!ov) return base;
+    const tip = base.tip.kind === 'procedural' && ov.hardness !== undefined
+      ? { ...base.tip, hardness: ov.hardness }
+      : base.tip;
+    const stroke = ov.spacing !== undefined
+      ? { ...base.stroke, spacing: ov.spacing }
+      : base.stroke;
+    const paint = {
+      ...base.paint,
+      ...(ov.opacity !== undefined ? { opacity: ov.opacity } : {}),
+      ...(ov.flow !== undefined ? { flow: ov.flow } : {}),
+    };
+    return {
+      ...base,
+      size: ov.size !== undefined ? { ...base.size, default: ov.size } : base.size,
+      tip,
+      stroke,
+      paint,
+    };
+  }
+
+  get dabSize(): number {
+    const preset = this.activeDabPreset;
+    return preset ? Math.round(preset.size.default) : this.brushSizeLogical;
+  }
+
+  get dabOpacityPct(): number {
+    const preset = this.activeDabPreset;
+    return preset ? Math.round(preset.paint.opacity * 100) : this.brushOpacity;
+  }
+
+  get dabFlowPct(): number {
+    const preset = this.activeDabPreset;
+    return preset ? Math.round(preset.paint.flow * 100) : 100;
+  }
+
+  get dabHardnessPct(): number {
+    const preset = this.activeDabPreset;
+    return preset && preset.tip.kind === 'procedural' ? Math.round(preset.tip.hardness * 100) : 100;
+  }
+
+  get dabSpacingPct(): number {
+    const preset = this.activeDabPreset;
+    return preset ? Math.round(preset.stroke.spacing * 100) : 12;
+  }
+
+  private editDabOverride(patch: { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }): void {
+    const entry = this.activeDabEntry;
+    if (!entry) return;
+    this.dabOverrides = {
+      ...this.dabOverrides,
+      [entry.id]: { ...this.dabOverrides[entry.id], ...patch },
+    };
+  }
+
+  setDabSize(value: number): void {
+    const entry = this.activeDabEntry;
+    if (!entry || !Number.isFinite(value)) return;
+    const { min, max } = entry.preset.size;
+    this.editDabOverride({ size: Math.min(max, Math.max(min, Math.round(value))) });
+  }
+
+  setDabOpacity(pct: number): void {
+    if (!Number.isFinite(pct)) return;
+    this.editDabOverride({ opacity: Math.min(100, Math.max(1, Math.round(pct))) / 100 });
+  }
+
+  setDabFlow(pct: number): void {
+    if (!Number.isFinite(pct)) return;
+    this.editDabOverride({ flow: Math.min(100, Math.max(1, Math.round(pct))) / 100 });
+  }
+
+  setDabHardness(pct: number): void {
+    if (!Number.isFinite(pct)) return;
+    this.editDabOverride({ hardness: Math.min(100, Math.max(0, Math.round(pct))) / 100 });
+  }
+
+  setDabSpacing(pct: number): void {
+    if (!Number.isFinite(pct)) return;
+    this.editDabOverride({ spacing: Math.min(500, Math.max(2, Math.round(pct))) / 100 });
   }
 
   setBrushSmooth(value: number): void {
@@ -1024,6 +1286,34 @@ export class EditorState {
     this.hold(back === 'pencil' ? toolAfterColorChange(this.brushColor, this.ux) ?? back : back);
   }
 
+  /** Selects a raster brush entry (`dab` or `geometry`) atomically on a raster layer. */
+  setRasterBrush(id: string): void {
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    const resolved = rasterBrushes.resolve(id, DEFAULT_RASTER_BRUSH_ID);
+    if (!resolved) return;
+    const plan = planRasterBrushActivation(resolved, isRasterTool);
+    if (!plan.ok || !this.leaveTransform()) return;
+    this.syncingRasterBrush = true;
+    try {
+      if (plan.brushType) {
+        this.brushType = plan.brushType;
+      }
+      if (this.tool !== plan.tool) {
+        this.hold(plan.tool);
+      }
+      this.pendingHydratedBrushId = null;
+      this.pendingHydratedFallbackTool = null;
+      this.rasterBrushId = resolved.id;
+      rememberRasterBrushSelection(resolved, this.rasterBrushMemory);
+      if (resolved.hostOp === 'dab' && resolved.preset.tip.kind !== 'procedural') {
+        void this.ensureRasterBrushTipReady(resolved.preset);
+      }
+    } finally {
+      this.syncingRasterBrush = false;
+    }
+    this.persistUiConfig();
+  }
+
   /**
    * Reference `Picker.Selected`: picking the pipette opens the browser's own
    * eyedropper, which reads anywhere on screen. Off by setting, and absent in
@@ -1062,6 +1352,20 @@ export class EditorState {
     toolSpec(this.tool)?.deactivate?.(this.pluginHost());
     this.closePluginWindow();
     this.tool = tool;
+    if (!this.syncingRasterBrush && this.activeLayerIsRaster) {
+      this.pendingHydratedFallbackTool = null;
+      rasterBrushes.syncPluginPrimitives(plugins.tools());
+      const synced = syncRasterBrushForToolChange(
+        tool,
+        this.rasterBrushId,
+        this.brushType,
+        this.rasterBrushMemory,
+        rasterBrushes,
+      );
+      if (synced !== this.rasterBrushId) {
+        this.rasterBrushId = synced;
+      }
+    }
     // Only on the way in: picked again, it is already active, and a second
     // activate with no deactivate between opened its window twice.
     toolSpec(tool)?.activate?.(this.pluginHost());
@@ -1446,6 +1750,7 @@ export class EditorState {
    * when moving between vector and raster layers.
    */
   private syncToolForLayerKind(wasRaster: boolean): void {
+    const prevLastRasterTool = this.lastRasterTool;
     const next = switchToolForLayerKind(
       wasRaster,
       this.activeLayerIsRaster,
@@ -1457,8 +1762,36 @@ export class EditorState {
     this.lastVectorTool = next.memory.lastVectorTool;
     this.lastRasterTool = next.memory.lastRasterTool;
     this.previousDrawingTool = next.previousDrawingTool;
-    if (next.tool !== this.tool) {
-      this.hold(next.tool);
+
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    const resolved = resolveLayerSwitchRasterBrush({
+      wasRaster,
+      isRaster: this.activeLayerIsRaster,
+      currentTool: this.tool,
+      fallbackTool: next.tool,
+      prevLastRasterTool,
+      currentBrushId: this.rasterBrushId,
+      currentBrushType: this.brushType,
+      pendingHydrationFallbackTool: this.pendingHydratedFallbackTool,
+      memory: this.rasterBrushMemory,
+      registry: rasterBrushes,
+      hydrated: this.rasterTipResolver.hydrated || typeof indexedDB === 'undefined',
+      isEligibleRasterTool: isRasterTool,
+    });
+    this.syncingRasterBrush = resolved.preserveBrushId;
+    try {
+      if (resolved.brushType) {
+        this.brushType = resolved.brushType;
+      }
+      if (resolved.tool !== this.tool) {
+        this.hold(resolved.tool);
+      }
+      if (resolved.brushId !== this.rasterBrushId) {
+        this.rasterBrushId = resolved.brushId;
+      }
+      this.pendingHydratedFallbackTool = resolved.pendingHydrationFallbackTool;
+    } finally {
+      this.syncingRasterBrush = false;
     }
   }
 
@@ -2000,6 +2333,7 @@ export class EditorState {
       palette: this.palette.slice(),
       layerColors: this.layerColors.slice(),
       layerLocks: this.layerLocks.slice(),
+      rasterBrushId: this.rasterBrushId,
     };
   }
 
@@ -2041,6 +2375,38 @@ export class EditorState {
       // Put back, not picked afresh: a pipette picked opened the browser's
       // screen eyedropper over the draft that had just been opened.
       this.restoreTool(saved.tool as Tool);
+    }
+    if (typeof saved.rasterBrushId === 'string' && saved.rasterBrushId.trim().length > 0) {
+      rasterBrushes.syncPluginPrimitives(plugins.tools());
+      const restored = planRestoredRasterBrush(
+        saved.tool,
+        saved.rasterBrushId,
+        this.activeLayerIsRaster,
+        rasterBrushes,
+        this.rasterTipResolver.hydrated || typeof indexedDB === 'undefined',
+        isRasterTool,
+        DEFAULT_RASTER_BRUSH_ID,
+      );
+      this.syncingRasterBrush = true;
+      try {
+        if (restored.brushType) {
+          this.brushType = restored.brushType;
+        }
+        if (restored.activateTool && this.tool !== restored.activateTool) {
+          this.hold(restored.activateTool);
+        }
+        this.rasterBrushId = restored.brushId;
+        this.pendingHydratedBrushId = restored.pendingHydrationId;
+        this.pendingHydratedFallbackTool = restored.pendingHydrationId !== null && this.activeLayerIsRaster && !isNonBrushRasterTool(this.tool)
+          ? this.tool
+          : null;
+        const entry = rasterBrushes.get(restored.brushId);
+        if (entry) {
+          rememberRasterBrushSelection(entry, this.rasterBrushMemory);
+        }
+      } finally {
+        this.syncingRasterBrush = false;
+      }
     }
     this.persistUiConfig();
   }
@@ -3145,13 +3511,27 @@ export class EditorState {
     this.touched = true;
   }
 
+  /** Ordered pending raster operations for the active layer and frame. */
+  get pendingRasterOps(): readonly PendingRasterOp[] {
+    void this.rasterJobs;
+    return this.rasterQueue.pendingOpsFor(this.doc.layers[this.activeLayer], this.activeFrame);
+  }
+
   get pendingRasterStroke(): RasterStrokeJob | undefined {
     const row = this.doc.layers[this.activeLayer];
     return this.rasterJobs.filter((job) => job.row === row && this.rasterStrokeFrame(job) === this.activeFrame).at(-1);
   }
 
+  /** Commits a finished raster `dab` stroke into the serialized raster queue. */
+  commitRasterDabStroke(layerIndex: number, dab: DabStrokeCommitPayload, frame = this.activeFrame): void {
+    if (!this.mayEdit([layerIndex])) return;
+    const row = this.doc.layers[layerIndex];
+    if (row?.kind !== 'raster') return;
+    this.queueRasterJob(row, frame, { dab });
+  }
+
   settleRasterStrokes(): Promise<void> {
-    return this.rasterWrites;
+    return this.rasterQueue.settle();
   }
 
   get rasterStrokePending(): boolean {
@@ -3193,13 +3573,7 @@ export class EditorState {
 
   /** Find the cell version that is actually in the row, including one restored by undo. */
   rasterCellIndex(frames: readonly Cell[], cell: Cell, frame: number): number {
-    if (frames[frame] === cell) return frame;
-    while (cell) {
-      const at = frames.indexOf(cell);
-      if (at >= 0) return at;
-      cell = this.rasterRevisions.get(cell) ?? null;
-    }
-    return -1;
+    return this.rasterQueue.cellIndex(frames, cell, frame);
   }
 
   private rasterStrokeTarget(job: RasterStrokeJob): { frame: number; cell: Cell } {
@@ -3207,9 +3581,7 @@ export class EditorState {
   }
 
   rasterStrokeFrame(job: RasterStrokeJob): number {
-    if (job.invalidated || !this.doc.layers.includes(job.row)) return -1;
-    const { frame, cell } = this.rasterStrokeTarget(job);
-    return this.rasterCellIndex(job.row.frames, cell, frame);
+    return this.rasterQueue.jobFrame(job);
   }
 
   /** Clipboard and duplication take the selection after its released strokes land. */
@@ -3219,12 +3591,12 @@ export class EditorState {
       return;
     }
     const { selection, activeFrame, activeLayer, docOpens, timelineRevision } = this;
-    this.rasterWrites = this.rasterWrites.then(() => {
+    this.rasterQueue.after(() => {
       if (this.docOpens !== docOpens || this.timelineRevision !== timelineRevision) return;
       if (requireSelection && (this.selection !== selection ||
           this.activeFrame !== activeFrame || this.activeLayer !== activeLayer)) return;
       action();
-    }).catch((err) => console.warn('timeline edit failed:', err));
+    }, (err) => console.warn('timeline edit failed:', err));
   }
 
   /**
@@ -3237,6 +3609,7 @@ export class EditorState {
     layerIndex = this.activeLayer,
     frame = this.activeFrame,
     preview?: HTMLCanvasElement | null,
+    meta?: Pick<RasterFillJobPayload, 'sampledCel' | 'referenceKey' | 'wholeCanvas'>,
   ): void {
     const disposePreview = () => {
       if (preview) {
@@ -3253,7 +3626,7 @@ export class EditorState {
       disposePreview();
       return;
     }
-    this.queueRasterJob(row, frame, { fill: { resolve, preview } });
+    this.queueRasterJob(row, frame, { fill: { resolve, preview, ...meta } });
   }
 
   private queueRasterStroke(row: Layer, frame: number, stroke: ResolvedStroke): void {
@@ -3263,73 +3636,9 @@ export class EditorState {
   private queueRasterJob(
     row: Layer,
     frame: number,
-    payload: Pick<RasterStrokeJob, 'stroke' | 'fill'>,
+    payload: Pick<RasterStrokeJob, 'stroke' | 'dab' | 'fill'>,
   ): void {
-    const before = this.rasterJobs.filter((job) => job.row === row && this.rasterStrokeFrame(job) === frame).at(-1);
-    const job: RasterStrokeJob = { row, frame, ...payload, original: row.frames[frame] };
-    this.rasterJobs = [...this.rasterJobs, job];
-    this.rasterWrites = this.rasterWrites.then(async () => {
-      if (job.invalidated) return;
-      if (before?.result && !before.invalidated) job.result = before.result;
-      let at = this.rasterStrokeFrame(job);
-      if (at < 0) return;
-      let layer = this.doc.layers.indexOf(row);
-      const shown = resolveCell(row, at);
-      job.result = { frame: at, cell: row.frames[at] };
-      const { width, height } = this.doc;
-      let paint: RasterPaint = { changed: false };
-      if (job.stroke) {
-        paint = await paintRasterStroke({ width, height }, shown.raster, job.stroke);
-      } else if (job.fill) {
-        const locateTarget = (): RasterFillTarget | null => {
-          if (job.invalidated) return null;
-          const liveLayer = this.doc.layers.indexOf(row);
-          if (liveLayer < 0) return null;
-          const liveFrame = this.rasterStrokeFrame(job);
-          if (liveFrame < 0) return null;
-          const liveBase = job.result?.cell;
-          if (liveBase !== undefined && row.frames[liveFrame] !== liveBase) return null;
-          const liveShown = resolveCell(row, liveFrame);
-          if (liveBase === null && liveShown !== shown) return null;
-          return { layerIndex: liveLayer, frameIndex: liveFrame, cel: liveShown.raster };
-        };
-        const output = await job.fill.resolve(locateTarget);
-        if (job.invalidated) return;
-        if (output?.changed) {
-          const current = locateTarget();
-          if (!current) return;
-          paint = await paintRasterPixels(output.pixels, output.width, output.height, current.cel);
-        }
-      }
-      if (!paint.changed) return;
-      const base = job.result.cell;
-      await withRasterStorage(async () => {
-        if (job.invalidated) return;
-        const durable = !paint.cel || !paint.blob || await keepRasterAsset(paint.cel.hash, paint.blob);
-        layer = this.doc.layers.indexOf(row);
-        if (base && row.frames[at] !== base) at = row.frames.indexOf(base);
-        if (job.invalidated || layer < 0 || at < 0 || row.frames[at] !== base ||
-            (base === null && resolveCell(row, at) !== shown)) return;
-        const snapshots = this.snapshotCells({ layers: [layer], frames: [at] });
-        this.#write((doc) => replaceRasterCel(doc, layer, at, paint.cel));
-        this.pushEdit(snapshots);
-        job.result = { frame: at, cell: row.frames[at] };
-        if (base && job.result.cell !== base && job.result.cell) {
-          this.rasterRevisions.set(base, job.result.cell);
-        }
-        if (!durable) this.canvasHint = { text: t('canvas.raster_storage') };
-      });
-    }).catch((err) => {
-      console.warn('raster edit could not be finished:', err);
-      this.canvasHint = { text: t('canvas.raster_unavailable') };
-    }).finally(() => {
-      if (job.fill?.preview) {
-        job.fill.preview.width = 0;
-        job.fill.preview.height = 0;
-        job.fill.preview = null;
-      }
-      this.rasterJobs = this.rasterJobs.filter((pending) => pending !== job);
-    });
+    this.rasterQueue.enqueue(row, frame, payload);
   }
 
   /** Whether the timeline still marks this cell as copied from. */
@@ -4153,6 +4462,7 @@ export class EditorState {
         defaultBrush: this.defaultBrush,
         byTool: copyBrushes(this.byTool),
         brushType: this.brushType,
+        rasterBrushId: this.rasterBrushId,
         pickSource: this.pickSource,
         panelHeight: this.panelHeight,
         sides: $state.snapshot(this.sides),
