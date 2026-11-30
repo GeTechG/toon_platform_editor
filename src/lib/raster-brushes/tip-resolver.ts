@@ -66,6 +66,9 @@ export class RasterTipResolver {
     }
     let registered = 0;
     for (const stored of presets) {
+      // Never allow a persisted user/pack preset to shadow a built-in brush ID (F1)
+      const existing = registry.get(stored.preset.id);
+      if (existing?.builtin && stored.source !== 'builtin') continue;
       const res = registry.registerDab(stored.preset, {
         source: stored.source,
         packId: stored.packId,

@@ -1,0 +1,154 @@
+{
+  "kritaVersion": "5.2.2",
+  "canvas": {
+    "width": 120,
+    "height": 70
+  },
+  "cases": {
+    "wash_tap": {
+      "fixture": "krita-v50-wash-marker.kpp",
+      "file": "wash-tap.png",
+      "kritaViewState": {
+        "size": 20.0,
+        "opacity": 0.5,
+        "flow": 0.8,
+        "blendingMode": "normal",
+        "eraserActionChecked": false
+      },
+      "point": [
+        60,
+        35,
+        1.0
+      ],
+      "centerInk": 0.4,
+      "edgeInk": 0.1098,
+      "outsideInk": 0.0
+    },
+    "wash_overlap": {
+      "fixture": "krita-v50-wash-marker.kpp",
+      "file": "wash-overlap.png",
+      "passes": [
+        [
+          20,
+          35
+        ],
+        [
+          100,
+          35
+        ],
+        [
+          20,
+          35
+        ],
+        [
+          100,
+          35
+        ]
+      ],
+      "midInk": 0.498,
+      "outsideInk": 0.0
+    },
+    "buildup_tap": {
+      "fixture": "krita-v22-soft-round.kpp",
+      "file": "buildup-tap.png",
+      "kritaViewState": {
+        "size": 20.0,
+        "opacity": 0.6,
+        "flow": 0.5,
+        "blendingMode": "normal",
+        "eraserActionChecked": false
+      },
+      "point": [
+        60,
+        35,
+        1.0
+      ],
+      "centerInk": 0.6,
+      "edgeInk": 0.3216,
+      "outsideInk": 0.0
+    },
+    "buildup_overlap": {
+      "fixture": "krita-v22-soft-round.kpp",
+      "file": "buildup-overlap.png",
+      "passes": [
+        [
+          20,
+          35
+        ],
+        [
+          100,
+          35
+        ],
+        [
+          20,
+          35
+        ],
+        [
+          100,
+          35
+        ]
+      ],
+      "midInk": 1.0,
+      "outsideInk": 0.0
+    },
+    "buildup_ramp": {
+      "fixture": "krita-v22-soft-round.kpp",
+      "file": "buildup-ramp.png",
+      "keypoints": [
+        [
+          15,
+          35,
+          0.2
+        ],
+        [
+          60,
+          35,
+          0.6
+        ],
+        [
+          105,
+          35,
+          1.0
+        ]
+      ],
+      "colInkX20": 2.1608,
+      "colInkX60": 7.1373,
+      "colInkX95": 12.2667,
+      "radiusX20": 3,
+      "radiusX60": 6,
+      "radiusX95": 8
+    },
+    "eraser_mode": {
+      "fixture": "krita-v50-eraser-mode.kpp",
+      "kritaViewState": {
+        "size": 16.0,
+        "opacity": 1.0,
+        "flow": 1.0,
+        "blendingMode": "normal",
+        "eraserActionChecked": true
+      }
+    }
+  },
+  "files": {
+    "buildup-overlap.png": {
+      "sha256": "1d2ffa619ee4b0fcb886fab51704c8baf3318fa0b2d599cb9d7f29a6fe838c36",
+      "bytes": 1440
+    },
+    "buildup-ramp.png": {
+      "sha256": "0d50711b2c722c10250d032740da111bb33217b4710ce6b9c7a32f98a15f5529",
+      "bytes": 1609
+    },
+    "buildup-tap.png": {
+      "sha256": "45124ef1b4d9f77389dd286e5e5ca9c69929b378be3f81540acedf59a1b66d2a",
+      "bytes": 798
+    },
+    "wash-overlap.png": {
+      "sha256": "c9051090dc7fdddfb0165302a7afa6fcd3ac071627babaf9f726a2a2b658b4f1",
+      "bytes": 873
+    },
+    "wash-tap.png": {
+      "sha256": "803970a43267429c3a78682b87541dc469a1c4cf1236550029f1bc0db614ba11",
+      "bytes": 725
+    }
+  }
+}

@@ -35,6 +35,8 @@ export interface SaveBrushPresetOptions {
   readonly packId?: string;
   readonly originId?: string;
   readonly tags?: readonly string[];
+  /** When true, uses IndexedDB `add()` so an existing ID fails with `ConstraintError` instead of overwriting. */
+  readonly insertOnly?: boolean;
 }
 
 let shared: { factory: IDBFactory; db: Promise<IDBDatabase> } | undefined;
@@ -194,11 +196,47 @@ export async function saveBrushPreset(
     // 3. Commit the preset record ONLY after assets are durable.
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(PRESETS_STORE, 'readwrite');
+      let reqError: DOMException | null = null;
+      const attachReqError = (req: IDBRequest | undefined): void => {
+        if (!req) return;
+        req.onerror = () => {
+          reqError = req.error ?? reqError;
+        };
+      };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new DOMException('Brush preset write failed', 'AbortError'));
-      tx.onabort = () => reject(tx.error ?? new DOMException('Brush preset write aborted', 'AbortError'));
+      tx.onerror = (ev) => {
+        const targetErr = (ev?.target as { error?: DOMException | null } | null)?.error ?? null;
+        reject(reqError ?? targetErr ?? tx.error ?? new DOMException('Brush preset write failed', 'AbortError'));
+      };
+      tx.onabort = () => reject(reqError ?? tx.error ?? new DOMException('Brush preset write aborted', 'AbortError'));
       try {
-        tx.objectStore(PRESETS_STORE).put(stored);
+        const store = tx.objectStore(PRESETS_STORE);
+        if (options.insertOnly) {
+          if (typeof store.add === 'function') {
+            attachReqError(store.add(stored));
+          } else {
+            const check = store.getKey(stored.id);
+            check.onsuccess = () => {
+              if (check.result !== undefined) {
+                reject(new DOMException(`Brush preset already exists: ${stored.id}`, 'ConstraintError'));
+                tx.abort?.();
+                return;
+              }
+              try {
+                attachReqError(store.put(stored));
+              } catch (putErr) {
+                reject(putErr);
+                tx.abort?.();
+              }
+            };
+            check.onerror = () => {
+              reqError = check.error ?? reqError;
+              reject(reqError ?? new DOMException('Brush preset check failed', 'AbortError'));
+            };
+          }
+        } else {
+          attachReqError(store.put(stored));
+        }
       } catch (err) {
         reject(err);
         tx.abort?.();

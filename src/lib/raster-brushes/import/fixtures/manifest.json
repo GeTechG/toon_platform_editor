@@ -1,0 +1,56 @@
+{
+  "corpusVersion": "1.0.0",
+  "license": "CC0-1.0",
+  "kritaSpecPin": "Krita 5.2 (KPP v2.2 & v5.0, GBR v2)",
+  "abrSpecPin": "Adobe Photoshop ABR v1, v2, v6.1, v6.2",
+  "files": {
+    "external-chalk.gbr": {
+      "sha256": "7d2906b7b85081b6372e2001dc34b8fb7ce8127a6d2ff2a57f0728ec04b92565",
+      "bytes": 299
+    },
+    "krita-v22-soft-round.kpp": {
+      "sha256": "c2edd19651c7e06465217e11fa9eaac7ce92b6749773214e200bed632e692beb",
+      "bytes": 1070
+    },
+    "krita-v50-eraser-mode.kpp": {
+      "sha256": "797922fdfd29c816664f47749db9bc12c08a9cd37f20d844473b011c5b4c11d8",
+      "bytes": 721
+    },
+    "krita-v50-external-tip.kpp": {
+      "sha256": "ad2cbc3ca116cedd15b81c6d14391b790b8c4b2b5a143b73b67a793ac0394808",
+      "bytes": 519
+    },
+    "krita-v50-mixed.bundle": {
+      "sha256": "55a88486cd6dc3c73512ecab38d763e5b32315c70b2a83cc8d702587737b2684",
+      "bytes": 2923
+    },
+    "krita-v50-version-conflict.kpp": {
+      "sha256": "a89a5f142a286d86e58a723c2ba9665771c90666e94d4e6883f1152dcca61166",
+      "bytes": 411
+    },
+    "krita-v50-wash-marker.kpp": {
+      "sha256": "47d411319cd952732f892e4e562aa2d23187cfc4375c786b8536502112d61fb5",
+      "bytes": 772
+    },
+    "ps-v1-basic.abr": {
+      "sha256": "1354326f6bd908936aaa5ce58bcc6e30d5d4973038cff490d99b1440cbb74be8",
+      "bytes": 128
+    },
+    "ps-v10-unsupported.abr": {
+      "sha256": "ff0e2ddaad03a1b5bf81601761df88c5cee172a264a8637ea0b39cdcd3025d60",
+      "bytes": 4
+    },
+    "ps-v2-named.abr": {
+      "sha256": "ed134d408ceb6b82e2c3028a88c2adfb56f4193521b3945eb4bf11539b0015b5",
+      "bytes": 216
+    },
+    "ps-v61-tips.abr": {
+      "sha256": "d691b3ccbaa640093bff55045b4ce629eba67c23d12823e193e023d8f1e02f86",
+      "bytes": 312
+    },
+    "ps-v62-pack.abr": {
+      "sha256": "dbf4f2a4b7ea84893e1cfa6c824d03cc248da7b2f1eb7eab82b54aeb21413dd8",
+      "bytes": 1569
+    }
+  }
+}

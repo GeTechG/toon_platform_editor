@@ -22,8 +22,22 @@ import {
 } from '../render/raster-queue';
 import type { PendingRasterOp } from '../render/raster-pending-ops';
 import { DEFAULT_RASTER_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
+import { BrushImportWorkerClient } from '../raster-brushes/import/import-client';
+import {
+  exportToonbrushPack,
+  installImportedBrushes as persistImportedBrushes,
+  type InstallImportedBrushesResult,
+} from '../raster-brushes/import/toonbrush';
+import type {
+  BrushImportAnalysis,
+  BrushImportOptions,
+  ImportBrushItem,
+  ImportFileInput,
+  ImportedAsset,
+} from '../raster-brushes/import/types';
 import type { DabRasterBrushEntry, RasterBrushEntry } from '../raster-brushes/registry';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import { readBrushAsset } from '../raster-brushes/store';
 import {
   isDabEntryCompatibleWithTool,
   isNonBrushRasterTool,
@@ -410,6 +424,7 @@ export class EditorState {
       this.rasterBrushesVersion += 1;
     },
   });
+  private readonly brushImportClient = new BrushImportWorkerClient();
   /**
    * Whether the mega-eraser has already warned this session. Session state,
    * not a setting: the reference warns again in the next tab.
@@ -1042,6 +1057,54 @@ export class EditorState {
       return false;
     }
     return true;
+  }
+
+  /** Inspects untrusted brush files inside the editor-owned Import Web Worker without mutating storage. */
+  async analyzeImportedBrushes(
+    files: readonly ImportFileInput[],
+    options: BrushImportOptions & { readonly transfer?: boolean } = {},
+  ): Promise<BrushImportAnalysis> {
+    return this.brushImportClient.analyzeFiles(files, options);
+  }
+
+  /** Persists user-confirmed imported brushes (assets before presets) and activates the first installed brush. */
+  async installImportedBrushes(
+    items: readonly ImportBrushItem[],
+    assets: Readonly<Record<string, ImportedAsset>>,
+  ): Promise<InstallImportedBrushesResult> {
+    const result = await persistImportedBrushes(items, assets, {
+      registry: rasterBrushes,
+      source: 'user',
+    });
+    if (result.installed.length > 0) {
+      this.rasterBrushesVersion += 1;
+      this.setRasterBrush(result.installed[0].id);
+      const first = result.installed[0].preset;
+      if (first.tip.kind !== 'procedural') {
+        void this.ensureRasterBrushTipReady(first);
+      }
+    }
+    return result;
+  }
+
+  /** Exports selected `dab` presets and their lossless WebP assets to a `.toonbrush` ZIP archive. */
+  async exportRasterBrushes(
+    ids: readonly string[],
+  ): Promise<{ readonly bytes: Uint8Array; readonly fileName: string }> {
+    const presets: RasterBrushPresetBodyV1[] = [];
+    for (const id of ids) {
+      const entry = rasterBrushes.get(id);
+      if (entry && entry.hostOp === 'dab') {
+        presets.push(entry.preset);
+      }
+    }
+    const bytes = await exportToonbrushPack(presets, readBrushAsset, {
+      packName: presets.length === 1 ? presets[0].name : 'toonop-brushes',
+    });
+    const baseName = presets.length === 1
+      ? (presets[0].name.toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '') || 'brush')
+      : 'toonop-brushes';
+    return { bytes, fileName: `${baseName}.toonbrush` };
   }
 
   /** All registered raster brushes (classic `geometry` and declarative `dab` presets). */

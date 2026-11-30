@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import BrushImportDialog from './BrushImportDialog.svelte';
   import Icon from './Icon.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { t } from '../i18n';
@@ -11,6 +12,14 @@
   let trigger = $state<HTMLButtonElement | null>(null);
   let picking = $state(false);
   let at = $state<{ x: number; y: number; room: number | null }>({ x: 0, y: 0, room: null });
+  let importDialogOpen = $state(false);
+  let importDialogTab = $state<'import' | 'export'>('import');
+
+  function openBrushManager(tab: 'import' | 'export'): void {
+    close();
+    importDialogTab = tab;
+    importDialogOpen = true;
+  }
 
   const options = $derived(editor.rasterBrushList);
   const active = $derived(editor.activeRasterBrush);
@@ -124,7 +133,38 @@
         {/if}
       </button>
     {/each}
+    <div class="picker-actions">
+      <button
+        class="type action"
+        type="button"
+        onkeydown={walk}
+        onclick={() => openBrushManager('import')}
+      >
+        <span class="name">{t('brush.import_open')}</span>
+      </button>
+      <button
+        class="type action"
+        type="button"
+        onkeydown={walk}
+        onclick={() => openBrushManager('export')}
+      >
+        <span class="name">{t('brush.export_tab')}</span>
+      </button>
+    </div>
   </div>
+  <button
+    class="import-btn"
+    type="button"
+    onclick={() => openBrushManager('import')}
+  >{t('brush.import_open')}</button>
+{/if}
+
+{#if importDialogOpen}
+  <BrushImportDialog
+    {editor}
+    initialTab={importDialogTab}
+    onClose={() => (importDialogOpen = false)}
+  />
 {/if}
 
 <style>
@@ -223,8 +263,35 @@
     color: var(--ink-2);
   }
   .trigger:focus-visible,
-  .type:focus-visible {
+  .type:focus-visible,
+  .import-btn:focus-visible {
     outline: 3px solid var(--accent);
     outline-offset: 2px;
+  }
+  .picker-actions {
+    display: grid;
+    gap: 4px;
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--hairline);
+  }
+  .import-btn {
+    grid-column: 1 / -1;
+    min-height: var(--key-h, 2.75rem);
+    padding: 0 10px;
+    border: 1px solid var(--edge);
+    border-radius: var(--r-sm);
+    background: var(--canvas);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+  }
+  @media (hover: hover) {
+    .import-btn:hover {
+      background: var(--paper);
+    }
   }
 </style>
