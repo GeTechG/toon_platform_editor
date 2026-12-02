@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import BrushImportDialog from './BrushImportDialog.svelte';
+  import type { BrushManagerTab } from './brush-pack-catalog-ui';
   import Icon from './Icon.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { t } from '../i18n';
@@ -13,12 +14,18 @@
   let picking = $state(false);
   let at = $state<{ x: number; y: number; room: number | null }>({ x: 0, y: 0, room: null });
   let importDialogOpen = $state(false);
-  let importDialogTab = $state<'import' | 'export'>('import');
+  let importDialogTab = $state<BrushManagerTab>('import');
 
-  function openBrushManager(tab: 'import' | 'export'): void {
+  function openBrushManager(tab: BrushManagerTab): void {
     close();
     importDialogTab = tab;
     importDialogOpen = true;
+  }
+
+  async function duplicateActiveBrush(): Promise<void> {
+    if (!active || active.hostOp !== 'dab') return;
+    close();
+    await editor.duplicateRasterBrushAsUser(active.id);
   }
 
   const options = $derived(editor.rasterBrushList);
@@ -134,6 +141,24 @@
       </button>
     {/each}
     <div class="picker-actions">
+      {#if active.hostOp === 'dab'}
+        <button
+          class="type action"
+          type="button"
+          onkeydown={walk}
+          onclick={() => void duplicateActiveBrush()}
+        >
+          <span class="name">{t('brush.duplicate_as_user')}</span>
+        </button>
+      {/if}
+      <button
+        class="type action"
+        type="button"
+        onkeydown={walk}
+        onclick={() => openBrushManager('catalog')}
+      >
+        <span class="name">{t('brush.catalog_open')}</span>
+      </button>
       <button
         class="type action"
         type="button"

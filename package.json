@@ -48,7 +48,8 @@
     "test:watch": "bun test --watch src",
     "check": "svelte-check --tsconfig ./tsconfig.json --config ./svelte.config.js",
     "schema": "bun run scripts/build-schema-validator.ts",
-    "verify:webgl2": "node scripts/verify-webgl2.mjs"
+    "verify:webgl2": "node scripts/verify-webgl2.mjs",
+    "verify:brush-packs": "bun scripts/verify-brush-packs.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.2.0",

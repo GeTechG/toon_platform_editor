@@ -260,6 +260,7 @@ test('settings round-trip through the stored config', () => {
     shapeFromCentre: true,
     ruler: { on: true, x: 500, y: 300, angle: 0.5, length: 2000 },
     pluginCatalog: 'https://plugins.example/',
+    brushPackCatalog: 'https://brushes.example/',
     onion: {
       back: { frames: 4, opacity: 45, tinted: true, colour: '#ff0000' },
       ahead: { frames: 0, opacity: 100, tinted: false, colour: '#00aa00' },

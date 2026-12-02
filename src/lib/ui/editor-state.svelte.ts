@@ -22,6 +22,7 @@ import {
 } from '../render/raster-queue';
 import type { PendingRasterOp } from '../render/raster-pending-ops';
 import { DEFAULT_RASTER_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
+import type { BrushPackCatalogEntry } from '../raster-brushes/catalog';
 import { BrushImportWorkerClient } from '../raster-brushes/import/import-client';
 import {
   exportToonbrushPack,
@@ -35,9 +36,26 @@ import type {
   ImportFileInput,
   ImportedAsset,
 } from '../raster-brushes/import/types';
+import {
+  analyzeCatalogBrushPack as analyzeCatalogPack,
+  duplicateRasterBrushAsUser as duplicateBrushAsUser,
+  installCatalogBrushPack as commitCatalogPack,
+  removeCatalogBrushPack as removeCatalogPack,
+  type BrushPackAnalyzeResult,
+  type BrushPackCommitResult,
+} from '../raster-brushes/pack-install';
+import { RasterBrushPinTracker, type PinnedRasterStroke } from '../raster-brushes/pinning';
 import type { DabRasterBrushEntry, RasterBrushEntry } from '../raster-brushes/registry';
-import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
-import { readBrushAsset } from '../raster-brushes/store';
+import { referencedAssetHashes, type RasterBrushPresetBodyV1, type StoredRasterBrushPreset } from '../raster-brushes/schema';
+import {
+  collectUnusedBrushAssets,
+  hashBrushAssetBytes,
+  listInstalledBrushPacks as loadInstalledBrushPacks,
+  readBrushAsset,
+  subscribeBrushStoreChanges,
+  type StoredBrushAsset,
+  type StoredBrushPack,
+} from '../raster-brushes/store';
 import {
   isDabEntryCompatibleWithTool,
   isNonBrushRasterTool,
@@ -417,14 +435,17 @@ export class EditorState {
   };
   private pendingHydratedBrushId: string | null = null;
   private pendingHydratedFallbackTool: Tool | null = null;
+  private pluginsLoaded = false;
   private syncingRasterBrush = false;
   private readonly rasterTipResolver = new RasterTipResolver({
+    readPluginAsset: (hash) => plugins.rasterBrushAsset(hash),
     onChange: () => {
       this.rasterTipsVersion += 1;
       this.rasterBrushesVersion += 1;
     },
   });
   private readonly brushImportClient = new BrushImportWorkerClient();
+  private readonly brushPins = new RasterBrushPinTracker();
   /**
    * Whether the mega-eraser has already warned this session. Session state,
    * not a setting: the reference warns again in the next tab.
@@ -804,7 +825,7 @@ export class EditorState {
       this.byTool = copyBrushes(saved.drawing.byTool);
       this.brushType = saved.drawing.brushType;
       if (saved.drawing.rasterBrushId) {
-        rasterBrushes.syncPluginPrimitives(plugins.tools());
+        this.syncPluginsToRasterBrushes();
         const restored = resolveRestoredRasterBrushId(
           saved.drawing.rasterBrushId,
           rasterBrushes,
@@ -997,40 +1018,75 @@ export class EditorState {
   /** The type picked in the brush box: it stays until the next preset, reloads included. */
   setBrushType(type: BrushType): void {
     this.brushType = type;
-    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.syncPluginsToRasterBrushes();
     this.rasterBrushId = syncRasterBrushForBrushType(type, this.rasterBrushId, rasterBrushes);
     this.persistUiConfig();
+  }
+
+  private syncPluginsToRasterBrushes(): void {
+    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    rasterBrushes.syncPluginRasterBrushes(plugins.rasterBrushes());
+  }
+
+  /** Subscribes to cross-tab `toonop-brushes` changes (F5 & F7) and returns an unsubscribe cleanup. */
+  watchBrushStoreChanges(): () => void {
+    return subscribeBrushStoreChanges(() => {
+      void this.refreshRasterBrushPresets();
+      // If another tab mutated/removed a pack while this tab holds stroke pins,
+      // ensure GC runs as soon as this tab's pins release (even if the other tab closes).
+      if (this.brushPins.hasActivePins()) {
+        this.scheduleBrushAssetGc();
+      }
+    });
+  }
+
+  private isBrushSourceHydrated(brushId: string): boolean {
+    if (brushId.startsWith('plugin:')) {
+      return this.pluginsLoaded || typeof indexedDB === 'undefined';
+    }
+    return this.rasterTipResolver.hydrated || typeof indexedDB === 'undefined';
+  }
+
+  private resolvePendingHydratedBrush(): void {
+    const requested = this.pendingHydratedBrushId;
+    if (!requested) return;
+    this.syncPluginsToRasterBrushes();
+    // F9: Keep unresolved `plugin:*` selections pending until installed plugins finish loading.
+    if (requested.startsWith('plugin:') && !this.pluginsLoaded && !rasterBrushes.get(requested)) {
+      return;
+    }
+    const fallbackTool = this.pendingHydratedFallbackTool;
+    this.pendingHydratedBrushId = null;
+    this.pendingHydratedFallbackTool = null;
+    const resolved = resolveRestoredRasterBrushId(requested, rasterBrushes, true, DEFAULT_RASTER_BRUSH_ID);
+    if (this.rasterBrushId === requested) {
+      this.rasterBrushId = resolved.brushId;
+      const entry = rasterBrushes.get(resolved.brushId);
+      if (entry) {
+        rememberRasterBrushSelection(entry, this.rasterBrushMemory);
+        if (shouldActivateHydratedRasterBrush(this.activeLayerIsRaster, this.tool, fallbackTool)) {
+          const plan = planRasterBrushActivation(entry, isRasterTool);
+          if (plan.ok) {
+            this.syncingRasterBrush = true;
+            try {
+              if (plan.brushType) this.brushType = plan.brushType;
+              if (this.tool !== plan.tool) this.hold(plan.tool);
+            } finally {
+              this.syncingRasterBrush = false;
+            }
+          }
+        }
+      }
+    }
   }
 
   /** Reloads persisted `toonop-brushes` presets from IndexedDB into the studio registry. */
   async refreshRasterBrushPresets(): Promise<number> {
     const loaded = await this.rasterTipResolver.hydrateRegistry(rasterBrushes);
-    if (this.pendingHydratedBrushId) {
-      const requested = this.pendingHydratedBrushId;
-      const fallbackTool = this.pendingHydratedFallbackTool;
-      this.pendingHydratedBrushId = null;
-      this.pendingHydratedFallbackTool = null;
-      rasterBrushes.syncPluginPrimitives(plugins.tools());
-      const resolved = resolveRestoredRasterBrushId(requested, rasterBrushes, true, DEFAULT_RASTER_BRUSH_ID);
-      if (this.rasterBrushId === requested) {
-        this.rasterBrushId = resolved.brushId;
-        const entry = rasterBrushes.get(resolved.brushId);
-        if (entry) {
-          rememberRasterBrushSelection(entry, this.rasterBrushMemory);
-          if (shouldActivateHydratedRasterBrush(this.activeLayerIsRaster, this.tool, fallbackTool)) {
-            const plan = planRasterBrushActivation(entry, isRasterTool);
-            if (plan.ok) {
-              this.syncingRasterBrush = true;
-              try {
-                if (plan.brushType) this.brushType = plan.brushType;
-                if (this.tool !== plan.tool) this.hold(plan.tool);
-              } finally {
-                this.syncingRasterBrush = false;
-              }
-            }
-          }
-        }
-      }
+    this.resolvePendingHydratedBrush();
+    // Cross-tab removal fallback (F5): if active brush disappeared from store, fall back safely.
+    if (!this.pendingHydratedBrushId && !rasterBrushes.get(this.rasterBrushId)) {
+      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
     }
     const active = this.activeDabPreset;
     if (active && active.tip.kind !== 'procedural') {
@@ -1087,10 +1143,128 @@ export class EditorState {
     return result;
   }
 
-  /** Exports selected `dab` presets and their lossless WebP assets to a `.toonbrush` ZIP archive. */
+  /** Pins an active or queued dab stroke's revision and tip assets against concurrent pack/plugin updates or GC. */
+  pinRasterStroke(pinned: PinnedRasterStroke): () => void {
+    return this.brushPins.pin(pinned);
+  }
+
+  /** All brush tip SHA-256 asset hashes pinned by in-flight live strokes or queued raster commits. */
+  pinnedBrushAssetHashes(): Set<string> {
+    const hashes = this.brushPins.pinnedAssetHashes();
+    for (const job of this.rasterJobs) {
+      if (!job.dab) continue;
+      const list = job.dab.pinned?.assetHashes ?? referencedAssetHashes(job.dab.preset);
+      for (const hash of list) {
+        hashes.add(hash);
+      }
+    }
+    return hashes;
+  }
+
+  private scheduleBrushAssetGc(): void {
+    this.brushPins.scheduleDeferredGc(() => {
+      void collectUnusedBrushAssets(() => this.pinnedBrushAssetHashes(), { retryIfBusy: true }).catch(() => {});
+    });
+  }
+
+  /** Lists installed data-only brush packs from `toonop-brushes`. */
+  async listInstalledBrushPacks(): Promise<StoredBrushPack[]> {
+    return loadInstalledBrushPacks();
+  }
+
+  /** Downloads a data-only brush pack as `ArrayBuffer` and inspects it inside the Import Web Worker. */
+  async analyzeCatalogBrushPack(
+    entry: BrushPackCatalogEntry,
+    signal?: AbortSignal,
+  ): Promise<BrushPackAnalyzeResult> {
+    return analyzeCatalogPack(
+      entry,
+      {
+        fetch: (url, init) => globalThis.fetch(url, init),
+        analyzeFiles: (files, opts) => this.brushImportClient.analyzeFiles(files, opts),
+      },
+      signal,
+    );
+  }
+
+  /** Validates and transactionally commits a data-only catalog pack into `toonop-brushes`. */
+  async installCatalogBrushPack(
+    entry: BrushPackCatalogEntry,
+    analysis: BrushImportAnalysis,
+    selectedKeys?: ReadonlySet<string>,
+    opts: { readonly expectedPrevVersion?: string } = {},
+  ): Promise<BrushPackCommitResult> {
+    const result = await commitCatalogPack(entry, analysis, selectedKeys, {
+      registry: rasterBrushes,
+      pinnedAssetHashes: () => this.pinnedBrushAssetHashes(),
+      expectedPrevVersion: opts.expectedPrevVersion,
+    });
+    if (result.ok) {
+      this.rasterBrushesVersion += 1;
+      if (result.presets.length > 0) {
+        const first = result.presets[0].preset;
+        if (first.tip.kind !== 'procedural') {
+          void this.ensureRasterBrushTipReady(first);
+        }
+      }
+      if (
+        (result.removedPresetIds.length > 0 || result.replacedAssetHashes.length > 0)
+        && this.brushPins.hasActivePins()
+      ) {
+        this.scheduleBrushAssetGc();
+      }
+    }
+    return result;
+  }
+
+  /** Removes a catalog brush pack while keeping `source: 'user'` copies intact and safely falling back active selection. */
+  async removeCatalogBrushPack(
+    packId: string,
+  ): Promise<{ readonly removedPresetIds: readonly string[]; readonly gcDeleted: number }> {
+    const hadPins = this.brushPins.hasActivePins();
+    const res = await removeCatalogPack(packId, {
+      registry: rasterBrushes,
+      pinnedAssetHashes: () => this.pinnedBrushAssetHashes(),
+    });
+    if (res.removedPresetIds.includes(this.rasterBrushId) || !rasterBrushes.get(this.rasterBrushId)) {
+      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
+      this.persistUiConfig();
+    }
+    if (res.removedPresetIds.includes(this.rasterBrushMemory.lastPaintId)) {
+      this.rasterBrushMemory.lastPaintId = DEFAULT_RASTER_BRUSH_ID;
+    }
+    if (res.removedPresetIds.includes(this.rasterBrushMemory.lastEraseId)) {
+      this.rasterBrushMemory.lastEraseId = 'geometry:eraser';
+    }
+    this.rasterBrushesVersion += 1;
+    if (hadPins) {
+      this.scheduleBrushAssetGc();
+    }
+    return res;
+  }
+
+  /** Saves an independent `source: 'user'` copy of any dab brush so pack updates or plugin removals never touch it. */
+  async duplicateRasterBrushAsUser(sourceId: string, name?: string): Promise<StoredRasterBrushPreset> {
+    const active = this.activeDabEntry?.id === sourceId ? this.activeDabPreset ?? undefined : undefined;
+    const saved = await duplicateBrushAsUser(sourceId, {
+      registry: rasterBrushes,
+      readPluginAsset: (hash) => plugins.rasterBrushAsset(hash),
+      name,
+      overridePreset: active,
+    });
+    this.rasterBrushesVersion += 1;
+    this.setRasterBrush(saved.id);
+    if (saved.preset.tip.kind !== 'procedural') {
+      void this.ensureRasterBrushTipReady(saved.preset);
+    }
+    return saved;
+  }
+
+  /** Exports selected `dab` presets and their lossless WebP assets (including plugin-embedded tips) to `.toonbrush`. */
   async exportRasterBrushes(
     ids: readonly string[],
   ): Promise<{ readonly bytes: Uint8Array; readonly fileName: string }> {
+    this.syncPluginsToRasterBrushes();
     const presets: RasterBrushPresetBodyV1[] = [];
     for (const id of ids) {
       const entry = rasterBrushes.get(id);
@@ -1098,7 +1272,17 @@ export class EditorState {
         presets.push(entry.preset);
       }
     }
-    const bytes = await exportToonbrushPack(presets, readBrushAsset, {
+    // F8: Resolve tips from both IndexedDB and verified plugin-embedded assets.
+    const readExportAsset = async (hash: string): Promise<StoredBrushAsset | undefined> => {
+      const stored = await readBrushAsset(hash).catch(() => undefined);
+      if (stored && stored.bytes.byteLength > 0) return stored;
+      const pluginBytes = plugins.rasterBrushAsset(hash);
+      if (pluginBytes && pluginBytes.byteLength > 0 && (await hashBrushAssetBytes(pluginBytes)) === hash) {
+        return { id: hash, mime: 'image/webp', bytes: pluginBytes };
+      }
+      return undefined;
+    };
+    const bytes = await exportToonbrushPack(presets, readExportAsset, {
       packName: presets.length === 1 ? presets[0].name : 'toonop-brushes',
     });
     const baseName = presets.length === 1
@@ -1111,7 +1295,7 @@ export class EditorState {
   get rasterBrushList(): readonly RasterBrushEntry[] {
     void this.pluginsVersion;
     void this.rasterBrushesVersion;
-    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.syncPluginsToRasterBrushes();
     return rasterBrushes.list();
   }
 
@@ -1120,7 +1304,7 @@ export class EditorState {
     if (!this.activeLayerIsRaster) return null;
     void this.pluginsVersion;
     void this.rasterBrushesVersion;
-    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.syncPluginsToRasterBrushes();
     return rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID) ?? null;
   }
 
@@ -1351,7 +1535,7 @@ export class EditorState {
 
   /** Selects a raster brush entry (`dab` or `geometry`) atomically on a raster layer. */
   setRasterBrush(id: string): void {
-    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.syncPluginsToRasterBrushes();
     const resolved = rasterBrushes.resolve(id, DEFAULT_RASTER_BRUSH_ID);
     if (!resolved) return;
     const plan = planRasterBrushActivation(resolved, isRasterTool);
@@ -1417,7 +1601,7 @@ export class EditorState {
     this.tool = tool;
     if (!this.syncingRasterBrush && this.activeLayerIsRaster) {
       this.pendingHydratedFallbackTool = null;
-      rasterBrushes.syncPluginPrimitives(plugins.tools());
+      this.syncPluginsToRasterBrushes();
       const synced = syncRasterBrushForToolChange(
         tool,
         this.rasterBrushId,
@@ -1826,7 +2010,7 @@ export class EditorState {
     this.lastRasterTool = next.memory.lastRasterTool;
     this.previousDrawingTool = next.previousDrawingTool;
 
-    rasterBrushes.syncPluginPrimitives(plugins.tools());
+    this.syncPluginsToRasterBrushes();
     const resolved = resolveLayerSwitchRasterBrush({
       wasRaster,
       isRaster: this.activeLayerIsRaster,
@@ -1838,7 +2022,7 @@ export class EditorState {
       pendingHydrationFallbackTool: this.pendingHydratedFallbackTool,
       memory: this.rasterBrushMemory,
       registry: rasterBrushes,
-      hydrated: this.rasterTipResolver.hydrated || typeof indexedDB === 'undefined',
+      hydrated: this.isBrushSourceHydrated(this.rasterBrushId),
       isEligibleRasterTool: isRasterTool,
     });
     this.syncingRasterBrush = resolved.preserveBrushId;
@@ -2440,13 +2624,13 @@ export class EditorState {
       this.restoreTool(saved.tool as Tool);
     }
     if (typeof saved.rasterBrushId === 'string' && saved.rasterBrushId.trim().length > 0) {
-      rasterBrushes.syncPluginPrimitives(plugins.tools());
+      this.syncPluginsToRasterBrushes();
       const restored = planRestoredRasterBrush(
         saved.tool,
         saved.rasterBrushId,
         this.activeLayerIsRaster,
         rasterBrushes,
-        this.rasterTipResolver.hydrated || typeof indexedDB === 'undefined',
+        this.isBrushSourceHydrated(saved.rasterBrushId),
         isRasterTool,
         DEFAULT_RASTER_BRUSH_ID,
       );
@@ -3590,7 +3774,15 @@ export class EditorState {
     if (!this.mayEdit([layerIndex])) return;
     const row = this.doc.layers[layerIndex];
     if (row?.kind !== 'raster') return;
-    this.queueRasterJob(row, frame, { dab });
+    const pinned: PinnedRasterStroke = dab.pinned ?? {
+      presetId: dab.preset.id,
+      revision: '',
+      presetBody: dab.preset,
+      assetHashes: referencedAssetHashes(dab.preset),
+    };
+    const release = this.pinRasterStroke(pinned);
+    this.queueRasterJob(row, frame, { dab: { ...dab, pinned } });
+    this.rasterQueue.after(release);
   }
 
   settleRasterStrokes(): Promise<void> {
@@ -4280,8 +4472,13 @@ export class EditorState {
    * asked whether any of it has a newer version.
    */
   async startPlugins(): Promise<void> {
-    await loadInstalled(plugins);
-    this.refreshPlugins();
+    try {
+      await loadInstalled(plugins);
+    } finally {
+      this.pluginsLoaded = true;
+      this.refreshPlugins();
+      this.resolvePendingHydratedBrush();
+    }
     const address = this.settings.pluginCatalog;
     if (!address.trim()) {
       return;
@@ -4351,7 +4548,12 @@ export class EditorState {
     // saved arrangements as well, so the list does not keep ghosts.
     this.panels = normalizePanels(this.panels);
     this.dropGhostKeys();
+    this.syncPluginsToRasterBrushes();
+    if (!this.pendingHydratedBrushId && !rasterBrushes.get(this.rasterBrushId)) {
+      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
+    }
     this.pluginsVersion++;
+    this.rasterBrushesVersion++;
     // The way back from a help tool must not lead to a tool that is gone.
     if (!plugins.tool(this.previousDrawingTool)) {
       this.previousDrawingTool = 'pencil';

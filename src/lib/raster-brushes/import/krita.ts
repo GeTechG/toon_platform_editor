@@ -467,10 +467,20 @@ export async function importKritaFiles(files: readonly ImportFileInput[]): Promi
         const declaredMd5 = (entry.attrs['manifest:md5sum'] ?? entry.attrs['md5sum'] ?? '').trim().toLowerCase() || undefined;
 
         if (!fullPath || fullPath === '/') continue;
+        const isPresetEntry = mediaType === 'paintoppresets' || fileExtensionLower(fullPath) === '.kpp';
         const data = entries.get(fullPath);
-        if (!data) continue;
+        if (!data) {
+          if (isPresetEntry) {
+            errors.push({
+              fileName: `${bf.name}:${fullPath}`,
+              code: 'KPP_INVALID_METADATA',
+              message: `Manifest preset entry '${fullPath}' is missing from bundle archive`,
+            });
+          }
+          continue;
+        }
 
-        if (mediaType === 'paintoppresets' || fileExtensionLower(fullPath) === '.kpp') {
+        if (isPresetEntry) {
           presetPaths.push(fullPath);
         } else if (
           mediaType === 'brushes'
@@ -494,10 +504,13 @@ export async function importKritaFiles(files: readonly ImportFileInput[]): Promi
         const kppPath = presetPaths[i];
         const kppBytes = entries.get(kppPath)!;
         const displayFile = `${bf.name}:${kppPath}`;
+        // Preserve exact case-sensitive archive path so distinct files like Nib.kpp and nib.kpp never collide (F12).
+        const stableOriginId = kppPath.replace(/^\/+/, '');
         try {
           const parsed = await parseKppFile(displayFile, kppBytes, 'bundle');
           const tipRes = await resolveKritaPresetTip(parsed, bundlePool, assets);
-          items.push(mapKritaPreset(parsed, tipRes, i));
+          const mapped = mapKritaPreset(parsed, tipRes, i);
+          items.push({ ...mapped, stableOriginId });
         } catch (err) {
           if (err instanceof BrushImportError) {
             errors.push({ fileName: displayFile, code: err.code, message: err.message, params: err.params });

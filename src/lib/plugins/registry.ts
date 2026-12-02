@@ -9,9 +9,18 @@
 
 import { LINE_PRIMITIVES } from '../render/dispatch';
 import { untilAborted } from '../export/rasterize';
+import { BRUSH_IMPORT_LIMITS } from '../raster-brushes/import/limits';
+import { parseLosslessWebpHeader } from '../raster-brushes/import/webp-codec';
+import {
+  namespacedBrushId,
+  referencedAssetHashes,
+  validateRasterBrushPresetBodyV1,
+  type RasterBrushPresetBodyV1,
+} from '../raster-brushes/schema';
 import {
   NORMAL_BRUSH_TYPE,
   PLUGIN_API,
+  loadPluginLocales,
   pluginNamespace,
   pluginText,
   type Plugin,
@@ -20,10 +29,11 @@ import {
   type PluginExport,
   type PluginExporter,
   type PluginPreset,
+  type PluginRasterBrush,
   type PluginTool,
   type StrokeRules,
 } from './contract';
-import { BASE_LOCALE, i18n, t } from '../i18n';
+import { t } from '../i18n';
 
 /**
  * Hands a plugin's own catalogue to i18next, under a namespace of its own.
@@ -33,26 +43,7 @@ import { BASE_LOCALE, i18n, t } from '../i18n';
  * ships now is what it means now.
  */
 function addLocales(id: string, locales: unknown): void {
-  // Replaced, not merged: `addResourceBundle` merges, and a key the new
-  // version dropped went on answering with the old version's words.
-  for (const locale of Object.keys(i18n.store?.data ?? {})) {
-    i18n.removeResourceBundle(locale, pluginNamespace(id));
-  }
-  if (typeof locales !== 'object' || locales === null) {
-    return;
-  }
-  const bundles = Object.entries(locales as Record<string, unknown>).filter(
-    ([, resources]) => typeof resources === 'object' && resources !== null,
-  );
-  for (const [locale, resources] of bundles) {
-    i18n.addResourceBundle(locale, pluginNamespace(id), resources as object, true, true);
-  }
-  // A catalogue without the editor's own language — an author who wrote only
-  // English — answered nothing in it: every tool was refused «без label» and
-  // its window showed raw keys. It answers in the language it has instead.
-  if (bundles.length > 0 && !bundles.some(([locale]) => locale === BASE_LOCALE)) {
-    i18n.addResourceBundle(BASE_LOCALE, pluginNamespace(id), bundles[0][1] as object, true, true);
-  }
+  loadPluginLocales(pluginNamespace(id), locales);
 }
 
 /**
@@ -91,6 +82,17 @@ export interface RegisteredBrushType extends Omit<PluginBrushType, 'label' | 'hi
   readonly hint?: string;
   readonly id: string;
   readonly plugin: string;
+}
+
+export interface RegisteredRasterBrush {
+  /** Namespaced ID (`plugin:<pluginId>/<originId>`). */
+  readonly id: string;
+  readonly originId: string;
+  readonly plugin: string;
+  readonly label: string;
+  readonly category?: string;
+  readonly preset: RasterBrushPresetBodyV1;
+  readonly assets?: ReadonlyMap<string, Uint8Array>;
 }
 
 /** The brush a rule set is probed with: its canvas and ranges MUST NOT read it. */
@@ -135,6 +137,7 @@ export class PluginRegistry {
   private readonly presetById = new Map<string, RegisteredPreset>();
   private readonly typeById = new Map<string, RegisteredBrushType>();
   private readonly exporterById = new Map<string, RegisteredExporter>();
+  private readonly rasterBrushById = new Map<string, RegisteredRasterBrush>();
   private readonly keys = new Set<string>();
   /** Plugins switched off by their own exception: id → why. */
   private readonly broken = new Map<string, string>();
@@ -172,7 +175,8 @@ export class PluginRegistry {
     const presets = record(manifest.presets);
     const types = record(manifest.brushTypes);
     const exporters = record(manifest.exporters);
-    if (!tools && !presets && !types && !exporters) {
+    const rasterBrushes = record(manifest.rasterBrushes);
+    if (!tools && !presets && !types && !exporters && !rasterBrushes) {
       return this.refuse(manifest.id, t('plugin.brings_nothing'));
     }
     // One plugin per id: a second one under it — a file named after the
@@ -205,6 +209,9 @@ export class PluginRegistry {
     }
     for (const [id, value] of Object.entries(exporters ?? {})) {
       accepted += this.addExporter(plugin, id, value) ? 1 : 0;
+    }
+    for (const [id, value] of Object.entries(rasterBrushes ?? {})) {
+      accepted += this.addRasterBrush(plugin, id, value) ? 1 : 0;
     }
     return accepted === 0 ? this.failures[was]?.reason ?? t('plugin.nothing_worked') : null;
   }
@@ -323,6 +330,82 @@ export class PluginRegistry {
       }
     };
     this.exporterById.set(id, { ...format, run, label, hint: pluginText(format.hint, ns) ?? undefined, id, plugin });
+    return true;
+  }
+
+  private addRasterBrush(plugin: string, originId: string, value: unknown): boolean {
+    const brush = typeof value === 'object' && value !== null ? (value as Partial<PluginRasterBrush>) : null;
+    const ns = pluginNamespace(plugin);
+    const label = brush && pluginText(brush.label, ns);
+    const reject = (reason: string): false => {
+      this.fail(plugin, reason);
+      console.warn(`plugin ${plugin}: ${reason}`);
+      return false;
+    };
+    if (!brush || !label || !brush.preset) {
+      return reject(t('plugin.raster_brush_incomplete', { id: originId }));
+    }
+    const checked = validateRasterBrushPresetBodyV1(brush.preset);
+    if (!checked.ok) {
+      const details = checked.issues.map((i) => `${i.path}: ${i.message}`).join('; ');
+      return reject(t('plugin.raster_brush_invalid', { id: originId, reason: details }));
+    }
+    const neededHashes = referencedAssetHashes(checked.value);
+    const validatedAssets = new Map<string, Uint8Array>();
+    if (neededHashes.length > 0) {
+      const rawAssets = typeof brush.assets === 'object' && brush.assets !== null
+        ? (brush.assets as Record<string, unknown>)
+        : null;
+      for (const hash of neededHashes) {
+        const bytes = rawAssets?.[hash];
+        if (
+          !(bytes instanceof Uint8Array)
+          || bytes.byteLength === 0
+          || bytes.byteLength > BRUSH_IMPORT_LIMITS.maxUncompressedBytes
+        ) {
+          return reject(t('plugin.raster_brush_invalid', { id: originId, reason: `missing or invalid Uint8Array asset ${hash}` }));
+        }
+        try {
+          const header = parseLosslessWebpHeader(bytes);
+          if (
+            checked.value.tip.kind === 'pipe'
+            && (header.width < checked.value.tip.frameCount || header.width % checked.value.tip.frameCount !== 0)
+          ) {
+            return reject(
+              t('plugin.raster_brush_invalid', {
+                id: originId,
+                reason: `pipe tip width ${header.width} is not divisible by frameCount ${checked.value.tip.frameCount}`,
+              }),
+            );
+          }
+        } catch (err) {
+          return reject(
+            t('plugin.raster_brush_invalid', {
+              id: originId,
+              reason: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        validatedAssets.set(hash, copy);
+      }
+    }
+    const id = namespacedBrushId('plugin', plugin, originId);
+    if (this.rasterBrushById.has(id)) {
+      return reject(t('plugin.id_taken', { id }));
+    }
+    const preset: RasterBrushPresetBodyV1 = { ...checked.value, id };
+    const category = pluginText(brush.category, ns) ?? undefined;
+    this.rasterBrushById.set(id, {
+      id,
+      originId,
+      plugin,
+      label,
+      ...(category ? { category } : {}),
+      preset,
+      ...(validatedAssets.size > 0 ? { assets: validatedAssets } : {}),
+    });
     return true;
   }
 
@@ -448,7 +531,7 @@ export class PluginRegistry {
 
   /** Whether anything of this plugin is in the register, working or switched off. */
   holds(plugin: string): boolean {
-    return [this.byId, this.presetById, this.typeById, this.exporterById].some((map) =>
+    return [this.byId, this.presetById, this.typeById, this.exporterById, this.rasterBrushById].some((map) =>
       [...map.values()].some((entry) => entry.plugin === plugin),
     );
   }
@@ -492,6 +575,9 @@ export class PluginRegistry {
     for (const [id, format] of [...this.exporterById]) {
       if (format.plugin === plugin) this.exporterById.delete(id);
     }
+    for (const [id, brush] of [...this.rasterBrushById]) {
+      if (brush.plugin === plugin) this.rasterBrushById.delete(id);
+    }
   }
 
   tool(id: string): RegisteredTool | undefined {
@@ -531,6 +617,26 @@ export class PluginRegistry {
   /** Every export format whose plugin works, in the order it was registered. */
   exporters(): readonly RegisteredExporter[] {
     return [...this.exporterById.values()].filter((format) => !this.broken.has(format.plugin));
+  }
+
+  rasterBrush(id: string): RegisteredRasterBrush | undefined {
+    const brush = this.rasterBrushById.get(id);
+    return brush && this.broken.has(brush.plugin) ? undefined : brush;
+  }
+
+  /** Every declarative raster dab brush whose plugin works, in registration order. */
+  rasterBrushes(): readonly RegisteredRasterBrush[] {
+    return [...this.rasterBrushById.values()].filter((brush) => !this.broken.has(brush.plugin));
+  }
+
+  /** Looks up an embedded tip asset provided by a live, non-broken plugin. */
+  rasterBrushAsset(hash: string): Uint8Array | undefined {
+    for (const brush of this.rasterBrushById.values()) {
+      if (this.broken.has(brush.plugin)) continue;
+      const bytes = brush.assets?.get(hash);
+      if (bytes) return bytes;
+    }
+    return undefined;
   }
 
   /** The rules of a brush, read with a neutral record (see `PROBE`). */

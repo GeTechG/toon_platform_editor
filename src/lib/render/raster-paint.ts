@@ -6,6 +6,7 @@ import type { RasterCel, ToolDescriptor, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
 import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operations';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
+import type { PinnedRasterStroke } from '../raster-brushes/pinning';
 import { dabStreamBounds, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
@@ -29,6 +30,7 @@ export interface DabStrokeCommitPayload {
   readonly count: number;
   readonly opacity?: number;
   readonly tipPixels?: DabTipPixels;
+  readonly pinned?: PinnedRasterStroke;
 }
 
 export interface Rect {

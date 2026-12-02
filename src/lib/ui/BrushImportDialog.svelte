@@ -7,6 +7,7 @@
    * - Shows honest 5-status preview with explicit opt-in for Approximated / Tip recovered only.
    * - Exports selected dab presets to an open `.toonbrush` ZIP container.
    */
+  import { tick } from 'svelte';
   import Icon from './Icon.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { pickerAccept } from './file-accept';
@@ -21,6 +22,18 @@
     statusLabelKey,
     toggleImportSelection,
   } from './brush-import-ui';
+  import {
+    CatalogLoadCoordinator,
+    catalogPackOffer,
+    stepBrushManagerTab,
+    type BrushManagerTab,
+  } from './brush-pack-catalog-ui';
+  import {
+    readBrushPackCatalog,
+    type BrushPackCatalog,
+    type BrushPackCatalogEntry,
+  } from '../raster-brushes/catalog';
+  import type { StoredBrushPack } from '../raster-brushes/store';
   import type {
     BrushImportAnalysis,
     ImportBrushItem,
@@ -36,16 +49,35 @@
     onClose,
   }: {
     editor: EditorState;
-    initialTab?: 'import' | 'export';
+    initialTab?: BrushManagerTab;
     onClose: () => void;
   } = $props();
 
   let dialogEl = $state<HTMLDialogElement | undefined>();
   let fileInputEl = $state<HTMLInputElement | undefined>();
   let importTabBtn = $state<HTMLButtonElement | undefined>();
+  let catalogTabBtn = $state<HTMLButtonElement | undefined>();
   let exportTabBtn = $state<HTMLButtonElement | undefined>();
-  let chosenTab = $state<'import' | 'export' | null>(null);
+  let chosenTab = $state<BrushManagerTab | null>(null);
   const tab = $derived(chosenTab ?? initialTab);
+
+  // Data-only brush pack catalog state
+  let installedPacks = $state<StoredBrushPack[]>([]);
+  let catalogPacks = $state<readonly BrushPackCatalogEntry[]>([]);
+  let catalogError = $state('');
+  let catalogLoading = $state(false);
+  let catalogAttempt = $state(0);
+  const catalogLoader = new CatalogLoadCoordinator<BrushPackCatalog>();
+  let catalogBusyId = $state('');
+  let pendingCatalogPreview = $state<{
+    readonly entry: BrushPackCatalogEntry;
+    readonly analysis: BrushImportAnalysis;
+    readonly isUpdate: boolean;
+    readonly expectedPrevVersion?: string;
+  } | null>(null);
+  let catalogPreviewKeys = $state<Set<string>>(new Set());
+  const leaving = new AbortController();
+  $effect(() => () => leaving.abort());
 
   let pngMode = $state<PngImportMode>('auto');
   /** Retain standalone `.png` File handles (never raw buffers of huge archives) so PNG mode can re-run in solo or mixed selections (F2, F15). */
@@ -72,6 +104,47 @@
   const installableSelection = $derived(
     analysis ? getInstallableSelectedItems(analysis.items, selectedImportKeys) : [],
   );
+  const catalogInstallableSelection = $derived(
+    pendingCatalogPreview
+      ? getInstallableSelectedItems(pendingCatalogPreview.analysis.items, catalogPreviewKeys)
+      : [],
+  );
+
+  async function refreshInstalledPacks(): Promise<void> {
+    installedPacks = await editor.listInstalledBrushPacks();
+  }
+
+  async function keepFocus(): Promise<void> {
+    await tick();
+    if (!dialogEl?.contains(document.activeElement)) {
+      const target = tab === 'import' ? importTabBtn : tab === 'catalog' ? catalogTabBtn : exportTabBtn;
+      target?.focus();
+    }
+  }
+
+  $effect(() => {
+    void refreshInstalledPacks();
+  });
+
+  $effect(() => {
+    const attempt = catalogAttempt;
+    const address = editor.settings.brushPackCatalog;
+    if (tab !== 'catalog') return;
+    const key = `${attempt}\0${address}`;
+    return catalogLoader.start(
+      key,
+      (signal) => readBrushPackCatalog(address, undefined, signal),
+      {
+        onLoading: (loading) => {
+          catalogLoading = loading;
+        },
+        onSettled: (read) => {
+          catalogPacks = read.packs;
+          catalogError = read.error ?? '';
+        },
+      },
+    );
+  });
 
   $effect(() => {
     if (dialogEl && !dialogEl.open) {
@@ -96,7 +169,7 @@
 
   // Manage preview Blob URLs cleanly without leaking memory
   $effect(() => {
-    const currentAnalysis = analysis;
+    const currentAnalysis = tab === 'catalog' ? pendingCatalogPreview?.analysis ?? null : analysis;
     const next = new Map<string, string>();
     if (currentAnalysis) {
       for (const item of currentAnalysis.items) {
@@ -376,24 +449,133 @@
   function onPrimaryAction(): void {
     if (tab === 'import') {
       void onInstallSelected();
+    } else if (tab === 'catalog') {
+      void onConfirmCatalogPreview();
     } else {
       void onExportSelected();
     }
   }
 
-  function onTabKeydown(e: KeyboardEvent): void {
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-      e.preventDefault();
-      chosenTab = tab === 'import' ? 'export' : 'import';
-      (chosenTab === 'import' ? importTabBtn : exportTabBtn)?.focus();
+  async function onInstallCatalogPack(entry: BrushPackCatalogEntry, isUpdate: boolean): Promise<void> {
+    if (catalogBusyId) return;
+    const expectedPrevVersion = isUpdate
+      ? installedPacks.find((p) => p.id === entry.id)?.version
+      : undefined;
+    catalogBusyId = entry.id;
+    report = '';
+    try {
+      const inspected = await editor.analyzeCatalogBrushPack(entry, leaving.signal);
+      if (leaving.signal.aborted) return;
+      if (!inspected.ok) {
+        report = t('brush.catalog_failed_report', { name: entry.name, reason: inspected.error });
+        await refreshInstalledPacks();
+        return;
+      }
+      if (inspected.requiresPreview) {
+        pendingCatalogPreview = { entry, analysis: inspected.analysis, isUpdate, expectedPrevVersion };
+        catalogPreviewKeys = createInitialImportSelection(inspected.analysis.items);
+        return;
+      }
+      const committed = await editor.installCatalogBrushPack(entry, inspected.analysis, undefined, {
+        expectedPrevVersion,
+      });
+      if (!committed.ok) {
+        report = t('brush.catalog_failed_report', { name: entry.name, reason: committed.error });
+        await refreshInstalledPacks();
+        return;
+      }
+      report = isUpdate
+        ? t('brush.catalog_updated_report', { name: entry.name, version: entry.version })
+        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length });
+      await refreshInstalledPacks();
+    } catch (err) {
+      if (!leaving.signal.aborted) {
+        report = t('brush.catalog_failed_report', {
+          name: entry.name,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      catalogBusyId = '';
+      await keepFocus();
     }
+  }
+
+  async function onConfirmCatalogPreview(): Promise<void> {
+    if (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogBusyId) return;
+    const { entry, analysis: packAnalysis, isUpdate, expectedPrevVersion } = pendingCatalogPreview;
+    catalogBusyId = entry.id;
+    report = '';
+    try {
+      const committed = await editor.installCatalogBrushPack(entry, packAnalysis, catalogPreviewKeys, {
+        expectedPrevVersion,
+      });
+      if (!committed.ok) {
+        report = t('brush.catalog_failed_report', { name: entry.name, reason: committed.error });
+        await refreshInstalledPacks();
+        return;
+      }
+      pendingCatalogPreview = null;
+      catalogPreviewKeys = new Set();
+      report = isUpdate
+        ? t('brush.catalog_updated_report', { name: entry.name, version: entry.version })
+        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length });
+      await refreshInstalledPacks();
+    } catch (err) {
+      if (!leaving.signal.aborted) {
+        report = t('brush.catalog_failed_report', {
+          name: entry.name,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      catalogBusyId = '';
+      await keepFocus();
+    }
+  }
+
+  function onToggleCatalogPreviewItem(item: ImportBrushItem): void {
+    if (catalogBusyId) return;
+    catalogPreviewKeys = toggleImportSelection(catalogPreviewKeys, item);
+  }
+
+  async function onRemoveInstalledPack(pack: StoredBrushPack): Promise<void> {
+    if (catalogBusyId) return;
+    catalogBusyId = pack.id;
+    report = '';
+    try {
+      await editor.removeCatalogBrushPack(pack.id);
+      report = t('brush.catalog_removed_report', { name: pack.name });
+      await refreshInstalledPacks();
+    } catch (err) {
+      if (!leaving.signal.aborted) {
+        report = t('brush.catalog_failed_report', {
+          name: pack.name,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      catalogBusyId = '';
+      await keepFocus();
+    }
+  }
+
+  function onTabKeydown(e: KeyboardEvent): void {
+    const next = stepBrushManagerTab(tab, e.key);
+    if (!next) return;
+    e.preventDefault();
+    chosenTab = next;
+    const btn = next === 'import' ? importTabBtn : next === 'catalog' ? catalogTabBtn : exportTabBtn;
+    btn?.focus();
   }
 
   const acceptAttr = pickerAccept(BRUSH_IMPORT_ACCEPT);
   const primaryDisabled = $derived(
     tab === 'import'
       ? (installableSelection.length === 0 || installing || analyzing)
-      : (selectedExportIds.size === 0 || exporting),
+      : tab === 'catalog'
+        ? (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogBusyId !== '')
+        : (selectedExportIds.size === 0 || exporting),
   );
 </script>
 
@@ -423,6 +605,15 @@
       onclick={() => (chosenTab = 'import')}
       onkeydown={onTabKeydown}
     >{t('brush.import_tab')}</button>
+    <button
+      bind:this={catalogTabBtn}
+      class="key"
+      class:active={tab === 'catalog'}
+      type="button"
+      aria-pressed={tab === 'catalog'}
+      onclick={() => (chosenTab = 'catalog')}
+      onkeydown={onTabKeydown}
+    >{t('brush.catalog_tab')}</button>
     <button
       bind:this={exportTabBtn}
       class="key"
@@ -526,6 +717,162 @@
       {:else}
         <p class="empty">{t('brush.import_empty')}</p>
       {/if}
+    {:else if tab === 'catalog'}
+      {#if pendingCatalogPreview}
+        <div class="catalog-preview-head">
+          <h3 class="section-title">{t('brush.catalog_preview_heading', { name: pendingCatalogPreview.entry.name })}</h3>
+          <button
+            class="key"
+            type="button"
+            disabled={catalogBusyId !== ''}
+            onclick={() => {
+              pendingCatalogPreview = null;
+              catalogPreviewKeys = new Set();
+            }}
+          >{t('brush.catalog_back')}</button>
+        </div>
+        {#if pendingCatalogPreview.analysis.errors.length > 0}
+          <ul class="error-list" role="alert">
+            {#each pendingCatalogPreview.analysis.errors as err, idx (`${err.fileName}-${idx}`)}
+              <li>{describeImportError(err)}</li>
+            {/each}
+          </ul>
+        {/if}
+        <ul class="preview-list">
+          {#each pendingCatalogPreview.analysis.items as item (item.key)}
+            {@const selectable = isItemSelectable(item)}
+            {@const checked = catalogPreviewKeys.has(item.key)}
+            {@const thumb = previewUrls.get(item.key)}
+            <li class="preview-row status-{item.status}">
+              <label class="row-check">
+                <input
+                  type="checkbox"
+                  disabled={!selectable || catalogBusyId !== ''}
+                  {checked}
+                  aria-label={item.requiresOptIn ? `${item.name} — ${t('brush.import_opt_in')}` : item.name}
+                  onchange={() => onToggleCatalogPreviewItem(item)}
+                />
+                {#if thumb}
+                  <img class="thumb" src={thumb} alt="" />
+                {:else}
+                  <span class="thumb thumb-placeholder" aria-hidden="true"><Icon name="brush" /></span>
+                {/if}
+                <span class="row-info">
+                  <span class="row-head">
+                    <span class="name">{item.name}</span>
+                    <span class="badge badge-{item.status}">{t(statusLabelKey(item.status))}</span>
+                  </span>
+                  {#if item.requiresOptIn}
+                    <span class="opt-in-note">{t('brush.import_opt_in')}</span>
+                  {/if}
+                  {#if item.omittedFeatures.length > 0}
+                    <span class="detail">{t('brush.import_omitted_label')} {item.omittedFeatures.join(', ')}</span>
+                  {/if}
+                  {#if item.missingResources.length > 0}
+                    <span class="detail">{t('brush.import_missing_label')} {item.missingResources.join(', ')}</span>
+                  {/if}
+                  {#if item.reasons.length > 0}
+                    <span class="detail">{item.reasons.join(' ')}</span>
+                  {/if}
+                </span>
+              </label>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="hint">{t('brush.catalog_data_only_note')}</p>
+        <label class="catalog-url">
+          <span>{t('brush.catalog_url_label')}</span>
+          <input
+            type="url"
+            placeholder={t('brush.catalog_url_placeholder')}
+            value={editor.settings.brushPackCatalog}
+            onchange={(e) => {
+              const next = e.currentTarget.value.trim();
+              if (next !== editor.settings.brushPackCatalog) {
+                editor.setSetting('brushPackCatalog', next);
+              }
+            }}
+          />
+        </label>
+
+        {#if installedPacks.length > 0}
+          <h3 class="section-title">{t('brush.catalog_installed_heading')}</h3>
+          <ul class="pack-list">
+            {#each installedPacks as pack (pack.id)}
+              <li class="pack-row">
+                <span class="row-info">
+                  <span class="row-head">
+                    <span class="name">{pack.name}</span>
+                    <span class="badge">{pack.version}</span>
+                  </span>
+                  {#if pack.description}
+                    <span class="detail">{pack.description}</span>
+                  {/if}
+                </span>
+                <button
+                  class="key"
+                  type="button"
+                  disabled={catalogBusyId !== ''}
+                  onclick={() => void onRemoveInstalledPack(pack)}
+                >{t('brush.catalog_remove')}</button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+
+        <h3 class="section-title">{t('brush.catalog_available_heading')}</h3>
+        {#if catalogLoading}
+          <p class="status-note" role="status">{t('brush.catalog_loading')}</p>
+        {:else if catalogError}
+          <p class="empty" role="alert">{catalogError}</p>
+          {#if editor.settings.brushPackCatalog.trim()}
+            <div class="import-controls">
+              <button class="key" type="button" onclick={() => catalogAttempt++}>{t('brush.catalog_retry')}</button>
+            </div>
+          {/if}
+        {:else if catalogPacks.length === 0}
+          <p class="empty">{t('brush.catalog_empty')}</p>
+        {:else}
+          <ul class="pack-list">
+            {#each catalogPacks as entry (entry.id)}
+              {@const offer = catalogPackOffer(entry, installedPacks)}
+              <li class="pack-row">
+                {#if entry.previewUrl}
+                  <img class="thumb" src={entry.previewUrl} alt="" />
+                {:else}
+                  <span class="thumb thumb-placeholder" aria-hidden="true"><Icon name="brush" /></span>
+                {/if}
+                <span class="row-info">
+                  <span class="row-head">
+                    <span class="name">{entry.name}</span>
+                    <span class="badge">{entry.version}</span>
+                  </span>
+                  {#if entry.description}
+                    <span class="detail">{entry.description}</span>
+                  {/if}
+                </span>
+                {#if offer === 'installed'}
+                  <span class="badge badge-supported">{t('brush.catalog_installed')}</span>
+                {:else}
+                  <button
+                    class="key"
+                    type="button"
+                    disabled={catalogBusyId !== ''}
+                    onclick={() => void onInstallCatalogPack(entry, offer === 'update')}
+                  >
+                    {catalogBusyId === entry.id
+                      ? t('brush.catalog_downloading')
+                      : offer === 'update'
+                        ? t('brush.catalog_update')
+                        : t('brush.catalog_install')}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {/if}
     {:else}
       <p class="hint">{t('brush.export_hint')}</p>
       {#if dabEntries.length === 0}
@@ -560,16 +907,20 @@
 
   <footer class="sheet-foot">
     <p class="report" role="status">{report}</p>
-    <button
-      class="key primary"
-      type="button"
-      disabled={primaryDisabled}
-      onclick={onPrimaryAction}
-    >
-      {tab === 'import'
-        ? t('brush.import_install_btn', { count: installableSelection.length })
-        : t('brush.export_btn', { count: selectedExportIds.size })}
-    </button>
+    {#if tab !== 'catalog' || pendingCatalogPreview}
+      <button
+        class="key primary"
+        type="button"
+        disabled={primaryDisabled}
+        onclick={onPrimaryAction}
+      >
+        {tab === 'import'
+          ? t('brush.import_install_btn', { count: installableSelection.length })
+          : tab === 'catalog'
+            ? t('brush.import_install_btn', { count: catalogInstallableSelection.length })
+            : t('brush.export_btn', { count: selectedExportIds.size })}
+      </button>
+    {/if}
     <button class="key" type="button" onclick={() => dialogEl?.close()}>{t('brush.import_close')}</button>
   </footer>
 </dialog>
@@ -747,6 +1098,62 @@
     gap: 0.4rem;
   }
   .sheet-foot .key {
+    min-height: var(--key-h);
+  }
+  .catalog-url {
+    display: grid;
+    gap: 0.3rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.85rem;
+    color: var(--ink-2);
+  }
+  .catalog-url input {
+    min-height: var(--key-h);
+    padding: 0 0.6rem;
+    border: 1px solid var(--edge);
+    border-radius: var(--r-sm);
+    background: var(--canvas);
+    color: var(--ink);
+    font: inherit;
+  }
+  .catalog-url input:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .section-title {
+    margin: 0.6rem 0 0.35rem;
+    font-size: 0.85rem;
+    font-weight: 650;
+    color: var(--ink-2);
+  }
+  .catalog-preview-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+  }
+  .catalog-preview-head .key {
+    min-height: var(--key-h);
+  }
+  .pack-list {
+    margin: 0 0 0.6rem;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 0.4rem;
+  }
+  .pack-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.5rem 0.2rem;
+    border-top: 1px solid var(--hairline);
+  }
+  .pack-row .key {
+    flex: none;
     min-height: var(--key-h);
   }
 </style>

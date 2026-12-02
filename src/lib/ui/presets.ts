@@ -301,6 +301,11 @@ export interface EditorSettings {
    * cache either way.
    */
   pluginCatalog: string;
+  /**
+   * Where the data-only raster brush pack catalog is read from (`index.json`).
+   * Empty means no catalog: zero network requests, installed packs stay offline.
+   */
+  brushPackCatalog: string;
   /** Toonop's onion window: each side's depth, opacity and tint, and the blend. */
   onion: OnionSettings;
 }
@@ -425,6 +430,7 @@ export const DEFAULT_SETTINGS: Readonly<EditorSettings> = {
   shapeFromCentre: false,
   ruler: null,
   pluginCatalog: PLUGIN_CATALOG,
+  brushPackCatalog: '',
   // Two frames each way at 0.3 and 0.15: near the 0.3 / 0.1 Toonop had.
   // Tinted from the start, blue behind and green ahead (owner, 2026-10-18).
   onion: {
@@ -719,6 +725,7 @@ function normalizeSettings(value: unknown): EditorSettings {
     ruler: readRuler(raw.ruler),
     fillSource: FILL_SOURCES.includes(raw.fillSource as FillSource) ? raw.fillSource as FillSource : DEFAULT_SETTINGS.fillSource,
     pluginCatalog: readCatalogAddress(raw),
+    brushPackCatalog: typeof raw.brushPackCatalog === 'string' ? raw.brushPackCatalog.trim() : DEFAULT_SETTINGS.brushPackCatalog,
     onion: normalizeOnion(raw.onion),
   };
 }

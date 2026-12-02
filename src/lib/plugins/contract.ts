@@ -9,6 +9,7 @@
  */
 
 import type { LineToolDescriptor } from '../format/types';
+import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import type { StrokeRules } from '../tools/profiles';
 import { BASE_LOCALE, i18n } from '../i18n';
 
@@ -77,12 +78,15 @@ export function pluginText(value: unknown, ns: string): string | null {
   if (typeof value === 'string') {
     return value || null;
   }
-  if (typeof value !== 'object' || value === null) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;
   }
   const key = (value as { t?: unknown }).t;
   if (typeof key === 'string') {
-    return i18n.exists(key, { ns }) ? i18n.t(key, { ns }) : null;
+    if (!key) return null;
+    if (!i18n.exists(key, { ns, nsSeparator: false })) return null;
+    const text = i18n.t(key, { ns, nsSeparator: false });
+    return text || null;
   }
   const map = value as Record<string, unknown>;
   for (const locale of [i18n.language, BASE_LOCALE, ...Object.keys(map)]) {
@@ -92,6 +96,38 @@ export function pluginText(value: unknown, ns: string): string | null {
     }
   }
   return null;
+}
+
+/** Removes all locale bundles registered for a plugin i18next namespace. */
+export function clearPluginLocales(ns: string): void {
+  for (const locale of Object.keys(i18n.store?.data ?? {})) {
+    i18n.removeResourceBundle(locale, ns);
+  }
+}
+
+/**
+ * Loads a plugin manifest's `locales` into the given i18next namespace,
+ * replacing any previous bundles so dropped keys never linger. Shared by both
+ * live `PluginRegistry` registration and pre-activation staging so both apply
+ * identical translation resolution rules (F2).
+ */
+export function loadPluginLocales(ns: string, locales: unknown): void {
+  clearPluginLocales(ns);
+  if (typeof locales !== 'object' || locales === null) {
+    return;
+  }
+  const bundles = Object.entries(locales as Record<string, unknown>).filter(
+    ([, resources]) => typeof resources === 'object' && resources !== null,
+  );
+  for (const [locale, resources] of bundles) {
+    i18n.addResourceBundle(locale, ns, resources as object, true, true);
+  }
+  // A catalogue without the editor's own language — an author who wrote only
+  // English — answered nothing in it: every tool was refused «без label» and
+  // its window showed raw keys. It answers in the language it has instead.
+  if (bundles.length > 0 && !bundles.some(([locale]) => locale === BASE_LOCALE)) {
+    i18n.addResourceBundle(BASE_LOCALE, ns, bundles[0][1] as object, true, true);
+  }
 }
 
 /** A point of the gesture, in document units. */
@@ -404,6 +440,15 @@ export interface PluginExporter {
   run(scene: PluginScene, signal: AbortSignal): PluginExport | Promise<PluginExport>;
 }
 
+/** A declarative raster dab brush contributed by a JS plugin (`api: 1`). */
+export interface PluginRasterBrush {
+  readonly label: PluginText;
+  readonly category?: PluginText;
+  readonly preset: RasterBrushPresetBodyV1;
+  /** Content-addressed lossless WebP tip assets keyed by 64-char lowercase SHA-256 hex. */
+  readonly assets?: Readonly<Record<string, Uint8Array>>;
+}
+
 export interface Plugin {
   readonly id: string;
   readonly api: number;
@@ -433,4 +478,6 @@ export interface Plugin {
   readonly brushTypes?: Readonly<Record<string, PluginBrushType>>;
   /** Formats it adds to the export window, keyed by id. */
   readonly exporters?: Readonly<Record<string, PluginExporter>>;
+  /** Declarative raster dab brush presets validated through `RasterBrushPresetBodyV1`. */
+  readonly rasterBrushes?: Readonly<Record<string, PluginRasterBrush>>;
 }

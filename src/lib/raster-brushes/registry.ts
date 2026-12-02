@@ -1,5 +1,6 @@
-import type { RegisteredTool } from '../plugins/registry';
+import type { RegisteredRasterBrush, RegisteredTool } from '../plugins/registry';
 import {
+  canonicalizePresetJson,
   validateRasterBrushPresetBodyV1,
   type RasterBrushPresetBodyV1,
   type RasterBrushSource,
@@ -38,6 +39,7 @@ export type RasterBrushEntry = GeometryRasterBrushEntry | DabRasterBrushEntry;
 
 export interface RegisterDabMeta {
   readonly source: RasterBrushSource;
+  readonly label?: string;
   readonly revision?: string;
   readonly packId?: string;
   readonly originId?: string;
@@ -137,7 +139,7 @@ export class RasterBrushRegistry {
     const entry: DabRasterBrushEntry = {
       id: preset.id,
       hostOp: 'dab',
-      label: preset.name,
+      label: meta.label ?? preset.name,
       source: meta.source,
       builtin: meta.builtin ?? meta.source === 'builtin',
       erase: preset.paint.op === 'erase',
@@ -204,6 +206,69 @@ export class RasterBrushRegistry {
     }
   }
 
+  /**
+   * Synchronizes declarative `Plugin.rasterBrushes` from the plugin registry as
+   * `source: 'plugin'` `hostOp: 'dab'` entries, removing entries whose plugin
+   * was uninstalled or disabled without touching `builtin`, `catalog`, or `user` presets.
+   */
+  syncPluginRasterBrushes(brushes: readonly RegisteredRasterBrush[]): void {
+    const liveIds = new Set<string>();
+    let changed = false;
+
+    for (const brush of brushes) {
+      const checked = validateRasterBrushPresetBodyV1(brush.preset);
+      if (!checked.ok) continue;
+      const id = checked.value.id;
+      const existing = this.#entries.get(id);
+      if (existing && (existing.builtin || existing.source !== 'plugin')) {
+        continue;
+      }
+      liveIds.add(id);
+      const canonical = canonicalizePresetJson(checked.value);
+      let h = 2166136261;
+      for (let i = 0; i < canonical.length; i++) {
+        h ^= canonical.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const revision = `plugin:${(h >>> 0).toString(16).padStart(8, '0')}`;
+      const tags = brush.category ? [brush.category] : undefined;
+      const next: DabRasterBrushEntry = {
+        id,
+        hostOp: 'dab',
+        label: brush.label,
+        source: 'plugin',
+        builtin: false,
+        erase: checked.value.paint.op === 'erase',
+        revision,
+        originId: brush.originId,
+        pluginId: brush.plugin,
+        ...(tags ? { tags } : {}),
+        preset: checked.value,
+      };
+      if (
+        !existing
+        || existing.hostOp !== 'dab'
+        || existing.revision !== next.revision
+        || existing.label !== next.label
+        || existing.pluginId !== next.pluginId
+      ) {
+        this.#entries.set(id, next);
+        changed = true;
+      }
+    }
+
+    for (const [id, entry] of [...this.#entries]) {
+      if (entry.hostOp === 'dab' && entry.source === 'plugin' && !liveIds.has(id)) {
+        this.#entries.delete(id);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.#notify();
+    }
+  }
+
   unregister(id: string, opts: { force?: boolean } = {}): boolean {
     const existing = this.#entries.get(id);
     if (!existing) return false;
@@ -216,7 +281,12 @@ export class RasterBrushRegistry {
   removeByPack(packId: string): string[] {
     const removed: string[] = [];
     for (const [id, entry] of [...this.#entries]) {
-      if (entry.hostOp === 'dab' && entry.packId === packId && !entry.builtin) {
+      if (
+        entry.hostOp === 'dab'
+        && entry.packId === packId
+        && !entry.builtin
+        && (entry.source === 'catalog' || entry.source === 'pack')
+      ) {
         this.#entries.delete(id);
         removed.push(id);
       }
@@ -228,7 +298,7 @@ export class RasterBrushRegistry {
   removeByPlugin(pluginId: string): string[] {
     const removed: string[] = [];
     for (const [id, entry] of [...this.#entries]) {
-      if (entry.pluginId === pluginId && !entry.builtin) {
+      if (entry.pluginId === pluginId && !entry.builtin && entry.source === 'plugin') {
         this.#entries.delete(id);
         removed.push(id);
       }

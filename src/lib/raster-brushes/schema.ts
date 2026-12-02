@@ -121,13 +121,14 @@ export interface RasterBrushPresetBodyV1 {
   readonly dynamics?: RasterBrushDynamicsV1;
 }
 
-export type RasterBrushSource = 'builtin' | 'user' | 'pack' | 'plugin';
+export type RasterBrushSource = 'builtin' | 'import' | 'catalog' | 'plugin' | 'user' | 'pack';
 
 export interface StoredRasterBrushPreset {
   readonly id: string;
   readonly revision: string;
   readonly source: RasterBrushSource;
   readonly packId?: string;
+  readonly pluginId?: string;
   readonly originId?: string;
   readonly tags?: readonly string[];
   readonly createdAt?: number;
@@ -604,6 +605,27 @@ export function canonicalizePresetJson(value: unknown): string {
     return '{' + members.join(',') + '}';
   }
   throw new TypeError(`unsupported type in canonical preset JSON: ${typeof value}`);
+}
+
+/**
+ * Deterministic source-namespaced brush ID (`<source>:<ownerId>/<originId>`).
+ * Keeps catalog and plugin presets isolated from built-ins and each other,
+ * while staying within the 128-character schema ceiling.
+ */
+export function namespacedBrushId(
+  source: 'catalog' | 'plugin',
+  ownerId: string,
+  originId: string,
+): string {
+  const full = `${source}:${ownerId}/${originId}`;
+  if (full.length <= 128) return full;
+  let h = 2166136261;
+  for (let i = 0; i < full.length; i++) {
+    h ^= full.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const suffix = (h >>> 0).toString(16).padStart(8, '0');
+  return `${full.slice(0, 119)}-${suffix}`;
 }
 
 /** Returns the unique SHA-256 asset hashes directly referenced by a preset body, sorted. */

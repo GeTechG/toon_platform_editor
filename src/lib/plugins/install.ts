@@ -12,10 +12,14 @@
 
 import { BUNDLE_TIMEOUT_MS, compareVersions, reviewed, type CatalogEntry } from './catalog';
 import { seconds, timedOut, withDeadline } from './deadline';
-import { pluginNamespace, pluginText, type Plugin } from './contract';
+import { clearPluginLocales, loadPluginLocales, pluginNamespace, pluginText, type Plugin, type PluginRasterBrush } from './contract';
 import type { PluginRegistry } from './registry';
 import { listInstalled, putInstalled, type InstalledPlugin } from './store';
 import { t } from '../i18n';
+import { BRUSH_IMPORT_LIMITS } from '../raster-brushes/import/limits';
+import { verifyLosslessWebpDecodable } from '../raster-brushes/import/webp-codec';
+import { namespacedBrushId, referencedAssetHashes, validateRasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import { hashBrushAssetBytes } from '../raster-brushes/store';
 
 export interface InstallPorts {
   fetch: (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok?: boolean; status?: number; text(): Promise<string> }>;
@@ -141,6 +145,136 @@ async function evaluated(
 }
 
 /**
+ * Async pre-activation validation of `Plugin.rasterBrushes` (F2):
+ * verifies preset schema, real SHA-256 digests, bounded WebP decodability, and
+ * pipe frame divisibility BEFORE registration or replacing a working plugin.
+ *
+ * - `strict: true` (updates): ANY invalid raster brush entry aborts the swap so
+ *   the working installed plugin stays active and untouched.
+ * - `strict: false` (fresh install / startup load): invalid entries are logged
+ *   to `registry.fail` + `console.warn` (Alt+L) and stripped so unusable brushes
+ *   cannot enter the picker while valid contributions still load.
+ */
+let stagingNamespaceSeq = 0;
+
+export async function stagePluginRasterBrushes(
+  manifest: Partial<Plugin> & Record<string, unknown>,
+  registry: PluginRegistry,
+  strict: boolean,
+): Promise<{ readonly ok: true; readonly manifest: Partial<Plugin> & Record<string, unknown> } | { readonly ok: false; readonly reason: string }> {
+  const rawMap = manifest.rasterBrushes;
+  if (rawMap === undefined) {
+    return { ok: true, manifest };
+  }
+  const pluginId = typeof manifest.id === 'string' && manifest.id ? manifest.id : t('plugin.unnamed');
+  if (typeof rawMap !== 'object' || rawMap === null || Array.isArray(rawMap)) {
+    const reason = t('plugin.raster_brush_incomplete', { id: pluginId });
+    if (strict) {
+      registry.fail(pluginId, reason);
+      console.warn(`plugin ${pluginId}: ${reason}`);
+      return { ok: false, reason };
+    }
+    return { ok: true, manifest };
+  }
+  const kept: Record<string, PluginRasterBrush> = {};
+  const seenIds = new Set<string>();
+  const entries = Object.entries(rawMap as Record<string, unknown>);
+  // Use an ephemeral i18next namespace with the exact same loader and `pluginText`
+  // resolver as live `PluginRegistry.register` so staging and registration never diverge (F2).
+  const stagingNs = `plugin-stage:${++stagingNamespaceSeq}:${pluginId}`;
+  loadPluginLocales(stagingNs, manifest.locales);
+  try {
+    for (const [originId, value] of entries) {
+      const brush = typeof value === 'object' && value !== null ? (value as Partial<PluginRasterBrush>) : null;
+      let failure: string | null = null;
+      const namespacedId = namespacedBrushId('plugin', pluginId, originId);
+
+      const resolvedLabel = brush ? pluginText(brush.label, stagingNs) : null;
+      if (!brush || !resolvedLabel || !brush.preset) {
+        failure = t('plugin.raster_brush_incomplete', { id: originId });
+      } else if (seenIds.has(namespacedId)) {
+        failure = t('plugin.id_taken', { id: namespacedId });
+      }
+
+      if (!failure && brush?.preset) {
+        const checked = validateRasterBrushPresetBodyV1(brush.preset);
+        if (!checked.ok) {
+          const details = checked.issues.map((i) => `${i.path}: ${i.message}`).join('; ');
+          failure = t('plugin.raster_brush_invalid', { id: originId, reason: details });
+        } else {
+          const needed = referencedAssetHashes(checked.value);
+          const rawAssets = typeof brush.assets === 'object' && brush.assets !== null
+            ? (brush.assets as Record<string, unknown>)
+            : null;
+          for (const hash of needed) {
+            const bytes = rawAssets?.[hash];
+            if (
+              !(bytes instanceof Uint8Array)
+              || bytes.byteLength === 0
+              || bytes.byteLength > BRUSH_IMPORT_LIMITS.maxUncompressedBytes
+            ) {
+              failure = t('plugin.raster_brush_invalid', { id: originId, reason: `missing or invalid Uint8Array asset ${hash}` });
+              break;
+            }
+            const actual = await hashBrushAssetBytes(bytes);
+            if (actual !== hash) {
+              failure = t('plugin.raster_brush_invalid', { id: originId, reason: `SHA-256 mismatch for asset ${hash}` });
+              break;
+            }
+            try {
+              const decoded = await verifyLosslessWebpDecodable(bytes);
+              if (
+                checked.value.tip.kind === 'pipe'
+                && (decoded.width < checked.value.tip.frameCount || decoded.width % checked.value.tip.frameCount !== 0)
+              ) {
+                failure = t('plugin.raster_brush_invalid', {
+                  id: originId,
+                  reason: `pipe tip width ${decoded.width} is not divisible by frameCount ${checked.value.tip.frameCount}`,
+                });
+                break;
+              }
+            } catch (err) {
+              failure = t('plugin.raster_brush_invalid', {
+                id: originId,
+                reason: err instanceof Error ? err.message : String(err),
+              });
+              break;
+            }
+          }
+        }
+      }
+
+      if (failure) {
+        if (strict) {
+          registry.fail(pluginId, failure);
+          console.warn(`plugin ${pluginId}: ${failure}`);
+          return { ok: false, reason: failure };
+        }
+        registry.fail(pluginId, failure);
+        console.warn(`plugin ${pluginId}: ${failure}`);
+        continue;
+      }
+
+      seenIds.add(namespacedId);
+      kept[originId] = brush as PluginRasterBrush;
+    }
+  } finally {
+    clearPluginLocales(stagingNs);
+  }
+
+  if (Object.keys(kept).length === entries.length) {
+    return { ok: true, manifest };
+  }
+  return {
+    ok: true,
+    manifest: {
+      ...manifest,
+      rasterBrushes: kept,
+    },
+  };
+}
+
+/**
  * Puts a manifest through the register — the same checks a built-in tool
  * passes — and takes it back out if it did not pass, so a refused install
  * leaves nothing behind.
@@ -187,11 +321,23 @@ async function install(
   // `session`, and a refused new build brought the removed plugin back.
   const kept = registry.holds(id) ? session.get(id) : undefined;
   const was = (await listInstalled().catch(() => [])).find((plugin) => plugin.id === id) ?? kept;
+  const manifestObj = typeof manifest === 'object' && manifest !== null
+    ? (manifest as Partial<Plugin> & Record<string, unknown>)
+    : null;
+  let stagedManifest: unknown = manifest;
+  if (manifestObj) {
+    // F2: Strictly pre-validate rasterBrushes before replacing an installed plugin.
+    const staged = await stagePluginRasterBrushes(manifestObj, registry, Boolean(was));
+    if (!staged.ok) {
+      return staged.reason;
+    }
+    stagedManifest = staged.manifest;
+  }
   // What the register holds, not what the disk does: a plugin that storage
   // refused runs until the page is left, and a second install of it came back
   // «такой id уже загружен». The editor's own stay (`remove` refuses them).
   registry.remove(id);
-  const failed = accept(manifest, registry);
+  const failed = accept(stagedManifest, registry);
   if (!failed) {
     // In the register but not on disk: it works until the page is left, and
     // «установлен» would promise it back after a reload.
@@ -298,7 +444,9 @@ export async function loadInstalled(
       continue;
     }
     try {
-      const refused = accept(manifestOf(await run(plugin.code, ports)), registry);
+      const loadedManifest = manifestOf(await run(plugin.code, ports));
+      const staged = await stagePluginRasterBrushes(loadedManifest, registry, false);
+      const refused = staged.ok ? accept(staged.manifest, registry) : staged.reason;
       if (refused) {
         registry.fail(plugin.id, refused);
       }
@@ -358,10 +506,16 @@ export async function updateInstalled(
     onSwap?.();
   }
   for (const { plugin, entry, got } of ready) {
+    // F2: Pre-validate rasterBrushes (SHA-256 + WebP decode) BEFORE removing working version.
+    const staged = await stagePluginRasterBrushes(got.manifest, registry, true);
+    if (!staged.ok) {
+      registry.fail(plugin.id, t('plugin.update_failed', { reason: staged.reason }));
+      continue;
+    }
     // The old one has to go first: the register refuses a second plugin under
     // an id it already holds.
     registry.remove(plugin.id);
-    const refused = accept(got.manifest, registry);
+    const refused = accept(staged.manifest, registry);
     if (refused) {
       registry.fail(plugin.id, t('plugin.update_failed', { reason: refused }));
       // What the new one registered before it threw goes too, as in `install`:

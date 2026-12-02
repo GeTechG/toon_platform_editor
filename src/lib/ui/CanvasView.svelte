@@ -17,6 +17,7 @@
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
   import { docSampleToDabSample, StrokeInterpolator } from '../raster-brushes/interpolator';
+  import { createPinnedRasterStroke, type PinnedRasterStroke } from '../raster-brushes/pinning';
   import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
   import {
     renderRawPolyline,
@@ -913,18 +914,26 @@
     readonly layer: Layer;
     readonly cell: CellMark;
     readonly preset: RasterBrushPresetBodyV1;
+    readonly pinned: PinnedRasterStroke;
+    readonly releasePin: () => void;
     readonly color: string;
     readonly opacity: number;
     readonly tipPixels?: import('../raster-brushes/renderer').DabTipPixels;
     readonly interpolator: StrokeInterpolator;
     rebuildVersion: number;
   } | null = null;
+  function clearActiveDabSession(): void {
+    const prev = activeDabSession;
+    activeDabSession = null;
+    prev?.releasePin();
+  }
   $effect(() => {
     const currentEditor = editor;
     currentEditor.onRasterJobCommitted = (row, committedFrame, newCel, op) => {
       rasterHandoff.recordCommitted(row, committedFrame, newCel, op);
     };
     return () => {
+      clearActiveDabSession();
       if (currentEditor.onRasterJobCommitted) {
         currentEditor.onRasterJobCommitted = null;
       }
@@ -2338,8 +2347,10 @@
     grab = null;
     megaGesture = null;
     shapeGesture = null;
+    const prevDab = activeDabSession;
     if (activeDabSession) {
       activeDabSession = null;
+      prevDab?.releasePin();
       strokeLayer = undefined;
     }
     if (rasterFillGesture) {
@@ -2762,7 +2773,7 @@
         scheduleDraw();
       }
       if (activeDabSession && touches.has(activeDabSession.pointerId)) {
-        activeDabSession = null;
+        clearActiveDabSession();
         strokeLayer = undefined;
         if (touches.has(gesturePointerId)) gesturePointerId = -1;
         scheduleDraw();
@@ -2999,21 +3010,24 @@
       rulerLock = { pointerId: e.pointerId, lay: alongRuler(shownRuler, toDocUnits(e)) };
     }
     (captureStageEl ?? canvasEl).setPointerCapture(e.pointerId);
-    const dabPreset = editor.isDabBrushActive ? editor.activeDabPreset : null;
-    if (dabPreset && strokeLayer && strokeCell) {
+    const dabEntry = editor.activeDabEntry;
+    const dabPreset = dabEntry ? editor.activeDabPreset : null;
+    if (dabEntry && dabPreset && strokeLayer && strokeCell) {
       const tipState = editor.resolveDabTipPixels(dabPreset);
       if (tipState.status === 'missing' || tipState.status === 'loading') {
         scheduleDraw();
         return;
       }
+      const pinned = createPinnedRasterStroke(dabEntry, dabPreset);
+      const releasePin = editor.pinRasterStroke(pinned);
       const tipPixels = tipState.status === 'ready' ? tipState.tipPixels : undefined;
       const useFill = strokeButton !== 0;
       const color = useFill ? editor.fillColor : editor.brushColor;
       const seed = (Date.now() ^ Math.imul(e.pointerId + 1, 2654435761)) >>> 0;
-      const interpolator = new StrokeInterpolator(dabPreset, {
-        size: dabPreset.size.default,
-        opacity: dabPreset.paint.opacity,
-        flow: dabPreset.paint.flow,
+      const interpolator = new StrokeInterpolator(pinned.presetBody, {
+        size: pinned.presetBody.size.default,
+        opacity: pinned.presetBody.paint.opacity,
+        flow: pinned.presetBody.paint.flow,
         seed,
         pressureEnabled: editor.settings.penPressure,
       });
@@ -3024,9 +3038,11 @@
         pointerId: e.pointerId,
         layer: strokeLayer,
         cell: strokeCell,
-        preset: dabPreset,
+        preset: pinned.presetBody,
+        pinned,
+        releasePin,
         color,
-        opacity: dabPreset.paint.opacity,
+        opacity: pinned.presetBody.paint.opacity,
         tipPixels,
         interpolator,
         rebuildVersion: res.rebuilt ? 1 : 0,
@@ -3473,28 +3489,33 @@
       const current = activeDabSession;
       activeDabSession = null;
       if (gesturePointerId === current.pointerId) gesturePointerId = -1;
-      if (onlyDismissed(e)) {
+      try {
+        if (onlyDismissed(e)) {
+          scheduleDraw();
+          return;
+        }
+        const rawUp = toPointerSample(e, true);
+        const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
+        const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
+        current.interpolator.pushBatch(batch);
+        const layerIdx = editor.doc.layers.indexOf(current.layer);
+        const frameIdx = frameOfMark(layerIdx, current.cell);
+        if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
+          editor.commitRasterDabStroke(layerIdx, {
+            preset: current.preset,
+            color: current.color,
+            dabs: current.interpolator.snapshot(),
+            count: current.interpolator.count,
+            opacity: current.opacity,
+            tipPixels: current.tipPixels,
+            pinned: current.pinned,
+          }, frameIdx);
+        }
         scheduleDraw();
         return;
+      } finally {
+        current.releasePin();
       }
-      const rawUp = toPointerSample(e, true);
-      const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
-      const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
-      current.interpolator.pushBatch(batch);
-      const layerIdx = editor.doc.layers.indexOf(current.layer);
-      const frameIdx = frameOfMark(layerIdx, current.cell);
-      if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
-        editor.commitRasterDabStroke(layerIdx, {
-          preset: current.preset,
-          color: current.color,
-          dabs: current.interpolator.snapshot(),
-          count: current.interpolator.count,
-          opacity: current.opacity,
-          tipPixels: current.tipPixels,
-        }, frameIdx);
-      }
-      scheduleDraw();
-      return;
     }
     if (!pointer.session || !e.isPrimary) {
       return;
@@ -3596,7 +3617,7 @@
       return;
     }
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
-      activeDabSession = null;
+      clearActiveDabSession();
       scheduleDraw();
       return;
     }

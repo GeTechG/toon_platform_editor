@@ -1348,6 +1348,8 @@
   // start: installing, removing and updating go through the plugins window.
   onMount(() => {
     void editor.startPlugins();
+    const stopBrushSync = editor.watchBrushStoreChanges();
+    return () => stopBrushSync();
   });
 
   /** The lock over the editor while an update is downloading. */

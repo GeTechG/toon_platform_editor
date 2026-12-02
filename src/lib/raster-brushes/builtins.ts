@@ -176,6 +176,7 @@ export const BUILTIN_DAB_PRESETS: readonly RasterBrushPresetBodyV1[] = [
 export function createDefaultRasterBrushRegistry(pluginRegistry: PluginRegistry = plugins): RasterBrushRegistry {
   const registry = new RasterBrushRegistry(DEFAULT_RASTER_BRUSH_ID);
   registry.syncPluginPrimitives(pluginRegistry.tools());
+  registry.syncPluginRasterBrushes(pluginRegistry.rasterBrushes());
   for (const preset of BUILTIN_DAB_PRESETS) {
     const res = registry.registerDab(preset, { source: 'builtin', builtin: true });
     if (!res.ok) {

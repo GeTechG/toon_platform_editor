@@ -1,7 +1,7 @@
 import type { DabTipPixels } from './renderer';
 import type { RasterBrushRegistry } from './registry';
 import type { RasterBrushPresetBodyV1, StoredRasterBrushPreset } from './schema';
-import { loadBrushPresets, readBrushAsset, type StoredBrushAsset } from './store';
+import { hashBrushAssetBytes, loadBrushPresets, readBrushAsset, type StoredBrushAsset } from './store';
 import { TipBitmapCache, type TipBytesDecoder } from './tip-cache';
 
 export type ResolvedTipState =
@@ -15,6 +15,7 @@ export interface RasterTipResolverOptions {
   readonly deviceMemory?: number;
   readonly decode?: TipBytesDecoder;
   readonly readAsset?: (hash: string) => Promise<StoredBrushAsset | undefined>;
+  readonly readPluginAsset?: (hash: string) => Uint8Array | undefined;
   readonly loadPresets?: () => Promise<StoredRasterBrushPreset[]>;
   readonly onChange?: () => void;
 }
@@ -34,6 +35,7 @@ function tipCacheKey(preset: RasterBrushPresetBodyV1): { hash: string; cacheKey:
 export class RasterTipResolver {
   readonly cache: TipBitmapCache;
   readonly #readAsset: (hash: string) => Promise<StoredBrushAsset | undefined>;
+  readonly #readPluginAsset?: (hash: string) => Uint8Array | undefined;
   readonly #loadPresets: () => Promise<StoredRasterBrushPreset[]>;
   readonly #onChange?: () => void;
   readonly #inFlight = new Map<string, Promise<DabTipPixels | null>>();
@@ -46,6 +48,7 @@ export class RasterTipResolver {
       decode: options.decode,
     });
     this.#readAsset = options.readAsset ?? readBrushAsset;
+    this.#readPluginAsset = options.readPluginAsset;
     this.#loadPresets = options.loadPresets ?? loadBrushPresets;
     this.#onChange = options.onChange;
   }
@@ -64,6 +67,7 @@ export class RasterTipResolver {
       this.#onChange?.();
       return 0;
     }
+    const liveStoredIds = new Set<string>();
     let registered = 0;
     for (const stored of presets) {
       // Never allow a persisted user/pack preset to shadow a built-in brush ID (F1)
@@ -72,9 +76,22 @@ export class RasterTipResolver {
       const res = registry.registerDab(stored.preset, {
         source: stored.source,
         packId: stored.packId,
+        originId: stored.originId,
+        tags: stored.tags,
+        pluginId: stored.pluginId,
         revision: stored.revision,
       });
-      if (res.ok) registered++;
+      if (res.ok) {
+        liveStoredIds.add(stored.preset.id);
+        registered++;
+      }
+    }
+    // Cross-tab reconciliation (F5): drop persisted-source entries removed in another tab.
+    for (const entry of registry.list({ hostOp: 'dab' })) {
+      if (entry.builtin || entry.source === 'plugin') continue;
+      if (!liveStoredIds.has(entry.id)) {
+        registry.unregister(entry.id);
+      }
     }
     this.#hydrated = true;
     this.#onChange?.();
@@ -123,7 +140,16 @@ export class RasterTipResolver {
     if (!pending) {
       pending = (async () => {
         try {
-          const asset = await this.#readAsset(hash);
+          let asset = await this.#readAsset(hash);
+          if ((!asset || asset.bytes.byteLength === 0) && this.#readPluginAsset) {
+            const pluginBytes = this.#readPluginAsset(hash);
+            if (pluginBytes && pluginBytes.byteLength > 0) {
+              const actual = await hashBrushAssetBytes(pluginBytes);
+              if (actual === hash) {
+                asset = { id: hash, mime: 'image/webp', bytes: pluginBytes };
+              }
+            }
+          }
           if (!asset || asset.bytes.byteLength === 0) {
             reason = 'missing';
             this.#failed.add(cacheKey);

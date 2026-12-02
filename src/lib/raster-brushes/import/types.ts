@@ -34,6 +34,8 @@ export interface ImportFileError {
 
 export interface ImportBrushItem {
   readonly key: string;
+  /** Stable pack-internal identity independent of tip asset hash (e.g. `.bundle` `.kpp` path). */
+  readonly stableOriginId?: string;
   readonly name: string;
   readonly sourceFile: string;
   readonly sourceFormat: BrushImportSourceFormat;

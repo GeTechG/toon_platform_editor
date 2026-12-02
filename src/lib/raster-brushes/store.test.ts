@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { fakeIndexedDB, setIndexedDB, type Stores } from '../test-support/fake-idb';
 import {
   BRUSH_DB_NAME,
+  BRUSH_DB_VERSION,
   collectUnusedBrushAssets,
   deleteBrushPreset,
   hashBrushAssetBytes,
@@ -104,7 +105,7 @@ describe('toonop-brushes IndexedDB store', () => {
     setIndexedDB({
       open(name: string, version: number) {
         expect(name).toBe(BRUSH_DB_NAME);
-        expect(version).toBe(1);
+        expect(version).toBe(BRUSH_DB_VERSION);
         const req = base.open(name, version) as { onsuccess: (() => void) | null; result: IDBDatabase };
         const origSuccess = () => {
           const db = req.result;

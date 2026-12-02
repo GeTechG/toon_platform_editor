@@ -602,6 +602,18 @@
             />
           </div>
         </details>
+        <details class="pick">
+          <summary><span>{t('settings.brush_catalog')}</span><span class="pick-word">{t('settings.change')}</span><span class="pick-word fold">{t('settings.fold')}</span></summary>
+          <div class="field">
+            <input
+              type="url"
+              aria-label={t('settings.brush_catalog_field')}
+              placeholder={t('settings.brush_catalog_placeholder')}
+              value={editor.settings.brushPackCatalog}
+              onchange={(e) => editor.setSetting('brushPackCatalog', e.currentTarget.value.trim())}
+            />
+          </div>
+        </details>
         {#if onDownloadErrors}
           <h3 class="sheet-hint">{t('settings.errors')}</h3>
           {@render act(t(fingersOnly ? 'settings.download_errors_touch' : 'settings.download_errors'), 'download', onDownloadErrors)}
