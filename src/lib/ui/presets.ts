@@ -13,6 +13,7 @@ import { readOverrides, type KeyOverrides } from './keymap';
 import { CANVAS_LOGICAL_WIDTH, MAX_BRUSH_SIZE_LOGICAL } from '../format/constants';
 import { NORMAL_BRUSH_TYPE, type BrushType } from '../plugins/brush-types';
 import { DEFAULT_RASTER_BRUSH_ID } from '../raster-brushes/builtins';
+import { OFFICIAL_BRUSH_PACK_CATALOG } from '../raster-brushes/catalog';
 import { plugins } from '../plugins';
 import { FORMER_TOONOP_PANELS } from '../plugins/builtins';
 import { OFFICIAL_CATALOG } from '../plugins/catalog';
@@ -315,6 +316,9 @@ const PICKER_MODELS: readonly PickerModel[] = ['hsv', 'rgb', 'wheel'];
 /** The catalog the editor opens with: ours (`../plugins/catalog`). */
 export const PLUGIN_CATALOG = OFFICIAL_CATALOG;
 
+/** The data-only brush pack catalog the editor opens with (`../raster-brushes/catalog`). */
+export const BRUSH_PACK_CATALOG = OFFICIAL_BRUSH_PACK_CATALOG;
+
 /** The settings sheet's categories, in the order its tabs stand. */
 export const SETTINGS_TABS = ['drawing', 'palette', 'view', 'saving', 'more'] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
@@ -430,7 +434,7 @@ export const DEFAULT_SETTINGS: Readonly<EditorSettings> = {
   shapeFromCentre: false,
   ruler: null,
   pluginCatalog: PLUGIN_CATALOG,
-  brushPackCatalog: '',
+  brushPackCatalog: BRUSH_PACK_CATALOG,
   // Two frames each way at 0.3 and 0.15: near the 0.3 / 0.1 Toonop had.
   // Tinted from the start, blue behind and green ahead (owner, 2026-10-18).
   onion: {
@@ -597,6 +601,14 @@ function readCatalogAddress(raw: Record<string, unknown>): string {
   return register || PLUGIN_CATALOG;
 }
 
+/** Migrates the legacy empty default to `BRUSH_PACK_CATALOG` while preserving custom URLs. */
+function readBrushPackCatalogAddress(raw: Record<string, unknown>): string {
+  if (typeof raw.brushPackCatalog !== 'string') {
+    return DEFAULT_SETTINGS.brushPackCatalog;
+  }
+  return raw.brushPackCatalog.trim() || DEFAULT_SETTINGS.brushPackCatalog;
+}
+
 export function parseUiConfig(raw: string | null): UiConfig | null {
   if (!raw) {
     return null;
@@ -725,7 +737,7 @@ function normalizeSettings(value: unknown): EditorSettings {
     ruler: readRuler(raw.ruler),
     fillSource: FILL_SOURCES.includes(raw.fillSource as FillSource) ? raw.fillSource as FillSource : DEFAULT_SETTINGS.fillSource,
     pluginCatalog: readCatalogAddress(raw),
-    brushPackCatalog: typeof raw.brushPackCatalog === 'string' ? raw.brushPackCatalog.trim() : DEFAULT_SETTINGS.brushPackCatalog,
+    brushPackCatalog: readBrushPackCatalogAddress(raw),
     onion: normalizeOnion(raw.onion),
   };
 }

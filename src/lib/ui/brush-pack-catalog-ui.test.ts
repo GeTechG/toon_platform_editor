@@ -66,6 +66,15 @@ describe('Brush pack catalog UI model & accessibility wiring (Seam 5, Task 3.2)'
     expect(dialogSrc).toContain('installCatalogBrushPack(');
     expect(dialogSrc).toContain('removeCatalogBrushPack(');
     expect(dialogSrc).toContain('brushPackCatalog');
+    expect(dialogSrc).not.toContain('OFFICIAL_BRUSH_PACK_CATALOG');
+    expect(dialogSrc).not.toContain('isOfficialBrushPackCatalog');
+    expect(dialogSrc).not.toContain('<details class="dev-source">');
+    expect(dialogSrc).not.toContain('type="url"');
+    expect(dialogSrc).toContain('retainedStandalonePngFiles.length > 0');
+    expect(dialogSrc).toContain('ondrop');
+    expect(dialogSrc).toContain('class="catalog-state"');
+    expect(dialogSrc).toContain('class="pack-card"');
+    expect(dialogSrc).not.toContain('class="catalog-trust"');
     expect(dialogSrc).toContain('requiresPreview');
     expect(dialogSrc).toContain('min-height: var(--key-h');
     expect(dialogSrc).not.toContain('plugins.warn_title');

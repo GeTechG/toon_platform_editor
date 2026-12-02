@@ -80,6 +80,7 @@ export class RasterTipResolver {
         tags: stored.tags,
         pluginId: stored.pluginId,
         revision: stored.revision,
+        recordToken: stored.recordToken,
       });
       if (res.ok) {
         liveStoredIds.add(stored.preset.id);
@@ -96,6 +97,14 @@ export class RasterTipResolver {
     this.#hydrated = true;
     this.#onChange?.();
     return registered;
+  }
+
+  /** Reads decoded tip pixels from the bounded cache without starting a decode on miss. */
+  peekCached(preset: RasterBrushPresetBodyV1): DabTipPixels | undefined {
+    const info = tipCacheKey(preset);
+    if (!info) return undefined;
+    const hit = this.cache.get(info.cacheKey);
+    return hit ? { width: hit.width, height: hit.height, rgba: hit.rgba } : undefined;
   }
 
   /** Synchronous lookup for pointer-down / preview; kicks off async decode on miss. */

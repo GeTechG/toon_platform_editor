@@ -616,3 +616,18 @@ test('the strip\'s zoom is kept in its range, or is the cell\'s own', () => {
   expect(read(500)).toBe(0);
   expect(read('wide')).toBe(0);
 });
+
+test('legacy saved configs with empty brushPackCatalog migrate to the official catalog while keeping custom URLs', () => {
+  const legacyEmpty = parseUiConfig(JSON.stringify({
+    preset: 'toonop',
+    settings: { brushPackCatalog: '' },
+  }));
+  expect(legacyEmpty?.settings.brushPackCatalog).toBe(DEFAULT_SETTINGS.brushPackCatalog);
+  expect(legacyEmpty?.settings.brushPackCatalog).not.toBe('');
+
+  const customUrl = parseUiConfig(JSON.stringify({
+    preset: 'toonop',
+    settings: { brushPackCatalog: '  https://custom.example/brushes/  ' },
+  }));
+  expect(customUrl?.settings.brushPackCatalog).toBe('https://custom.example/brushes/');
+});

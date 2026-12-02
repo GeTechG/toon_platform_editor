@@ -23,7 +23,7 @@ import type {
   ImportBrushItem,
   ImportFileInput,
 } from './import/types';
-import type { RasterBrushRegistry } from './registry';
+import type { DabRasterBrushEntry, RasterBrushEntry, RasterBrushRegistry } from './registry';
 import {
   namespacedBrushId,
   referencedAssetHashes,
@@ -35,10 +35,12 @@ import {
   collectUnusedBrushAssets,
   commitCatalogBrushPack,
   deleteCatalogBrushPack,
+  deleteStoredBrushPreset,
   hashBrushAssetBytes,
   listInstalledBrushPacks,
   loadBrushPresets,
   readBrushAsset,
+  renameStoredBrushPreset,
   saveBrushPreset,
   type BrushAssetInput,
   type CatalogPackPresetWrite,
@@ -458,8 +460,105 @@ export async function duplicateRasterBrushAsUser(
   options.registry.registerDab(saved.preset, {
     source: 'user',
     revision: saved.revision,
+    recordToken: saved.recordToken,
     label: saved.preset.name,
   });
 
   return saved;
+}
+
+/** Whether a raster brush entry is user-owned (duplicated or imported) and eligible for rename/delete. */
+export function isCustomRasterBrushEntry(
+  entry: RasterBrushEntry | null | undefined,
+): entry is DabRasterBrushEntry {
+  return Boolean(
+    entry
+    && entry.hostOp === 'dab'
+    && !entry.builtin
+    && (entry.source === 'user' || entry.source === 'import'),
+  );
+}
+
+function syncRegistryFromStoredPreset(registry: RasterBrushRegistry, stored: StoredRasterBrushPreset): void {
+  const existing = registry.get(stored.preset.id);
+  if (existing?.builtin && stored.source !== 'builtin') return;
+  registry.registerDab(stored.preset, {
+    source: stored.source,
+    packId: stored.packId,
+    originId: stored.originId,
+    tags: stored.tags,
+    pluginId: stored.pluginId,
+    revision: stored.revision,
+    recordToken: stored.recordToken,
+    label: stored.preset.name,
+  });
+}
+
+/** Renames a custom user/imported dab brush in place, preserving its ID and bitmap tip assets. */
+export async function renameUserRasterBrush(
+  id: string,
+  name: string,
+  options: {
+    readonly registry: RasterBrushRegistry;
+    readonly expectedRevision?: string;
+    readonly expectedRecordToken?: string | null;
+  },
+): Promise<StoredRasterBrushPreset | null> {
+  const entry = options.registry.get(id);
+  if (!isCustomRasterBrushEntry(entry)) {
+    throw new Error(`Custom raster brush not found: ${id}`);
+  }
+  const nextName = name.trim().slice(0, 128);
+  if (!nextName) return null;
+
+  const expectedRevision = options.expectedRevision ?? (entry.revision || undefined);
+  const expectedRecordToken = options.expectedRecordToken !== undefined
+    ? options.expectedRecordToken
+    : (entry.recordToken ?? null);
+  const res = await renameStoredBrushPreset(id, nextName, { expectedRevision, expectedRecordToken });
+  if (res.status === 'missing') {
+    options.registry.unregister(id);
+    return null;
+  }
+  if (res.status === 'conflict' || res.status === 'forbidden') {
+    syncRegistryFromStoredPreset(options.registry, res.current);
+    return null;
+  }
+  syncRegistryFromStoredPreset(options.registry, res.record);
+  return res.record;
+}
+
+/** Deletes a custom user/imported dab brush from storage and registry, running pin-aware asset GC. */
+export async function deleteUserRasterBrush(
+  id: string,
+  options: {
+    readonly registry: RasterBrushRegistry;
+    readonly pinnedAssetHashes?: () => ReadonlySet<string>;
+    readonly expectedRevision?: string;
+    readonly expectedRecordToken?: string | null;
+  },
+): Promise<{ readonly deleted: boolean; readonly gcDeleted: number; readonly refreshed?: boolean }> {
+  const entry = options.registry.get(id);
+  if (!isCustomRasterBrushEntry(entry)) {
+    return { deleted: false, gcDeleted: 0 };
+  }
+  const expectedRevision = options.expectedRevision ?? (entry.revision || undefined);
+  const expectedRecordToken = options.expectedRecordToken !== undefined
+    ? options.expectedRecordToken
+    : (entry.recordToken ?? null);
+  const res = await deleteStoredBrushPreset(id, { expectedRevision, expectedRecordToken });
+  if (res.status === 'missing') {
+    options.registry.unregister(id);
+    return { deleted: false, gcDeleted: 0, refreshed: true };
+  }
+  if (res.status === 'conflict' || res.status === 'forbidden') {
+    syncRegistryFromStoredPreset(options.registry, res.current);
+    return { deleted: false, gcDeleted: 0, refreshed: true };
+  }
+  options.registry.unregister(id);
+  const gc = await collectUnusedBrushAssets(options.pinnedAssetHashes, { retryIfBusy: true }).catch(() => ({
+    collected: false,
+    deleted: 0,
+  }));
+  return { deleted: true, gcDeleted: gc.deleted };
 }

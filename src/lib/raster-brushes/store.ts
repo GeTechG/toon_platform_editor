@@ -192,6 +192,36 @@ async function assertAssetsExist(db: IDBDatabase, hashes: readonly string[]): Pr
   }
 }
 
+let nextFallbackTokenSeq = 0;
+
+function newRecordToken(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  nextFallbackTokenSeq += 1;
+  return `rec-${Date.now()}-${nextFallbackTokenSeq}`;
+}
+
+function matchesStoredExpectation(
+  existing: StoredRasterBrushPreset,
+  expectedRevision?: string,
+  expectedRecordToken?: string | null,
+): boolean {
+  if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+    return false;
+  }
+  if (expectedRecordToken === null) {
+    return existing.recordToken === undefined;
+  }
+  if (expectedRecordToken !== undefined) {
+    return existing.recordToken === expectedRecordToken;
+  }
+  if (expectedRevision !== undefined && existing.recordToken !== undefined) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Validates and persists a raster brush preset and its content-addressed
  * assets. Assets are ALWAYS committed transactionally before the preset record
@@ -231,6 +261,7 @@ export async function saveBrushPreset(
   const stored: StoredRasterBrushPreset = {
     id: body.id,
     revision,
+    recordToken: newRecordToken(),
     source: options.source,
     ...(options.packId ? { packId: options.packId } : {}),
     ...(options.originId ? { originId: options.originId } : {}),
@@ -356,6 +387,190 @@ export async function deleteBrushPreset(id: string): Promise<void> {
     });
   });
   notifyBrushStoreChanged();
+}
+
+/** Reads and validates a single stored brush preset record by ID. */
+export async function readBrushPreset(id: string): Promise<StoredRasterBrushPreset | undefined> {
+  return withBrushStorage(async () => {
+    const db = await connection();
+    const record = await new Promise<unknown>((resolve, reject) => {
+      const tx = db.transaction(PRESETS_STORE, 'readonly');
+      const req = tx.objectStore(PRESETS_STORE).get(id);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    if (typeof record !== 'object' || record === null) return undefined;
+    const rec = record as Partial<StoredRasterBrushPreset>;
+    const checked = validateRasterBrushPresetBodyV1(rec.preset);
+    if (!checked.ok || typeof rec.id !== 'string' || typeof rec.revision !== 'string') return undefined;
+    return {
+      ...(rec as StoredRasterBrushPreset),
+      preset: checked.value,
+    };
+  });
+}
+
+export type RenameStoredBrushResult =
+  | { readonly status: 'renamed'; readonly record: StoredRasterBrushPreset }
+  | { readonly status: 'missing' }
+  | { readonly status: 'forbidden'; readonly current: StoredRasterBrushPreset }
+  | { readonly status: 'conflict'; readonly current: StoredRasterBrushPreset };
+
+export type DeleteStoredBrushResult =
+  | { readonly status: 'deleted' }
+  | { readonly status: 'missing' }
+  | { readonly status: 'forbidden'; readonly current: StoredRasterBrushPreset }
+  | { readonly status: 'conflict'; readonly current: StoredRasterBrushPreset };
+
+export interface ExpectedStoredBrushIdentity {
+  readonly expectedRevision?: string;
+  /** `string` expects a matching token; `null` explicitly requires an absent legacy token; `undefined` leaves token unchecked. */
+  readonly expectedRecordToken?: string | null;
+}
+
+/**
+ * Deletes an existing custom (`user` / `import`) brush preset only if it
+ * still exists and matches both `expectedRevision` and `expectedRecordToken`,
+ * preventing stale tab confirmations from deleting replacement brushes that reused the ID.
+ */
+export async function deleteStoredBrushPreset(
+  id: string,
+  expected: ExpectedStoredBrushIdentity = {},
+): Promise<DeleteStoredBrushResult> {
+  const { expectedRevision, expectedRecordToken } = expected;
+  const result = await withBrushStorage(async () => {
+    const db = await connection();
+    return await new Promise<DeleteStoredBrushResult>((resolve, reject) => {
+      const tx = db.transaction(PRESETS_STORE, 'readwrite');
+      const store = tx.objectStore(PRESETS_STORE);
+      let reqError: DOMException | null = null;
+      let outcome: DeleteStoredBrushResult = { status: 'missing' };
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => reject(tx.error ?? reqError);
+      tx.onabort = () => reject(tx.error ?? reqError ?? new DOMException('Brush preset delete aborted', 'AbortError'));
+
+      const readReq = store.get(id);
+      readReq.onerror = () => {
+        reqError = readReq.error ?? reqError;
+        reject(reqError ?? new DOMException('Brush preset read failed', 'AbortError'));
+      };
+      readReq.onsuccess = () => {
+        const existing = readReq.result as StoredRasterBrushPreset | undefined;
+        if (!existing) {
+          outcome = { status: 'missing' };
+          return;
+        }
+        if (existing.source !== 'user' && existing.source !== 'import') {
+          outcome = { status: 'forbidden', current: existing };
+          return;
+        }
+        if (!matchesStoredExpectation(existing, expectedRevision, expectedRecordToken)) {
+          outcome = { status: 'conflict', current: existing };
+          return;
+        }
+        outcome = { status: 'deleted' };
+        const delReq = store.delete(id);
+        delReq.onerror = () => {
+          outcome = { status: 'missing' };
+          reqError = delReq.error ?? reqError;
+        };
+      };
+    });
+  });
+
+  if (result.status === 'deleted') {
+    notifyBrushStoreChanged();
+  }
+  return result;
+}
+
+/**
+ * Updates an existing custom (`user` / `import`) brush preset's name from the
+ * confirmed stored preset inside an atomic identity+revision-checked transaction,
+ * preserving `createdAt`, `recordToken`, and metadata while refusing replacements.
+ */
+export async function renameStoredBrushPreset(
+  id: string,
+  nextName: string,
+  expected: ExpectedStoredBrushIdentity = {},
+): Promise<RenameStoredBrushResult> {
+  const { expectedRevision, expectedRecordToken } = expected;
+  const current = await readBrushPreset(id);
+  if (!current) {
+    return { status: 'missing' };
+  }
+  if (current.source !== 'user' && current.source !== 'import') {
+    return { status: 'forbidden', current };
+  }
+  if (!matchesStoredExpectation(current, expectedRevision, expectedRecordToken)) {
+    return { status: 'conflict', current };
+  }
+
+  const candidateBody: RasterBrushPresetBodyV1 = {
+    ...current.preset,
+    name: nextName,
+  };
+  const checked = validateRasterBrushPresetBodyV1(candidateBody);
+  if (!checked.ok) {
+    throw new Error(`Invalid raster brush preset: ${checked.issues.map((i) => `${i.path}: ${i.message}`).join('; ')}`);
+  }
+  const body = checked.value;
+  const revision = await computePresetRevision(body, referencedAssetHashes(body).sort());
+
+  const result = await withBrushStorage(async () => {
+    const db = await connection();
+    return await new Promise<RenameStoredBrushResult>((resolve, reject) => {
+      const tx = db.transaction(PRESETS_STORE, 'readwrite');
+      const store = tx.objectStore(PRESETS_STORE);
+      let reqError: DOMException | null = null;
+      let outcome: RenameStoredBrushResult = { status: 'missing' };
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = () => reject(tx.error ?? reqError);
+      tx.onabort = () => reject(tx.error ?? reqError ?? new DOMException('Brush preset rename aborted', 'AbortError'));
+
+      const readReq = store.get(id);
+      readReq.onerror = () => {
+        reqError = readReq.error ?? reqError;
+        reject(reqError ?? new DOMException('Brush preset read failed', 'AbortError'));
+      };
+      readReq.onsuccess = () => {
+        const existing = readReq.result as StoredRasterBrushPreset | undefined;
+        if (!existing) {
+          outcome = { status: 'missing' };
+          return;
+        }
+        if (existing.source !== 'user' && existing.source !== 'import') {
+          outcome = { status: 'forbidden', current: existing };
+          return;
+        }
+        if (
+          existing.revision !== current.revision
+          || existing.recordToken !== current.recordToken
+          || !matchesStoredExpectation(existing, expectedRevision, expectedRecordToken)
+        ) {
+          outcome = { status: 'conflict', current: existing };
+          return;
+        }
+        const nextRecord: StoredRasterBrushPreset = {
+          ...existing,
+          revision,
+          updatedAt: Date.now(),
+          preset: body,
+        };
+        outcome = { status: 'renamed', record: nextRecord };
+        const putReq = store.put(nextRecord);
+        putReq.onerror = () => {
+          outcome = { status: 'conflict', current: existing };
+          reqError = putReq.error ?? reqError;
+        };
+      };
+    });
+  });
+
+  if (result.status === 'renamed') {
+    notifyBrushStoreChanged();
+  }
+  return result;
 }
 
 export async function listInstalledBrushPacks(): Promise<StoredBrushPack[]> {

@@ -19,6 +19,15 @@ describe('the brush help opens on a press and stays until dismissed', () => {
     expect(info).toContain('onblur=');
     expect(style).toContain('.note.open');
   });
+
+  it('breaks nowrap inheritance and positions the note above clipping containers with high contrast', () => {
+    const noteRule = style.match(/\n  \.note \{([\s\S]*?)\n  \}/)?.[1] ?? '';
+    expect(noteRule).toContain('position: fixed;');
+    expect(noteRule).toContain('z-index: var(--z-menu);');
+    expect(noteRule).toContain('white-space: normal;');
+    expect(noteRule).toContain('background: var(--ink);');
+    expect(noteRule).toContain('color: var(--canvas);');
+  });
 });
 
 // Tenth audit. The «i» sits inside its heading, and the heading took its name

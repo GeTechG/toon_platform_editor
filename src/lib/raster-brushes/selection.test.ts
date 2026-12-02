@@ -10,7 +10,10 @@ import type { RasterBrushPresetBodyV1, StoredRasterBrushPreset } from './schema'
 import {
   isDabEntryCompatibleWithTool,
   mapGeometryToolSelection,
+  nextPendingHydratedPreferredTool,
+  planHydratedRasterBrushActivation,
   planRasterBrushActivation,
+  planRasterBrushFormActivation,
   planRestoredRasterBrush,
   rememberRasterBrushSelection,
   resolveLayerSwitchRasterBrush,
@@ -121,24 +124,67 @@ describe('raster brush selection synchronization (F1)', () => {
       lastEraseId: 'geometry:eraser',
     };
 
-    // Soft Round active, then toolbar Eraser selected -> MUST switch to eraser brush, never keep dab-soft-round
+    // Legacy call without prevTool: Soft Round active, then Eraser selected -> falls back to lastEraseId
     const afterEraser = syncRasterBrushForToolChange('eraser', 'dab-soft-round', 'normal', memory, registry);
     expect(afterEraser).toBe('geometry:eraser');
-    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-round'), 'eraser')).toBe(false);
+    // Any dab shape is compatible with both pencil and eraser, and never with non-brush tools
+    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-round'), 'eraser')).toBe(true);
+    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-round'), 'pencil')).toBe(true);
     expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-eraser'), 'eraser')).toBe(true);
-    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-eraser'), 'pencil')).toBe(false);
+    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-eraser'), 'pencil')).toBe(true);
+    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-round'), 'bucket')).toBe(false);
+    expect(isDabEntryCompatibleWithTool(registry.get('dab-soft-round'), 'pixel')).toBe(false);
 
-    // User explicitly selects dab-soft-eraser -> remembered for next eraser switch
-    rememberRasterBrushSelection(registry.get('dab-soft-eraser')!, memory);
-    const backToPencil = syncRasterBrushForToolChange('pencil', 'dab-soft-eraser', 'normal', memory, registry);
+    // User explicitly selects dab-soft-round while on eraser -> remembered in lastEraseId!
+    rememberRasterBrushSelection(registry.get('dab-soft-round')!, memory, 'eraser');
+    const backToPencil = syncRasterBrushForToolChange('pencil', 'dab-soft-round', 'normal', memory, registry, 'eraser');
     expect(backToPencil).toBe('dab-soft-round');
-    const backToEraser = syncRasterBrushForToolChange('eraser', backToPencil, 'normal', memory, registry);
-    expect(backToEraser).toBe('dab-soft-eraser');
+    const backToEraser = syncRasterBrushForToolChange('eraser', backToPencil, 'normal', memory, registry, 'pencil');
+    expect(backToEraser).toBe('dab-soft-round');
+
+    // User switches paint brush to dab-wash-marker, then flips to eraser and back -> both memories stay independent
+    rememberRasterBrushSelection(registry.get('dab-wash-marker')!, memory, 'pencil');
+    expect(syncRasterBrushForToolChange('eraser', 'dab-wash-marker', 'normal', memory, registry, 'pencil')).toBe('dab-soft-round');
+    expect(syncRasterBrushForToolChange('pencil', 'dab-soft-round', 'normal', memory, registry, 'eraser')).toBe('dab-wash-marker');
+
+    // Selecting any dab form preserves active pencil or eraser tool via planRasterBrushFormActivation
+    expect(planRasterBrushFormActivation(registry.get('dab-soft-round')!, 'eraser', isRasterTool)).toEqual({
+      ok: true,
+      tool: 'eraser',
+    });
+    expect(planRasterBrushFormActivation(registry.get('dab-soft-eraser')!, 'pencil', isRasterTool)).toEqual({
+      ok: true,
+      tool: 'pencil',
+    });
+    expect(planRasterBrushFormActivation(registry.get('dab-wash-marker')!, 'bucket', isRasterTool)).toEqual({
+      ok: true,
+      tool: 'pencil',
+    });
+    expect(planRasterBrushFormActivation(registry.get('geometry:oldschool-eraser')!, 'eraser', isRasterTool)).toEqual({
+      ok: true,
+      tool: 'eraser',
+      brushType: 'old',
+    });
 
     // Selecting feather, pixel, or a plugin primitive updates rasterBrushId to geometry:<tool>
     expect(syncRasterBrushForToolChange('feather', 'dab-soft-round', 'normal', memory, registry)).toBe('geometry:feather');
     expect(syncRasterBrushForToolChange('pixel', 'dab-soft-round', 'normal', memory, registry)).toBe('geometry:pixel');
     expect(syncRasterBrushForToolChange('custom-ink' as never, 'dab-soft-round', 'normal', memory, registry)).toBe('geometry:custom-ink');
+
+    // Help tool detour preserves each drawing tool's independent remembered dab brush (F5):
+    // Pencil has Wash Marker, Eraser has Hard Round -> Eraser -> Bucket -> Eraser -> Pencil stays Wash Marker!
+    const helpMemory: RasterBrushToolMemory = {
+      lastPaintId: 'dab-wash-marker',
+      lastEraseId: 'dab-hard-round',
+    };
+    const toBucket = syncRasterBrushForToolChange('bucket', 'dab-hard-round', 'normal', helpMemory, registry, 'eraser');
+    expect(toBucket).toBe('dab-hard-round');
+    const backEraser = syncRasterBrushForToolChange('eraser', toBucket, 'normal', helpMemory, registry, 'bucket');
+    expect(backEraser).toBe('dab-hard-round');
+    expect(helpMemory.lastPaintId).toBe('dab-wash-marker');
+    const backPencil = syncRasterBrushForToolChange('pencil', backEraser, 'normal', helpMemory, registry, 'eraser');
+    expect(backPencil).toBe('dab-wash-marker');
+    expect(syncRasterBrushForToolChange('pencil', toBucket, 'normal', helpMemory, registry, 'bucket')).toBe('dab-wash-marker');
 
     // Help tool (`pipette`) preserves current raster brush
     expect(syncRasterBrushForToolChange('pipette', 'dab-wash-marker', 'normal', memory, registry)).toBe('dab-wash-marker');
@@ -227,6 +273,20 @@ describe('raster brush selection synchronization (F1)', () => {
       brushType: undefined,
     });
 
+    // Saved/remembered tool is preserved when any dab form is armed on the opposite tool (`eraser` + `dab-hard-round`)
+    expect(planRestoredRasterBrush('eraser', 'dab-hard-round', true, registry, true, isRasterTool)).toEqual({
+      brushId: 'dab-hard-round',
+      pendingHydrationId: null,
+      activateTool: 'eraser',
+      brushType: undefined,
+    });
+    expect(planRestoredRasterBrush('pencil', 'dab-soft-eraser', true, registry, true, isRasterTool)).toEqual({
+      brushId: 'dab-soft-eraser',
+      pendingHydrationId: null,
+      activateTool: 'pencil',
+      brushType: undefined,
+    });
+
     const memory: RasterBrushToolMemory = { lastPaintId: DEFAULT_RASTER_BRUSH_ID, lastEraseId: 'dab-soft-eraser' };
     // F17a: raster -> raster switch retains shelf-hidden Pixel and Soft Eraser
     expect(resolveLayerSwitchRasterBrush({
@@ -246,6 +306,78 @@ describe('raster brush selection synchronization (F1)', () => {
       brushId: 'geometry:pixel',
       preserveBrushId: true,
       pendingHydrationFallbackTool: null,
+    });
+
+    // Returning from vector layer to raster layer with remembered `eraser` + paint dab preset keeps `eraser`
+    expect(resolveLayerSwitchRasterBrush({
+      wasRaster: false,
+      isRaster: true,
+      currentTool: 'pencil',
+      fallbackTool: 'pencil',
+      prevLastRasterTool: 'eraser',
+      currentBrushId: 'dab-hard-round',
+      currentBrushType: 'normal',
+      memory,
+      registry,
+      hydrated: true,
+      isEligibleRasterTool: isRasterTool,
+    })).toEqual({
+      tool: 'eraser',
+      brushType: undefined,
+      brushId: 'dab-hard-round',
+      preserveBrushId: true,
+      pendingHydrationFallbackTool: null,
+    });
+
+    // F1 pending hydration preferred tool: switching between raster layers before hydration
+    // completes preserves explicit `eraser` choice instead of clearing it from null prevLastRasterTool
+    expect(nextPendingHydratedPreferredTool({
+      wasRaster: true,
+      isRaster: true,
+      pendingHydrationFallbackTool: 'eraser',
+      prevLastRasterTool: null,
+      currentPreferredTool: 'eraser',
+    })).toBe('eraser');
+    expect(nextPendingHydratedPreferredTool({
+      wasRaster: true,
+      isRaster: false,
+      pendingHydrationFallbackTool: null,
+      prevLastRasterTool: null,
+      currentPreferredTool: 'eraser',
+    })).toBeNull();
+    expect(nextPendingHydratedPreferredTool({
+      wasRaster: false,
+      isRaster: true,
+      pendingHydrationFallbackTool: 'pencil',
+      prevLastRasterTool: 'eraser',
+      currentPreferredTool: null,
+    })).toBe('eraser');
+
+    // F1 hidden-shelf Eraser draft reopen + deferred hydration: even when fallback was `pencil`,
+    // hydration honors `pendingPreferredTool = 'eraser'` unless user switched away from fallback
+    const hiddenEraserHydration = planHydratedRasterBrushActivation({
+      entry: registry.get('dab-hard-round')!,
+      isRasterLayer: true,
+      currentTool: 'pencil',
+      pendingFallbackTool: 'pencil',
+      pendingPreferredTool: 'eraser',
+      isEligibleRasterTool: isRasterTool,
+    });
+    expect(hiddenEraserHydration).toEqual({
+      activate: true,
+      plan: { tool: 'eraser', brushType: undefined },
+      memoryTool: 'eraser',
+    });
+    expect(planHydratedRasterBrushActivation({
+      entry: registry.get('dab-hard-round')!,
+      isRasterLayer: true,
+      currentTool: 'feather',
+      pendingFallbackTool: 'pencil',
+      pendingPreferredTool: 'eraser',
+      isEligibleRasterTool: isRasterTool,
+    })).toEqual({
+      activate: false,
+      memoryTool: undefined,
     });
 
     // F17b: first raster visit (prevLastRasterTool === null) after reopening a draft saved on

@@ -97,8 +97,8 @@
     width: 225px;
     max-width: 100%;
     display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(44px, 1fr);
-    gap: 10px;
+    grid-template-columns: minmax(0, 1fr) minmax(44px, 3.1rem);
+    gap: 4px 8px;
     align-items: center;
     padding: 10px;
     border-radius: var(--r-md);
@@ -112,9 +112,9 @@
     margin: 0;
   }
   h2 {
-    text-align: center;
-    font-size: 1rem;
-    font-weight: 400;
+    text-align: start;
+    font-size: 0.86rem;
+    font-weight: 500;
     color: var(--ink-2);
   }
   .choice {
@@ -159,13 +159,29 @@
     min-height: var(--key-h, 2.75rem);
     box-sizing: border-box;
     padding: 0 0.2rem;
-    border: 1px solid var(--edge);
+    border: none;
     border-radius: var(--r-sm);
-    background: var(--canvas);
+    background: var(--paper);
     color: var(--ink);
     font: inherit;
+    font-size: 0.86rem;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-align: center;
+    transition: background-color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    input[type='number']:hover {
+      background: var(--sub);
+    }
+  }
+  input[type='number']:focus {
+    background: var(--canvas);
+  }
+  @media (forced-colors: active) {
+    input[type='number'] {
+      border: 1px solid CanvasText;
+    }
   }
   input:focus-visible {
     outline: 3px solid var(--accent);

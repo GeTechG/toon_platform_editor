@@ -4832,17 +4832,28 @@
     white-space: nowrap;
   }
   .fps-inline input[type='number'] {
-    width: 3.2rem;
+    width: 3rem;
     height: var(--key-h);
     box-sizing: border-box;
     padding: 0 0.3rem;
-    border: 1px solid var(--edge);
+    border: none;
     border-radius: var(--r-sm);
-    background: var(--canvas);
+    background: var(--paper);
     color: var(--ink);
     font: inherit;
+    font-size: 0.86rem;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-align: center;
+    transition: background-color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    .fps-inline input[type='number']:hover {
+      background: var(--sub);
+    }
+  }
+  .fps-inline input[type='number']:focus {
+    background: var(--canvas);
   }
   /* Safari on an iPhone zooms the page onto a field under 16 px and leaves
      it zoomed: the studio stayed magnified after typing a rate. */
@@ -5125,6 +5136,9 @@
   @media (forced-colors: active) {
     .more-window {
       outline: 1px solid CanvasText;
+    }
+    .fps-inline input[type='number'] {
+      border: 1px solid CanvasText;
     }
   }
   /* Zoom group: two keys around a tabular readout, so the width does not

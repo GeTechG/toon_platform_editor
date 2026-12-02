@@ -24,6 +24,7 @@
   import { formatFileSize } from './file-size';
   import {
     AUTOSAVE_INTERVALS,
+    BRUSH_PACK_CATALOG,
     autosaveLabel,
     PALETTE_LIMIT_MAX,
     PALETTE_LIMIT_MIN,
@@ -610,7 +611,7 @@
               aria-label={t('settings.brush_catalog_field')}
               placeholder={t('settings.brush_catalog_placeholder')}
               value={editor.settings.brushPackCatalog}
-              onchange={(e) => editor.setSetting('brushPackCatalog', e.currentTarget.value.trim())}
+              onchange={(e) => editor.setSetting('brushPackCatalog', e.currentTarget.value.trim() || BRUSH_PACK_CATALOG)}
             />
           </div>
         </details>

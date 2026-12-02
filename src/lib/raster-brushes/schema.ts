@@ -126,6 +126,8 @@ export type RasterBrushSource = 'builtin' | 'import' | 'catalog' | 'plugin' | 'u
 export interface StoredRasterBrushPreset {
   readonly id: string;
   readonly revision: string;
+  /** Unique per-creation storage token preventing stale rename/delete against ID+content reuse. */
+  readonly recordToken?: string;
   readonly source: RasterBrushSource;
   readonly packId?: string;
   readonly pluginId?: string;

@@ -1,0 +1,338 @@
+import { StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
+import { renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
+import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+
+export type DabPreviewVariant = 'ink' | 'inverse';
+
+export const DAB_PREVIEW_WIDTH = 220;
+export const DAB_PREVIEW_HEIGHT = 34;
+
+const VARIANT_COLORS: Record<DabPreviewVariant, string> = {
+  ink: '#0b0c10',
+  inverse: '#ffffff',
+};
+
+export class DabPreviewCache<V> {
+  #limit: number;
+  readonly #maxLimit: number;
+  readonly #map = new Map<string, V>();
+  readonly #touchedAt = new Map<string, number>();
+  #tick = 0;
+
+  constructor(limit = 256, maxAdaptiveLimit = limit) {
+    this.#limit = Math.max(1, limit);
+    this.#maxLimit = Math.max(this.#limit, maxAdaptiveLimit);
+  }
+
+  get size(): number {
+    return this.#map.size;
+  }
+
+  get(key: string): V | undefined {
+    const hit = this.#map.get(key);
+    if (hit === undefined) return undefined;
+    this.#map.delete(key);
+    this.#map.set(key, hit);
+    this.#touchedAt.set(key, ++this.#tick);
+    return hit;
+  }
+
+  set(key: string, value: V): void {
+    const now = ++this.#tick;
+    if (this.#map.has(key)) {
+      this.#map.delete(key);
+    } else if (this.#map.size >= this.#limit) {
+      const oldest = this.#map.keys().next().value;
+      const oldestTick = oldest !== undefined ? (this.#touchedAt.get(oldest) ?? 0) : 0;
+      if (this.#limit < this.#maxLimit && now - oldestTick <= this.#limit * 2) {
+        this.#limit = Math.min(this.#maxLimit, this.#limit * 2);
+      } else if (oldest !== undefined) {
+        this.#map.delete(oldest);
+        this.#touchedAt.delete(oldest);
+      }
+    }
+    this.#map.set(key, value);
+    this.#touchedAt.set(key, now);
+  }
+
+  clear(): void {
+    this.#map.clear();
+    this.#touchedAt.clear();
+    this.#tick = 0;
+  }
+}
+
+const dataUrlCache = new DabPreviewCache<string>(256);
+
+function previewScaleFactor(): number {
+  return typeof window !== 'undefined' ? Math.max(2, Math.min(3, window.devicePixelRatio || 2)) : 2;
+}
+
+/**
+ * Deterministic key covering all effective rendering inputs (dimensions, paint,
+ * stroke, stabilizer, tip, dynamics, and decoded tip state) so preset updates
+ * never reuse stale stroke previews.
+ */
+export function dabPreviewCacheKey(
+  preset: RasterBrushPresetBodyV1,
+  variant: DabPreviewVariant,
+  tipPixels?: DabTipPixels,
+): string {
+  return [
+    dabPreviewResolvedKey(preset, variant),
+    tipPixels ? `${tipPixels.width}x${tipPixels.height}` : 'pending',
+  ].join('|');
+}
+
+/** Cache key independent of transient `TipBitmapCache` residency. */
+export function dabPreviewResolvedKey(
+  preset: RasterBrushPresetBodyV1,
+  variant: DabPreviewVariant,
+): string {
+  return JSON.stringify({
+    variant,
+    scale: previewScaleFactor(),
+    id: preset.id,
+    size: preset.size,
+    paint: {
+      mode: preset.paint.mode,
+      opacity: preset.paint.opacity,
+      flow: preset.paint.flow,
+    },
+    stroke: preset.stroke,
+    tip: preset.tip,
+    dynamics: preset.dynamics ?? null,
+  });
+}
+
+function normalizedPreviewDiameter(defaultSize: number, height: number): number {
+  const minPx = Math.max(4, height * 0.14);
+  const maxPx = Math.max(minPx + 4, height * 0.44);
+  const scaled = 5 + Math.sqrt(Math.max(1, defaultSize)) * 2.1;
+  return Math.min(maxPx, Math.max(minPx, scaled));
+}
+
+function buildPreviewSamples(width: number, height: number): DabInputSample[] {
+  const samples: DabInputSample[] = [];
+  const startX = width * 0.08;
+  const spanX = width * 0.84;
+  const midY = height * 0.5;
+  const ampY = height * 0.22;
+  const steps = 32;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    // Tapered pressure envelope: thin entry, fuller body, tapered tail
+    const taper = Math.sin(t * Math.PI);
+    const pressure = 0.2 + 0.8 * Math.pow(taper, 0.7);
+    samples.push({
+      x: startX + spanX * t,
+      y: midY - Math.sin(t * Math.PI * 2) * ampY,
+      pressure,
+      tiltX: 0,
+      tiltY: 0,
+      twist: 0,
+      timeStamp: i * 12,
+      pointerType: 'pen',
+    });
+  }
+  return samples;
+}
+
+/**
+ * Renders a representative S-wave dab stroke into an RGBA buffer using the
+ * real `StrokeInterpolator` and `renderDabsToRgba` engine. Erase-op presets
+ * are previewed in `normal` op so they remain visible in the picker.
+ */
+export function renderDabStrokePreviewRgba(
+  preset: RasterBrushPresetBodyV1,
+  width: number,
+  height: number,
+  color: string,
+  tipPixels?: DabTipPixels,
+): Uint8ClampedArray {
+  const previewPreset: RasterBrushPresetBodyV1 = preset.paint.op === 'erase'
+    ? { ...preset, paint: { ...preset.paint, op: 'normal' } }
+    : preset;
+
+  const previewSize = normalizedPreviewDiameter(previewPreset.size.default, height);
+  const interpolator = new StrokeInterpolator(previewPreset, {
+    size: previewSize,
+    opacity: previewPreset.paint.opacity,
+    flow: previewPreset.paint.flow,
+    seed: 1337,
+    pressureEnabled: true,
+  });
+
+  const samples = buildPreviewSamples(width, height);
+  for (const sample of samples) {
+    interpolator.pushBatch([sample]);
+  }
+
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  if (interpolator.count > 0) {
+    renderDabsToRgba(
+      rgba,
+      width,
+      height,
+      interpolator.dabs(),
+      0,
+      interpolator.count,
+      previewPreset,
+      color,
+      tipPixels,
+    );
+  }
+  return rgba;
+}
+
+/**
+ * Renders and caches a PNG data URL of a dab preset's S-wave stroke preview.
+ * Returns `null` when DOM canvas APIs are unavailable (e.g. SSR/non-browser tests).
+ */
+export function renderDabStrokePreviewDataUrl(
+  preset: RasterBrushPresetBodyV1,
+  variant: DabPreviewVariant,
+  tipPixels?: DabTipPixels,
+): string | null {
+  if (typeof document === 'undefined') return null;
+  const key = dabPreviewCacheKey(preset, variant, tipPixels);
+  const cached = dataUrlCache.get(key);
+  if (cached) return cached;
+
+  const scale = previewScaleFactor();
+  const w = Math.round(DAB_PREVIEW_WIDTH * scale);
+  const h = Math.round(DAB_PREVIEW_HEIGHT * scale);
+  const rgba = renderDabStrokePreviewRgba(preset, w, h, VARIANT_COLORS[variant], tipPixels);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const img = new ImageData(new Uint8ClampedArray(rgba), w, h);
+  ctx.putImageData(img, 0, 0);
+  const url = canvas.toDataURL('image/png');
+  dataUrlCache.set(key, url);
+  return url;
+}
+
+export interface DabPreviewQueueDeps {
+  readonly peekCachedTipPixels: (preset: RasterBrushPresetBodyV1) => DabTipPixels | undefined;
+  readonly ensureTipReady: (preset: RasterBrushPresetBodyV1) => Promise<boolean>;
+  readonly renderWithTip?: (
+    preset: RasterBrushPresetBodyV1,
+    variant: DabPreviewVariant,
+    tipPixels?: DabTipPixels,
+  ) => string | null;
+}
+
+interface QueuedPreviewJob {
+  readonly key: string;
+  readonly preset: RasterBrushPresetBodyV1;
+  readonly variant: DabPreviewVariant;
+  readonly deps: DabPreviewQueueDeps;
+}
+
+/**
+ * Bounded-concurrency thumbnail renderer & eviction-proof PNG cache.
+ * Rendered thumbnails survive `TipBitmapCache` LRU eviction so picker cards
+ * never re-decode the same tip repeatedly across render passes.
+ */
+export class DabPreviewQueue {
+  readonly cache = new DabPreviewCache<string>(256, 4096);
+  readonly #maxConcurrent: number;
+  readonly #queue: QueuedPreviewJob[] = [];
+  readonly #queuedKeys = new Set<string>();
+  readonly #inFlightKeys = new Set<string>();
+  readonly #failedKeys = new Set<string>();
+  readonly #waiters: Array<() => void> = [];
+  #activeWorkers = 0;
+
+  constructor(maxConcurrent = 2) {
+    this.#maxConcurrent = Math.max(1, maxConcurrent);
+  }
+
+  getOrEnqueue(
+    preset: RasterBrushPresetBodyV1,
+    variant: DabPreviewVariant,
+    deps: DabPreviewQueueDeps,
+  ): { readonly dataUrl: string | null; readonly resolved: boolean } {
+    const resolvedKey = dabPreviewResolvedKey(preset, variant);
+    const cached = this.cache.get(resolvedKey);
+    if (cached !== undefined) {
+      return { dataUrl: cached, resolved: true };
+    }
+
+    const render = deps.renderWithTip ?? renderDabStrokePreviewDataUrl;
+    if (preset.tip.kind === 'procedural') {
+      const url = render(preset, variant, undefined);
+      if (url !== null) {
+        this.cache.set(resolvedKey, url);
+      }
+      return { dataUrl: url, resolved: url !== null };
+    }
+
+    const cachedTip = deps.peekCachedTipPixels(preset);
+    if (cachedTip) {
+      const url = render(preset, variant, cachedTip);
+      if (url !== null) {
+        this.cache.set(resolvedKey, url);
+        return { dataUrl: url, resolved: true };
+      }
+      return { dataUrl: null, resolved: false };
+    }
+
+    if (!this.#failedKeys.has(resolvedKey) && !this.#inFlightKeys.has(resolvedKey) && !this.#queuedKeys.has(resolvedKey)) {
+      this.#queuedKeys.add(resolvedKey);
+      this.#queue.push({ key: resolvedKey, preset, variant, deps });
+      this.#pump();
+    }
+    return { dataUrl: null, resolved: false };
+  }
+
+  async drainForTest(): Promise<void> {
+    if (this.#activeWorkers === 0 && this.#queue.length === 0) return;
+    await new Promise<void>((resolve) => {
+      this.#waiters.push(resolve);
+    });
+  }
+
+  #pump(): void {
+    while (this.#activeWorkers < this.#maxConcurrent && this.#queue.length > 0) {
+      const job = this.#queue.shift()!;
+      this.#queuedKeys.delete(job.key);
+      this.#inFlightKeys.add(job.key);
+      this.#activeWorkers += 1;
+      void this.#runJob(job);
+    }
+    if (this.#activeWorkers === 0 && this.#queue.length === 0) {
+      while (this.#waiters.length > 0) {
+        this.#waiters.shift()!();
+      }
+    }
+  }
+
+  async #runJob(job: QueuedPreviewJob): Promise<void> {
+    try {
+      const ready = await job.deps.ensureTipReady(job.preset);
+      if (!ready) {
+        this.#failedKeys.add(job.key);
+        return;
+      }
+      const tip = job.deps.peekCachedTipPixels(job.preset);
+      if (tip && this.cache.get(job.key) === undefined) {
+        const render = job.deps.renderWithTip ?? renderDabStrokePreviewDataUrl;
+        const url = render(job.preset, job.variant, tip);
+        if (url !== null) {
+          this.cache.set(job.key, url);
+        }
+      }
+    } finally {
+      this.#inFlightKeys.delete(job.key);
+      this.#activeWorkers -= 1;
+      this.#pump();
+    }
+  }
+}
+
+export const dabPreviewQueue = new DabPreviewQueue(2);

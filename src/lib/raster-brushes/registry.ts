@@ -28,6 +28,7 @@ export interface DabRasterBrushEntry {
   readonly builtin: boolean;
   readonly erase: boolean;
   readonly revision: string;
+  readonly recordToken?: string;
   readonly packId?: string;
   readonly originId?: string;
   readonly tags?: readonly string[];
@@ -41,6 +42,7 @@ export interface RegisterDabMeta {
   readonly source: RasterBrushSource;
   readonly label?: string;
   readonly revision?: string;
+  readonly recordToken?: string;
   readonly packId?: string;
   readonly originId?: string;
   readonly tags?: readonly string[];
@@ -144,6 +146,7 @@ export class RasterBrushRegistry {
       builtin: meta.builtin ?? meta.source === 'builtin',
       erase: preset.paint.op === 'erase',
       revision: meta.revision ?? '',
+      ...(meta.recordToken ? { recordToken: meta.recordToken } : {}),
       ...(meta.packId ? { packId: meta.packId } : {}),
       ...(meta.originId ? { originId: meta.originId } : {}),
       ...(meta.tags ? { tags: [...meta.tags] } : {}),

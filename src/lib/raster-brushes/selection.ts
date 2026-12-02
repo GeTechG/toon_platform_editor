@@ -55,7 +55,16 @@ export function mapGeometryToolSelection(toolId: string): { tool: Tool; brushTyp
 export function rememberRasterBrushSelection(
   entry: RasterBrushEntry,
   memory: RasterBrushToolMemory,
+  activeTool?: Tool,
 ): void {
+  if (activeTool === 'eraser') {
+    memory.lastEraseId = entry.id;
+    return;
+  }
+  if (activeTool === 'pencil') {
+    memory.lastPaintId = entry.id;
+    return;
+  }
   if (entry.hostOp === 'dab') {
     if (entry.erase) {
       memory.lastEraseId = entry.id;
@@ -81,17 +90,29 @@ export function syncRasterBrushForToolChange(
   brushType: BrushType,
   memory: RasterBrushToolMemory,
   registry: RasterBrushRegistry,
+  prevTool?: Tool,
 ): string {
   const current = registry.resolve(currentBrushId, DEFAULT_RASTER_BRUSH_ID);
-  if (current) {
-    rememberRasterBrushSelection(current, memory);
+  const leavingDrawingTool = prevTool === 'pencil' || prevTool === 'eraser';
+  const leavingOtherTool = prevTool !== undefined && !leavingDrawingTool;
+  if (current && !leavingOtherTool) {
+    rememberRasterBrushSelection(
+      current,
+      memory,
+      leavingDrawingTool ? prevTool : undefined,
+    );
   }
   if (tool === 'eraser') {
-    const alreadyErase = current !== undefined && (
-      (current.hostOp === 'dab' && current.erase)
-      || (current.hostOp === 'geometry' && isGeometryEraserToolId(current.toolId))
-    );
-    if (alreadyErase) return current.id;
+    if (prevTool !== 'pencil') {
+      const alreadyErase = current !== undefined && (
+        (current.hostOp === 'dab' && (
+          current.id === memory.lastEraseId
+          || (!leavingOtherTool && current.erase)
+        ))
+        || (current.hostOp === 'geometry' && isGeometryEraserToolId(current.toolId))
+      );
+      if (alreadyErase) return current.id;
+    }
     const fallbackEraser = brushType === 'multator'
       ? 'geometry:multator-eraser'
       : brushType === 'old'
@@ -102,11 +123,16 @@ export function syncRasterBrushForToolChange(
       ?? 'geometry:eraser';
   }
   if (tool === 'pencil') {
-    const alreadyPaint = current !== undefined && (
-      (current.hostOp === 'dab' && !current.erase)
-      || (current.hostOp === 'geometry' && isGeometryPaintToolId(current.toolId))
-    );
-    if (alreadyPaint) return current.id;
+    if (prevTool !== 'eraser') {
+      const alreadyPaint = current !== undefined && (
+        (current.hostOp === 'dab' && (
+          current.id === memory.lastPaintId
+          || (!leavingOtherTool && !current.erase)
+        ))
+        || (current.hostOp === 'geometry' && isGeometryPaintToolId(current.toolId))
+      );
+      if (alreadyPaint) return current.id;
+    }
     return registry.resolve(memory.lastPaintId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
   }
   const geometryId = `geometry:${tool}`;
@@ -200,6 +226,23 @@ export function planRasterBrushActivation(
   return { ok: true, tool: mapped.tool, brushType: mapped.brushType };
 }
 
+/**
+ * Selects a brush form for the current drawing tool (`pencil` or `eraser`):
+ * any `dab` form works as a paint brush under `pencil` and as a soft/textured
+ * eraser under `eraser`, keeping the toolbar's tool choice intact.
+ */
+export function planRasterBrushFormActivation(
+  entry: RasterBrushEntry,
+  activeTool: Tool,
+  isEligibleRasterTool: (tool: string) => boolean,
+): { ok: true; tool: Tool; brushType?: BrushType } | { ok: false } {
+  if (entry.hostOp === 'dab') {
+    const tool: Tool = activeTool === 'eraser' ? 'eraser' : 'pencil';
+    return isEligibleRasterTool(tool) ? { ok: true, tool } : { ok: false };
+  }
+  return planRasterBrushActivation(entry, isEligibleRasterTool);
+}
+
 const NON_BRUSH_RASTER_TOOLS = new Set(['bucket', 'shapes', 'pipette', 'drag', 'lasso', 'zoom', 'ruler', 'magnet', 'distort', 'loop']);
 
 export function isNonBrushRasterTool(tool: string): boolean {
@@ -237,7 +280,9 @@ export function planRestoredRasterBrush(
   if (!entry) {
     return restored;
   }
-  const plan = planRasterBrushActivation(entry, isEligibleRasterTool);
+  const plan = savedTool === 'pencil' || savedTool === 'eraser'
+    ? planRasterBrushFormActivation(entry, savedTool, isEligibleRasterTool)
+    : planRasterBrushActivation(entry, isEligibleRasterTool);
   if (!plan.ok) {
     return restored;
   }
@@ -352,6 +397,29 @@ export function resolveLayerSwitchRasterBrush(params: {
 }
 
 /**
+ * Computes the next `pendingHydratedPreferredTool` across a layer transition,
+ * keeping explicit raster tool choices (`eraser` / `pencil`) across
+ * raster-to-raster switches before IndexedDB hydration settles.
+ */
+export function nextPendingHydratedPreferredTool(params: {
+  readonly wasRaster: boolean;
+  readonly isRaster: boolean;
+  readonly pendingHydrationFallbackTool: Tool | null;
+  readonly prevLastRasterTool: Tool | null;
+  readonly currentPreferredTool: Tool | null;
+}): Tool | null {
+  if (!params.isRaster || params.pendingHydrationFallbackTool === null) {
+    return null;
+  }
+  if (params.wasRaster) {
+    return params.currentPreferredTool;
+  }
+  return params.prevLastRasterTool === 'pencil' || params.prevLastRasterTool === 'eraser'
+    ? params.prevLastRasterTool
+    : null;
+}
+
+/**
  * Resolves whether a newly hydrated preset should activate its matching tool
  * without overriding a deliberate user tool change made while hydration was pending.
  */
@@ -368,15 +436,47 @@ export function shouldActivateHydratedRasterBrush(
 }
 
 /**
- * Defense-in-depth invariant: a `dab` preset is active ONLY when the studio tool
- * in hand agrees with its paint/erase operation.
+ * Computes how a newly hydrated brush resolves its tool and memory role while
+ * respecting a saved/preferred drawing tool (even if temporarily represented
+ * by a shelf-visible fallback like `pencil`) unless the user switched tools.
+ */
+export function planHydratedRasterBrushActivation(params: {
+  readonly entry: RasterBrushEntry;
+  readonly isRasterLayer: boolean;
+  readonly currentTool: Tool;
+  readonly pendingFallbackTool: Tool | null;
+  readonly pendingPreferredTool: Tool | null;
+  readonly isEligibleRasterTool: (tool: string) => boolean;
+}): {
+  readonly activate: boolean;
+  readonly plan?: { readonly tool: Tool; readonly brushType?: BrushType };
+  readonly memoryTool?: Tool;
+} {
+  if (!shouldActivateHydratedRasterBrush(params.isRasterLayer, params.currentTool, params.pendingFallbackTool)) {
+    return { activate: false, memoryTool: undefined };
+  }
+  const hasPreferred = params.pendingPreferredTool === 'pencil' || params.pendingPreferredTool === 'eraser';
+  const plan = hasPreferred
+    ? planRasterBrushFormActivation(params.entry, params.pendingPreferredTool, params.isEligibleRasterTool)
+    : planRasterBrushActivation(params.entry, params.isEligibleRasterTool);
+  if (!plan.ok) {
+    return { activate: false, memoryTool: undefined };
+  }
+  return {
+    activate: true,
+    plan: { tool: plan.tool, brushType: plan.brushType },
+    memoryTool: plan.tool,
+  };
+}
+
+/**
+ * Every `dab` brush form can paint (`pencil`) or erase (`eraser`) on a raster
+ * layer; non-brush tools (`bucket`, `pixel`, `feather`, etc.) never run dab strokes.
  */
 export function isDabEntryCompatibleWithTool(
   entry: RasterBrushEntry | null | undefined,
   tool: Tool,
 ): entry is DabRasterBrushEntry {
   if (!entry || entry.hostOp !== 'dab') return false;
-  if (tool === 'eraser') return entry.erase;
-  if (tool === 'pencil') return !entry.erase;
-  return false;
+  return tool === 'pencil' || tool === 'eraser';
 }

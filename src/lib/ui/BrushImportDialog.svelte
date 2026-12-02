@@ -80,6 +80,13 @@
   $effect(() => () => leaving.abort());
 
   let pngMode = $state<PngImportMode>('auto');
+  const PNG_MODES: readonly { readonly value: PngImportMode; readonly labelKey: string }[] = [
+    { value: 'auto', labelKey: 'brush.import_png_auto' },
+    { value: 'alpha', labelKey: 'brush.import_png_alpha' },
+    { value: 'luminance', labelKey: 'brush.import_png_luminance' },
+    { value: 'rgba', labelKey: 'brush.import_png_rgba' },
+  ];
+  let dragOver = $state(false);
   /** Retain standalone `.png` File handles (never raw buffers of huge archives) so PNG mode can re-run in solo or mixed selections (F2, F15). */
   let retainedStandalonePngFiles = $state<File[]>([]);
   /** Preserved non-PNG portion of a mixed batch so PNG mode changes re-analyze only standalone PNGs (F15). */
@@ -361,6 +368,13 @@
     }
   }
 
+  async function handleChosenFiles(chosen: readonly File[]): Promise<void> {
+    if (installing || chosen.length === 0) return;
+    pngMode = 'auto';
+    const gen = ++analysisGen;
+    await readAndAnalyzeFiles(chosen, 'auto', gen);
+  }
+
   async function onFilesChosen(event: Event): Promise<void> {
     if (installing) return;
     const input = event.currentTarget as HTMLInputElement;
@@ -371,8 +385,34 @@
       chosen.push(fileList[i]);
     }
     input.value = '';
-    const gen = ++analysisGen;
-    await readAndAnalyzeFiles(chosen, pngMode, gen);
+    await handleChosenFiles(chosen);
+  }
+
+  function onDragOver(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = installing ? 'none' : 'copy';
+    }
+    if (!installing) dragOver = true;
+  }
+
+  function onDragLeave(event: DragEvent): void {
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (!current || !related || !current.contains(related)) {
+      dragOver = false;
+    }
+  }
+
+  function onDrop(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    dragOver = false;
+    if (installing) return;
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    void handleChosenFiles([...files]);
   }
 
   async function onPngModeChange(nextMode: PngImportMode): Promise<void> {
@@ -584,6 +624,9 @@
   class="sheet sheet-dialog brush-import-dialog"
   aria-labelledby="brush-import-title"
   onclose={onClose}
+  ondragover={tab === 'import' ? onDragOver : undefined}
+  ondragleave={tab === 'import' ? onDragLeave : undefined}
+  ondrop={tab === 'import' ? onDrop : undefined}
 >
   <header class="sheet-head">
     <h2 id="brush-import-title">{t('brush.import_dialog_title')}</h2>
@@ -598,7 +641,7 @@
   <div class="tabs" role="group" aria-label={t('brush.import_dialog_title')}>
     <button
       bind:this={importTabBtn}
-      class="key"
+      class="tab-btn"
       class:active={tab === 'import'}
       type="button"
       aria-pressed={tab === 'import'}
@@ -607,7 +650,7 @@
     >{t('brush.import_tab')}</button>
     <button
       bind:this={catalogTabBtn}
-      class="key"
+      class="tab-btn"
       class:active={tab === 'catalog'}
       type="button"
       aria-pressed={tab === 'catalog'}
@@ -616,7 +659,7 @@
     >{t('brush.catalog_tab')}</button>
     <button
       bind:this={exportTabBtn}
-      class="key"
+      class="tab-btn"
       class:active={tab === 'export'}
       type="button"
       aria-pressed={tab === 'export'}
@@ -627,95 +670,110 @@
 
   <div class="sheet-body">
     {#if tab === 'import'}
-      <div class="import-controls">
-        <input
-          bind:this={fileInputEl}
-          type="file"
-          multiple
-          hidden
-          accept={acceptAttr}
-          onchange={onFilesChosen}
-        />
+      <input
+        bind:this={fileInputEl}
+        type="file"
+        multiple
+        hidden
+        accept={acceptAttr}
+        onchange={onFilesChosen}
+      />
+      {#if !analyzing && (!analysis || (analysis.items.length === 0 && analysis.errors.length === 0))}
         <button
-          class="key"
+          class="drop-zone"
+          class:drag-over={dragOver}
           type="button"
-          disabled={analyzing || installing}
+          disabled={installing}
           onclick={() => fileInputEl?.click()}
-        >{t('brush.import_choose_files')}</button>
-        <label class="png-mode">
-          <span>{t('brush.import_png_mode')}</span>
-          <select
-            value={pngMode}
-            disabled={installing || (analyzing && retainedNonPngAnalysis === null)}
-            onchange={(e) => onPngModeChange(e.currentTarget.value as PngImportMode)}
-          >
-            <option value="auto">{t('brush.import_png_auto')}</option>
-            <option value="alpha">{t('brush.import_png_alpha')}</option>
-            <option value="luminance">{t('brush.import_png_luminance')}</option>
-            <option value="rgba">{t('brush.import_png_rgba')}</option>
-          </select>
-        </label>
-      </div>
-      <p class="hint">{t('brush.import_formats_hint')}</p>
-
-      {#if analyzing}
-        <p class="status-note" role="status">{t('brush.import_analyzing')}</p>
-      {:else if analysis}
-        {#if analysis.errors.length > 0}
-          <ul class="error-list" role="alert">
-            {#each analysis.errors as err, idx (`${err.fileName}-${idx}`)}
-              <li>{describeImportError(err)}</li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if analysis.items.length > 0}
-          <ul class="preview-list">
-            {#each analysis.items as item (item.key)}
-              {@const selectable = isItemSelectable(item)}
-              {@const checked = selectedImportKeys.has(item.key)}
-              {@const thumb = previewUrls.get(item.key)}
-              <li class="preview-row status-{item.status}">
-                <label class="row-check">
-                  <input
-                    type="checkbox"
-                    disabled={!selectable || installing}
-                    {checked}
-                    aria-label={item.requiresOptIn ? `${item.name} — ${t('brush.import_opt_in')}` : item.name}
-                    onchange={() => onToggleItem(item)}
-                  />
-                  {#if thumb}
-                    <img class="thumb" src={thumb} alt="" />
-                  {:else}
-                    <span class="thumb thumb-placeholder" aria-hidden="true"><Icon name="brush" /></span>
-                  {/if}
-                  <span class="row-info">
-                    <span class="row-head">
-                      <span class="name">{item.name}</span>
-                      <span class="badge badge-{item.status}">{t(statusLabelKey(item.status))}</span>
-                    </span>
-                    {#if item.requiresOptIn}
-                      <span class="opt-in-note">{t('brush.import_opt_in')}</span>
-                    {/if}
-                    {#if item.omittedFeatures.length > 0}
-                      <span class="detail">{t('brush.import_omitted_label')} {item.omittedFeatures.join(', ')}</span>
-                    {/if}
-                    {#if item.missingResources.length > 0}
-                      <span class="detail">{t('brush.import_missing_label')} {item.missingResources.join(', ')}</span>
-                    {/if}
-                    {#if item.reasons.length > 0}
-                      <span class="detail">{item.reasons.join(' ')}</span>
-                    {/if}
-                  </span>
-                </label>
-              </li>
-            {/each}
-          </ul>
-        {:else if analysis.errors.length === 0}
-          <p class="empty">{t('brush.import_empty')}</p>
-        {/if}
+        >
+          <Icon name="brush" size={24} />
+          <span class="drop-title">{t('brush.import_choose_files')}</span>
+          <span class="drop-sub">{t('brush.import_drop_hint')}</span>
+          <span class="drop-formats">{t('brush.import_formats_hint')}</span>
+        </button>
       {:else}
-        <p class="empty">{t('brush.import_empty')}</p>
+        <div class="import-controls" class:drag-over={dragOver}>
+          <button
+            class="key"
+            type="button"
+            disabled={analyzing || installing}
+            onclick={() => fileInputEl?.click()}
+          >{t('brush.import_choose_more')}</button>
+        </div>
+
+        {#if retainedStandalonePngFiles.length > 0}
+          <div class="png-mode-bar" role="group" aria-label={t('brush.import_png_mode')}>
+            <span class="png-mode-label">{t('brush.import_png_mode')}</span>
+            <div class="png-pills">
+              {#each PNG_MODES as option (option.value)}
+                <button
+                  class="png-pill"
+                  class:active={pngMode === option.value}
+                  type="button"
+                  aria-pressed={pngMode === option.value}
+                  disabled={installing || (analyzing && retainedNonPngAnalysis === null)}
+                  onclick={() => void onPngModeChange(option.value)}
+                >{t(option.labelKey)}</button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if analyzing}
+          <p class="status-note" role="status">{t('brush.import_analyzing')}</p>
+        {:else if analysis}
+          {#if analysis.errors.length > 0}
+            <ul class="error-list" role="alert">
+              {#each analysis.errors as err, idx (`${err.fileName}-${idx}`)}
+                <li>{describeImportError(err)}</li>
+              {/each}
+            </ul>
+          {/if}
+
+          {#if analysis.items.length > 0}
+            <ul class="preview-list">
+              {#each analysis.items as item (item.key)}
+                {@const selectable = isItemSelectable(item)}
+                {@const checked = selectedImportKeys.has(item.key)}
+                {@const thumb = previewUrls.get(item.key)}
+                <li class="preview-row status-{item.status}">
+                  <label class="row-check">
+                    <input
+                      type="checkbox"
+                      disabled={!selectable || installing}
+                      {checked}
+                      aria-label={item.requiresOptIn ? `${item.name} — ${t('brush.import_opt_in')}` : item.name}
+                      onchange={() => onToggleItem(item)}
+                    />
+                    {#if thumb}
+                      <img class="thumb" src={thumb} alt="" />
+                    {:else}
+                      <span class="thumb thumb-placeholder" aria-hidden="true"><Icon name="brush" /></span>
+                    {/if}
+                    <span class="row-info">
+                      <span class="row-head">
+                        <span class="name">{item.name}</span>
+                        <span class="badge badge-{item.status}">{t(statusLabelKey(item.status))}</span>
+                      </span>
+                      {#if item.requiresOptIn}
+                        <span class="opt-in-note">{t('brush.import_opt_in')}</span>
+                      {/if}
+                      {#if item.omittedFeatures.length > 0}
+                        <span class="detail">{t('brush.import_omitted_label')} {item.omittedFeatures.join(', ')}</span>
+                      {/if}
+                      {#if item.missingResources.length > 0}
+                        <span class="detail">{t('brush.import_missing_label')} {item.missingResources.join(', ')}</span>
+                      {/if}
+                      {#if item.reasons.length > 0}
+                        <span class="detail">{item.reasons.join(' ')}</span>
+                      {/if}
+                    </span>
+                  </label>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
       {/if}
     {:else if tab === 'catalog'}
       {#if pendingCatalogPreview}
@@ -780,38 +838,28 @@
           {/each}
         </ul>
       {:else}
-        <p class="hint">{t('brush.catalog_data_only_note')}</p>
-        <label class="catalog-url">
-          <span>{t('brush.catalog_url_label')}</span>
-          <input
-            type="url"
-            placeholder={t('brush.catalog_url_placeholder')}
-            value={editor.settings.brushPackCatalog}
-            onchange={(e) => {
-              const next = e.currentTarget.value.trim();
-              if (next !== editor.settings.brushPackCatalog) {
-                editor.setSetting('brushPackCatalog', next);
-              }
-            }}
-          />
-        </label>
-
         {#if installedPacks.length > 0}
-          <h3 class="section-title">{t('brush.catalog_installed_heading')}</h3>
+          <div class="section-head">
+            <h3 class="section-title">{t('brush.catalog_installed_heading')}</h3>
+            <span class="count-pill">{installedPacks.length}</span>
+          </div>
           <ul class="pack-list">
             {#each installedPacks as pack (pack.id)}
-              <li class="pack-row">
+              <li class="pack-card">
+                <span class="pack-thumb pack-thumb-placeholder" aria-hidden="true">
+                  <Icon name="archive" size={20} />
+                </span>
                 <span class="row-info">
                   <span class="row-head">
                     <span class="name">{pack.name}</span>
-                    <span class="badge">{pack.version}</span>
+                    <span class="version-pill">v{pack.version}</span>
                   </span>
                   {#if pack.description}
                     <span class="detail">{pack.description}</span>
                   {/if}
                 </span>
                 <button
-                  class="key"
+                  class="pack-btn danger"
                   type="button"
                   disabled={catalogBusyId !== ''}
                   onclick={() => void onRemoveInstalledPack(pack)}
@@ -821,42 +869,66 @@
           </ul>
         {/if}
 
-        <h3 class="section-title">{t('brush.catalog_available_heading')}</h3>
         {#if catalogLoading}
-          <p class="status-note" role="status">{t('brush.catalog_loading')}</p>
-        {:else if catalogError}
-          <p class="empty" role="alert">{catalogError}</p>
-          {#if editor.settings.brushPackCatalog.trim()}
-            <div class="import-controls">
-              <button class="key" type="button" onclick={() => catalogAttempt++}>{t('brush.catalog_retry')}</button>
+          <div class="catalog-state catalog-loading" role="status">
+            <div class="skeleton-list" aria-hidden="true">
+              <div class="pack-skeleton"></div>
+              <div class="pack-skeleton"></div>
             </div>
-          {/if}
+            <p class="state-sub">{t('brush.catalog_loading')}</p>
+          </div>
+        {:else if catalogError}
+          <div class="catalog-state">
+            <span class="state-icon" aria-hidden="true"><Icon name="archive" size={22} /></span>
+            <h3 class="state-title">{t('brush.catalog_unavailable_title')}</h3>
+            <p class="state-sub" role="alert">{catalogError}</p>
+            <div class="state-actions">
+              {#if editor.settings.brushPackCatalog.trim()}
+                <button class="pack-btn" type="button" onclick={() => catalogAttempt++}>{t('brush.catalog_retry')}</button>
+              {:else}
+                <button class="pack-btn" type="button" onclick={() => editor.resetBrushPackCatalog()}>{t('brush.catalog_reset_official')}</button>
+              {/if}
+              <button class="pack-btn quiet" type="button" onclick={() => (chosenTab = 'import')}>{t('brush.catalog_go_import')}</button>
+            </div>
+          </div>
         {:else if catalogPacks.length === 0}
-          <p class="empty">{t('brush.catalog_empty')}</p>
+          <div class="catalog-state">
+            <span class="state-icon" aria-hidden="true"><Icon name="brush" size={22} /></span>
+            <h3 class="state-title">{t('brush.catalog_empty_title')}</h3>
+            <p class="state-sub">{t('brush.catalog_empty_hint')}</p>
+            <div class="state-actions">
+              <button class="pack-btn" type="button" onclick={() => (chosenTab = 'import')}>{t('brush.catalog_go_import')}</button>
+            </div>
+          </div>
         {:else}
+          <div class="section-head">
+            <h3 class="section-title">{t('brush.catalog_available_heading')}</h3>
+            <span class="count-pill">{catalogPacks.length}</span>
+          </div>
           <ul class="pack-list">
             {#each catalogPacks as entry (entry.id)}
               {@const offer = catalogPackOffer(entry, installedPacks)}
-              <li class="pack-row">
+              <li class="pack-card">
                 {#if entry.previewUrl}
-                  <img class="thumb" src={entry.previewUrl} alt="" />
+                  <img class="pack-thumb" src={entry.previewUrl} alt="" />
                 {:else}
-                  <span class="thumb thumb-placeholder" aria-hidden="true"><Icon name="brush" /></span>
+                  <span class="pack-thumb pack-thumb-placeholder" aria-hidden="true"><Icon name="brush" size={20} /></span>
                 {/if}
                 <span class="row-info">
                   <span class="row-head">
                     <span class="name">{entry.name}</span>
-                    <span class="badge">{entry.version}</span>
+                    <span class="version-pill">v{entry.version}</span>
                   </span>
                   {#if entry.description}
                     <span class="detail">{entry.description}</span>
                   {/if}
                 </span>
                 {#if offer === 'installed'}
-                  <span class="badge badge-supported">{t('brush.catalog_installed')}</span>
+                  <span class="installed-pill">{t('brush.catalog_installed')}</span>
                 {:else}
                   <button
-                    class="key"
+                    class="pack-btn"
+                    class:update={offer === 'update'}
                     type="button"
                     disabled={catalogBusyId !== ''}
                     onclick={() => void onInstallCatalogPack(entry, offer === 'update')}
@@ -872,6 +944,7 @@
             {/each}
           </ul>
         {/if}
+
       {/if}
     {:else}
       <p class="hint">{t('brush.export_hint')}</p>
@@ -926,10 +999,15 @@
 </dialog>
 
 <style>
+  :global(.editor) .sheet-dialog.brush-import-dialog {
+    margin: auto;
+    width: min(32rem, calc(100% - 1rem));
+    max-width: calc(100% - 1rem);
+  }
   .sheet-dialog {
     margin: auto;
     padding: 0;
-    width: min(34rem, calc(100% - 16px));
+    width: min(32rem, calc(100% - 16px));
     max-width: calc(100% - 16px);
     max-height: calc(100dvh - 16px);
     border: none;
@@ -942,12 +1020,89 @@
   }
   .tabs {
     display: flex;
-    gap: 0.4rem;
-    padding: 0.6rem 1rem 0;
+    gap: 4px;
+    margin: 0.35rem 1rem 0.25rem;
+    padding: 4px;
+    border-radius: var(--r-pill);
+    background: var(--well);
   }
-  .tabs .key {
+  .tab-btn {
     flex: 1;
+    min-width: 0;
     min-height: var(--key-h);
+    padding: 0 0.75rem;
+    border: none;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    .tab-btn:not(.active):hover {
+      background: var(--sub);
+      color: var(--ink);
+    }
+  }
+  .tab-btn.active {
+    background: var(--canvas);
+    color: var(--ink);
+    font-weight: 700;
+  }
+  .tab-btn:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .drop-zone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    width: 100%;
+    min-height: 9rem;
+    padding: 1.25rem 1rem;
+    border: 2px dashed var(--edge);
+    border-radius: var(--r-md);
+    background: var(--well);
+    color: var(--ink);
+    font: inherit;
+    text-align: center;
+    cursor: pointer;
+    transition: background-color var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    .drop-zone:not(:disabled):hover {
+      background: var(--sub);
+      border-color: var(--accent);
+    }
+  }
+  .drop-zone.drag-over {
+    background: var(--sub);
+    border-color: var(--accent);
+  }
+  .drop-zone:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .drop-title {
+    font-size: 0.95rem;
+    font-weight: 650;
+  }
+  .drop-sub {
+    font-size: 0.82rem;
+    color: var(--ink-2);
+  }
+  .drop-formats {
+    margin-top: 0.35rem;
+    font-size: 0.76rem;
+    color: var(--ink-2);
   }
   .import-controls {
     display: flex;
@@ -963,21 +1118,49 @@
     min-width: var(--key-h);
     min-height: var(--key-h);
   }
-  .png-mode {
-    display: inline-flex;
+  .png-mode-bar {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.4rem;
-    font-size: 0.85rem;
+    gap: 0.45rem;
+    margin-bottom: 0.6rem;
+  }
+  .png-mode-label {
+    font-size: 0.8rem;
+    font-weight: 600;
     color: var(--ink-2);
   }
-  .png-mode select {
+  .png-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+  .png-pill {
     min-height: var(--key-h);
-    padding: 0 0.5rem;
-    border: 1px solid var(--edge);
-    border-radius: var(--r-sm);
-    background: var(--canvas);
-    color: var(--ink);
+    padding: 0 0.75rem;
+    border: none;
+    border-radius: var(--r-pill);
+    background: var(--well);
+    color: var(--ink-2);
     font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    .png-pill:not(.active):not(:disabled):hover {
+      background: var(--sub);
+      color: var(--ink);
+    }
+  }
+  .png-pill.active {
+    background: var(--accent);
+    color: var(--canvas);
+  }
+  .png-pill:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
   }
   .hint,
   .empty,
@@ -1003,11 +1186,12 @@
     padding: 0;
     list-style: none;
     display: grid;
-    gap: 0.4rem;
+    gap: 0.45rem;
   }
   .preview-row {
-    border-top: 1px solid var(--hairline);
-    padding: 0.45rem 0.2rem;
+    border-radius: var(--r-md);
+    background: var(--well);
+    padding: 0.55rem 0.7rem;
   }
   .row-check {
     display: flex;
@@ -1027,8 +1211,7 @@
     width: 2.5rem;
     height: 2.5rem;
     border-radius: var(--r-sm);
-    border: 1px solid var(--edge);
-    background: var(--paper);
+    background: var(--canvas);
     object-fit: contain;
   }
   .thumb-placeholder {
@@ -1055,26 +1238,27 @@
     overflow-wrap: anywhere;
   }
   .badge {
-    font-size: 0.72rem;
+    font-size: 0.74rem;
     font-weight: 600;
-    padding: 0.1rem 0.45rem;
-    border-radius: var(--r-sm);
-    border: 1px solid var(--edge);
-    background: var(--sub);
-    color: var(--ink);
+    padding: 0.15rem 0.5rem;
+    border: none;
+    border-radius: var(--r-pill);
+    background: var(--canvas);
+    color: var(--ink-2);
     white-space: nowrap;
   }
   .badge-supported {
-    border-color: var(--accent);
+    background: var(--sub);
     color: var(--accent-ink);
   }
   .badge-approximated,
   .badge-tip-recovered-only {
-    border-style: dashed;
+    background: var(--sub);
+    color: var(--ink);
   }
   .badge-missing-resources,
   .badge-unsupported-engine {
-    opacity: 0.75;
+    opacity: 0.72;
   }
   .opt-in-note {
     font-size: 0.78rem;
@@ -1082,7 +1266,8 @@
     color: var(--accent-ink);
   }
   .detail {
-    font-size: 0.78rem;
+    font-size: 0.8rem;
+    line-height: 1.35;
     color: var(--ink-2);
     overflow-wrap: anywhere;
   }
@@ -1100,31 +1285,35 @@
   .sheet-foot .key {
     min-height: var(--key-h);
   }
-  .catalog-url {
-    display: grid;
-    gap: 0.3rem;
-    margin-bottom: 0.75rem;
-    font-size: 0.85rem;
-    color: var(--ink-2);
-  }
-  .catalog-url input {
-    min-height: var(--key-h);
-    padding: 0 0.6rem;
-    border: 1px solid var(--edge);
-    border-radius: var(--r-sm);
-    background: var(--canvas);
-    color: var(--ink);
-    font: inherit;
-  }
-  .catalog-url input:focus-visible {
-    outline: 3px solid var(--accent);
-    outline-offset: 2px;
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin: 0.15rem 0 0.5rem;
   }
   .section-title {
-    margin: 0.6rem 0 0.35rem;
-    font-size: 0.85rem;
-    font-weight: 650;
+    margin: 0;
+    font-size: 0.82rem;
+    font-weight: 700;
     color: var(--ink-2);
+  }
+  .count-pill,
+  .version-pill,
+  .installed-pill {
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 0.12rem 0.5rem;
+    border-radius: var(--r-pill);
+    background: var(--well);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .pack-card .version-pill,
+  .installed-pill {
+    background: var(--canvas);
+  }
+  .installed-pill {
+    color: var(--ink);
   }
   .catalog-preview-head {
     display: flex;
@@ -1138,22 +1327,136 @@
     min-height: var(--key-h);
   }
   .pack-list {
-    margin: 0 0 0.6rem;
+    margin: 0 0 0.75rem;
     padding: 0;
     list-style: none;
     display: grid;
-    gap: 0.4rem;
+    gap: 0.5rem;
   }
-  .pack-row {
+  .pack-card {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 0.6rem;
-    padding: 0.5rem 0.2rem;
-    border-top: 1px solid var(--hairline);
+    gap: 0.75rem;
+    padding: 0.65rem 0.75rem;
+    border-radius: var(--r-md);
+    background: var(--well);
+    min-width: 0;
   }
-  .pack-row .key {
+  .pack-thumb {
+    flex: none;
+    width: 3rem;
+    height: 3rem;
+    border-radius: var(--r-sm);
+    background: var(--canvas);
+    object-fit: cover;
+  }
+  .pack-thumb-placeholder {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-2);
+  }
+  .pack-btn {
     flex: none;
     min-height: var(--key-h);
+    padding: 0 0.9rem;
+    border: none;
+    border-radius: var(--r-pill);
+    background: var(--canvas);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+  }
+  .pack-btn.update,
+  .pack-btn.danger {
+    color: var(--accent-ink);
+  }
+  @media (hover: hover) {
+    .pack-btn:not(:disabled):hover {
+      background: var(--sub);
+    }
+  }
+  .pack-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .pack-btn:focus-visible {
+    outline: 3px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .catalog-state {
+    display: grid;
+    justify-items: center;
+    gap: 0.45rem;
+    padding: 1.5rem 1.1rem;
+    border-radius: var(--r-md);
+    background: var(--well);
+    text-align: center;
+  }
+  .catalog-loading {
+    justify-items: stretch;
+  }
+  .skeleton-list {
+    display: grid;
+    gap: 0.5rem;
+  }
+  .pack-skeleton {
+    height: 4.3rem;
+    border-radius: var(--r-md);
+    background: var(--paper);
+  }
+  .state-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 3rem;
+    height: 3rem;
+    border-radius: 50%;
+    background: var(--canvas);
+    color: var(--ink-2);
+    margin-bottom: 0.15rem;
+  }
+  .state-title {
+    margin: 0;
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .state-sub {
+    margin: 0;
+    max-width: 24rem;
+    font-size: 0.83rem;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+  .state-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.45rem;
+    margin-top: 0.45rem;
+  }
+  .pack-btn.quiet {
+    background: transparent;
+    color: var(--ink-2);
+  }
+  @media (hover: hover) {
+    .pack-btn.quiet:not(:disabled):hover {
+      background: var(--sub);
+      color: var(--ink);
+    }
+  }
+  @media (forced-colors: active) {
+    .tab-btn.active {
+      outline: 2px solid Highlight;
+    }
+    .pack-card,
+    .catalog-state,
+    .preview-row {
+      outline: 1px solid CanvasText;
+    }
   }
 </style>

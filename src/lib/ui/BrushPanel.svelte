@@ -48,6 +48,7 @@
     editor.activeLayerIsRaster && (editor.tool === 'pencil' || editor.tool === 'eraser'),
   );
   const activeDab = $derived(editor.activeDabPreset);
+  let rasterView = $state<'forms' | 'settings'>('forms');
 
   /**
    * Under the button, or above it when the bottom of the window is too near.
@@ -111,7 +112,7 @@
   function pressedElsewhere(e: PointerEvent): void {
     const on = e.target as Node;
     if (!popoverWorks && picking && !list?.contains(on) && !trigger?.contains(on)) close();
-    if (openNote !== null && !(on as Element).closest?.('.info')) openNote = null;
+    if (openNote !== null && !(on as Element).closest?.('.info, .note')) openNote = null;
   }
 
   /**
@@ -150,6 +151,23 @@
 
   /** Which heading's help is open: one at a time, until pressed again, Esc or blur. */
   let openNote = $state<string | null>(null);
+  let openNoteAnchor = $state<HTMLElement | null>(null);
+  let openNoteEl = $state<HTMLElement | null>(null);
+  let noteAt = $state<{ x: number; y: number; width: number }>({ x: 8, y: 8, width: 280 });
+
+  function placeNote(): void {
+    if (!openNoteAnchor || !openNoteEl || !openNoteAnchor.isConnected) return;
+    const rect = openNoteAnchor.getBoundingClientRect();
+    const box = openNoteAnchor.closest('.brush-box')?.getBoundingClientRect();
+    const width = Math.min(box ? Math.max(Math.round(box.width - 20), 220) : 280, window.innerWidth - 16);
+    openNoteEl.style.width = `${width}px`;
+    const noteH = openNoteEl.getBoundingClientRect().height || 64;
+    const x = Math.max(8, Math.min(Math.round(box ? box.left + 10 : rect.left), window.innerWidth - width - 8));
+    const below = Math.round(rect.bottom + 6);
+    const above = Math.round(rect.top - 6 - noteH);
+    const y = below + noteH <= window.innerHeight - 8 ? below : Math.max(8, above);
+    noteAt = { x, y, width };
+  }
 
   // A tool with no types takes the list away while it may be open (F from
   // inside it), and a removed popover sends no `toggle`: the caret stood
@@ -166,6 +184,17 @@
     if (!editor.brushSmooths && openNote !== t('brush.thickness') && openNote !== t('brush.opacity')) openNote = null;
     // And the opacity's with a brush that does not paint.
     if (!editor.brushPaints && openNote === t('brush.opacity')) openNote = null;
+  });
+
+  $effect(() => {
+    if (openNote === null) return;
+    const reposition = () => placeNote();
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
   });
 </script>
 
@@ -242,12 +271,22 @@
       type="button"
       aria-label="{title}: {note}"
       onclick={async (e) => {
-        openNote = openNote === title ? null : title;
-        // The box scrolls, and the words of the last heading opened below
-        // its bottom edge, cut off: the box is scrolled to show them.
-        const note = e.currentTarget.nextElementSibling;
+        if (openNote === title) {
+          openNote = null;
+          openNoteAnchor = null;
+          openNoteEl = null;
+          return;
+        }
+        const btn = e.currentTarget;
+        const noteEl = btn.nextElementSibling as HTMLElement | null;
+        openNote = title;
+        openNoteAnchor = btn;
+        openNoteEl = noteEl;
         await tick();
-        if (openNote === title) note?.scrollIntoView({ block: 'nearest' });
+        if (openNote === title) {
+          placeNote();
+          noteEl?.scrollIntoView({ block: 'nearest' });
+        }
       }}
       onkeydown={(e) => {
         if (e.key === 'Escape' && openNote === title) {
@@ -257,7 +296,14 @@
       }}
       onblur={() => openNote === title && (openNote = null)}
     ><Icon name="info" /></button>
-    <span class="note" class:open={openNote === title} aria-hidden="true">{note}</span>
+    <span
+      class="note"
+      class:open={openNote === title}
+      style:left={openNote === title ? `${noteAt.x}px` : undefined}
+      style:top={openNote === title ? `${noteAt.y}px` : undefined}
+      style:width={openNote === title ? `${noteAt.width}px` : undefined}
+      aria-hidden="true"
+    >{note}</span>
   </h2>
 {/snippet}
 
@@ -279,23 +325,72 @@
      its button. -->
 <svelte:window onresize={() => picking && place()} onscrollcapture={() => picking && place()} onpointerdown={pressedElsewhere} />
 
-<div class="box brush-box" role="group" aria-label={t('brush.box')}>
+<div class="box brush-box" role="group" aria-label={t('brush.box')} class:raster={showRasterPresets} class:raster-forms={showRasterPresets && rasterView === 'forms'}>
   {#if showRasterPresets}
-    <RasterBrushPicker {editor} />
-  {/if}
-  {#if activeDab}
-    {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
-    {@render slider(t('brush.sizes_group'), activeDab.size.min, activeDab.size.max, editor.dabSize, (v) => editor.setDabSize(v), true)}
-    {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
-    {@render slider(t('brush.opacity'), 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
-    {@render heading(t('brush.flow'), t('brush.flow_hint'))}
-    {@render slider(t('brush.flow'), 1, 100, editor.dabFlowPct, (v) => editor.setDabFlow(v))}
-    {#if activeDab.tip.kind === 'procedural'}
-      {@render heading(t('brush.hardness'), t('brush.hardness_hint'))}
-      {@render slider(t('brush.hardness'), 0, 100, editor.dabHardnessPct, (v) => editor.setDabHardness(v))}
+    <RasterBrushPicker {editor} activeView={rasterView} onViewChange={(v) => (rasterView = v)} />
+    {#if rasterView === 'settings'}
+      <div class="raster-settings">
+        {#if activeDab}
+          <div class="setting-group">
+            {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
+            {@render slider(t('brush.sizes_group'), activeDab.size.min, activeDab.size.max, editor.dabSize, (v) => editor.setDabSize(v), true)}
+            {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
+            {@render slider(t('brush.opacity'), 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
+          </div>
+          <div class="setting-group">
+            {#if activeDab.tip.kind === 'procedural'}
+              {@render heading(t('brush.hardness'), t('brush.hardness_hint'))}
+              {@render slider(t('brush.hardness'), 0, 100, editor.dabHardnessPct, (v) => editor.setDabHardness(v))}
+            {/if}
+            {@render heading(t('brush.flow'), t('brush.flow_hint'))}
+            {@render slider(t('brush.flow'), 1, 100, editor.dabFlowPct, (v) => editor.setDabFlow(v))}
+            {@render heading(t('brush.spacing'), t('brush.spacing_hint'))}
+            {@render slider(t('brush.spacing'), 2, 500, editor.dabSpacingPct, (v) => editor.setDabSpacing(v))}
+          </div>
+        {:else}
+          <div class="setting-group">
+            {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
+            {@render slider(t('brush.sizes_group'), editor.brushRange.min, editor.brushSizeMax, editor.brushSizeLogical, (v) => (editor.brushSizeLogical = v), true)}
+            {#if editor.brushPaints}
+              {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
+              {@render slider(t('brush.opacity'), 1, 100, editor.brushOpacity, (v) => editor.setBrushOpacity(v))}
+            {/if}
+          </div>
+          {#if editor.brushSmooths || editor.brushPaints}
+            <div class="setting-group">
+              {#if editor.brushSmooths}
+                {@render heading(t('brush.smooth'), t('brush.smooth_hint'))}
+                {@render slider(t('brush.smooth'), 1, 100, editor.brushSmooth, (v) => editor.setBrushSmooth(v))}
+                {@render heading(t('brush.simplify'), t('brush.simplify_hint'))}
+                {@render slider(t('brush.simplify_slider'), 0, 30, editor.brushMinDistance, (v) => editor.setBrushMinDistance(v), false, true)}
+              {/if}
+              {#if editor.brushPaints}
+                <label class="toggle">
+                  <span>{t('brush.buildup')}</span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={editor.brush.buildup !== false}
+                    onchange={(e) => editor.setBrushBuildup(e.currentTarget.checked)}
+                  />
+                </label>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+        <div class="setting-group">
+          <label class="toggle">
+            <span>{t('brush.pen_pressure')}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={editor.settings.penPressure}
+              onchange={(e) => editor.setSetting('penPressure', e.currentTarget.checked)}
+            />
+          </label>
+        </div>
+      </div>
     {/if}
-    {@render heading(t('brush.spacing'), t('brush.spacing_hint'))}
-    {@render slider(t('brush.spacing'), 2, 500, editor.dabSpacingPct, (v) => editor.setDabSpacing(v))}
   {:else}
   <!-- Only where there is something to switch to: the feather and the pixel
        have no other form, so the list would offer a choice of one. -->
@@ -396,7 +491,6 @@
       />
     </label>
   {/if}
-  {/if}
   <!-- One switch for every brush: it says whether the pen's pressure is
        listened to at all, and it is where the line is set up, not in the
        settings sheet. -->
@@ -409,6 +503,7 @@
       onchange={(e) => editor.setSetting('penPressure', e.currentTarget.checked)}
     />
   </label>
+  {/if}
 </div>
 <style>
   .box {
@@ -426,24 +521,23 @@
   }
   .brush-box {
     display: grid;
-    /* The number keeps a finger's width: on a phone 320 wide at 200 % text a
-       third of the box was 42px. The track gives way instead. */
-    grid-template-columns: minmax(0, 2fr) minmax(44px, 1fr);
-    gap: 10px;
+    /* The number keeps a finger's width (44px floor) while staying compact. */
+    grid-template-columns: minmax(0, 1fr) minmax(44px, 3.1rem);
+    gap: 4px 8px;
     align-items: center;
     padding: 10px;
   }
   .brush-box h2 {
-    grid-column: 1 / 3;
+    grid-column: 1 / -1;
     margin: 0;
     /* At the slider's own start: centred, the name hung over its middle. */
     text-align: start;
-    font-size: 1rem;
-    font-weight: 400;
+    font-size: 0.86rem;
+    font-weight: 500;
     color: var(--ink-2);
   }
   .toggle {
-    grid-column: 1 / 3;
+    grid-column: 1 / -1;
     display: flex;
     /* The box is 225px and narrower on a phone: the switch goes under the
        words before it goes past the edge. */
@@ -599,21 +693,24 @@
     width: max(44px, 1.75rem);
   }
   .note {
-    position: absolute;
+    position: fixed;
     left: 0;
-    right: 0;
-    top: 100%;
-    z-index: 2;
+    top: 0;
+    z-index: var(--z-menu);
+    box-sizing: border-box;
     display: none;
-    padding: 6px 8px;
+    padding: 9px 12px;
     border: none;
-    border-radius: var(--r-sm);
-    background: var(--canvas);
+    border-radius: var(--r-md);
+    background: var(--ink);
     box-shadow: var(--shadow-menu);
-    font-size: 0.75rem;
-    line-height: 1.25;
+    font-size: 0.82rem;
+    font-weight: 400;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: break-word;
     text-align: left;
-    color: var(--ink-2);
+    color: var(--canvas);
   }
   /* The words drop from the heading they belong to. */
   .note.open {
@@ -687,13 +784,24 @@
     min-height: var(--key-h, 2.75rem);
     box-sizing: border-box;
     padding: 0 0.2rem;
-    border: 1px solid var(--edge);
+    border: none;
     border-radius: var(--r-sm);
-    background: var(--canvas);
+    background: var(--paper);
     color: var(--ink);
     font: inherit;
+    font-size: 0.86rem;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-align: center;
+    transition: background-color var(--dur) var(--ease-out);
+  }
+  @media (hover: hover) {
+    .brush-box input[type='number']:hover {
+      background: var(--sub);
+    }
+  }
+  .brush-box input[type='number']:focus {
+    background: var(--canvas);
   }
   .brush-box input:focus-visible {
     outline: 3px solid var(--accent);
@@ -703,11 +811,19 @@
      colour alone: near-black on a black high-contrast canvas. The picked type
      opts out of the mode (controls.css) and sits on Highlight. */
   @media (forced-colors: active) {
+    .brush-box input[type='number'] {
+      border: 1px solid CanvasText;
+    }
     .sample {
       color: CanvasText;
     }
     .type.active :is(.name, .hint, .sample) {
       color: HighlightText;
+    }
+    .note {
+      outline: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
     }
   }
   /* A phone gives the box some 170px: with the heading and the big sample
@@ -733,7 +849,7 @@
     :global(.pop-plate) .brush-box {
       /* The track gives way to a whole name: at 9rem «Непрозрачность» on one
          line pushed the numbers 16px past the box. */
-      grid-template-columns: auto minmax(7rem, 1fr) 4rem;
+      grid-template-columns: auto minmax(7rem, 1fr) 3.1rem;
       gap: 6px 10px;
       width: 25rem;
       padding: 8px 10px;
@@ -752,11 +868,6 @@
       /* A name is one word: «Непрозрачнос-ть» broke its line in two. */
       white-space: nowrap;
     }
-    /* The words of the «i» are as wide as the box, not as its name. */
-    :global(.pop-plate) .note {
-      right: auto;
-      width: 23rem;
-    }
   }
   /* In a side column the box is packed closer (owner, 2026-10-06): under the
      palette it ran 58 px past the column on a 1080p screen and the column
@@ -773,5 +884,66 @@
   }
   :global(:where(.studio > aside)) .field {
     margin-block: -0.5rem;
+  }
+  .raster-settings {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .setting-group {
+    display: grid;
+    grid-template-columns: minmax(0, 8.6rem) minmax(0, 1fr) 3.1rem;
+    gap: 2px 8px;
+    align-items: center;
+    min-width: 0;
+  }
+  .setting-group + .setting-group {
+    border-top: 1px solid var(--hairline);
+    padding-top: 6px;
+  }
+  .setting-group .field {
+    grid-column: 1;
+    margin-block: 0;
+    font-size: 0.82rem;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .setting-group .field .info {
+    margin-left: -0.15rem;
+    margin-right: -0.45rem;
+  }
+  .setting-group .toggle {
+    grid-column: 1 / -1;
+    min-height: var(--key-h, 2.75rem);
+  }
+  :global(.studio .pop-plate) .brush-box.raster {
+    box-sizing: border-box;
+    width: 23.5rem;
+    max-width: 100%;
+    height: min(31rem, calc(var(--room, 100dvh) - 4px));
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 10px;
+    overflow: hidden;
+  }
+  :global(.studio .pop-plate) .brush-box.raster .raster-settings {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 2px 5px 5px;
+  }
+  :global(:where(.studio > aside > .box)) .setting-group {
+    grid-template-columns: minmax(0, 1fr) minmax(44px, 3.1rem);
+    gap: 4px 8px;
+  }
+  :global(:where(.studio > aside > .box)) .setting-group .field {
+    grid-column: 1 / -1;
+    white-space: normal;
+    margin-block: -0.35rem;
   }
 </style>

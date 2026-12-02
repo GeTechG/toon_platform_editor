@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'bun:test';
+import corePlugin from '../../core-plugin';
+import { BUILTIN_PLUGIN } from '../plugins/builtins';
+import { PLUGIN_API } from '../plugins/contract';
+import { PluginRegistry } from '../plugins/registry';
+import { t } from '../i18n';
+import { BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from '../raster-brushes/builtins';
+import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import {
+  buildRasterBrushCategories,
+  buildRasterBrushForms,
+  filterRasterBrushForms,
+  loadRecentBrushIds,
+  pushRecentBrushId,
+  removeRecentBrushId,
+  resolveActiveFormId,
+} from './raster-brush-library';
+
+function makeCustomDab(id: string, name: string): RasterBrushPresetBodyV1 {
+  return {
+    ...BUILTIN_DAB_PRESETS[0],
+    id,
+    name,
+  };
+}
+
+function createFullRegistry() {
+  const pluginReg = new PluginRegistry();
+  pluginReg.register(BUILTIN_PLUGIN, { builtin: true });
+  pluginReg.register(corePlugin, { builtin: true });
+  return { pluginReg, registry: createDefaultRasterBrushRegistry(pluginReg) };
+}
+
+describe('raster-brush-library model', () => {
+  it('deduplicates paint/erase pairs and exposes unified brush forms for pencil and eraser', () => {
+    const { registry } = createFullRegistry();
+    const entries = registry.list();
+
+    const pencilForms = buildRasterBrushForms(entries, 'pencil');
+    const eraserForms = buildRasterBrushForms(entries, 'eraser');
+
+    // Built-in dab forms appear once (no duplicate dab-soft-eraser)
+    const pencilIds = pencilForms.map((f) => f.id);
+    const eraserIds = eraserForms.map((f) => f.id);
+    expect(pencilIds).toContain('dab-soft-round');
+    expect(pencilIds).toContain('dab-hard-round');
+    expect(pencilIds).toContain('dab-wash-marker');
+    expect(pencilIds).not.toContain('dab-soft-eraser');
+
+    expect(eraserIds).toContain('dab-soft-round');
+    expect(eraserIds).toContain('dab-hard-round');
+    expect(eraserIds).toContain('dab-wash-marker');
+    expect(eraserIds).not.toContain('dab-soft-eraser');
+
+    // Classic geometry forms map to the active tool's twin with unified labels
+    expect(pencilIds).toContain('geometry:pencil');
+    expect(pencilIds).toContain('geometry:multator-pencil');
+    expect(pencilIds).toContain('geometry:oldschool');
+    expect(pencilIds).not.toContain('geometry:eraser');
+    expect(pencilIds).not.toContain('geometry:multator-eraser');
+    expect(pencilIds).not.toContain('geometry:oldschool-eraser');
+
+    expect(eraserIds).toContain('geometry:eraser');
+    expect(eraserIds).toContain('geometry:multator-eraser');
+    expect(eraserIds).toContain('geometry:oldschool-eraser');
+    expect(eraserIds).not.toContain('geometry:pencil');
+    expect(eraserIds).not.toContain('geometry:multator-pencil');
+    expect(eraserIds).not.toContain('geometry:oldschool');
+
+    // Non-brush tools (feather, pixel) are excluded from the brush form list
+    expect(pencilIds).not.toContain('geometry:feather');
+    expect(pencilIds).not.toContain('geometry:pixel');
+    expect(eraserIds).not.toContain('geometry:feather');
+    expect(eraserIds).not.toContain('geometry:pixel');
+
+    // Unified labels match brush_type i18n
+    expect(pencilForms.find((f) => f.id === 'geometry:pencil')?.label).toBe(t('brush_type.normal.label'));
+    expect(eraserForms.find((f) => f.id === 'geometry:eraser')?.label).toBe(t('brush_type.normal.label'));
+    expect(eraserForms.find((f) => f.id === 'geometry:multator-eraser')?.label).toBe(t('brush_type.multator.label'));
+    expect(eraserForms.find((f) => f.id === 'geometry:oldschool-eraser')?.label).toBe(t('brush_type.oldschool.label'));
+
+    // Preview tool IDs on eraser classic forms point to the paint twin so strokes draw visibly
+    expect(eraserForms.find((f) => f.id === 'geometry:eraser')?.previewToolId).toBe('pencil');
+    expect(eraserForms.find((f) => f.id === 'geometry:multator-eraser')?.previewToolId).toBe('multator-pencil');
+    expect(eraserForms.find((f) => f.id === 'geometry:oldschool-eraser')?.previewToolId).toBe('oldschool');
+
+    // Resolves legacy dab-soft-eraser to dab-soft-round
+    expect(resolveActiveFormId('dab-soft-eraser', eraserForms)).toBe('dab-soft-round');
+    expect(resolveActiveFormId('dab-wash-marker', eraserForms)).toBe('dab-wash-marker');
+  });
+
+  it('includes user, imported, catalog pack, and plugin brushes and builds dynamic categories', () => {
+    const { pluginReg, registry } = createFullRegistry();
+    pluginReg.register({
+      id: 'ext.ink',
+      api: PLUGIN_API,
+      tools: {
+        'ink-pen': {
+          label: 'Ink Pen',
+          title: 'Ink Pen',
+          key: '',
+          icon: '<path />',
+          stroke: {
+            kind: 'pencil',
+            descriptor: ({ width, color }: { width: number; color: string }) => ({ kind: 'pencil', geometry: 'smooth', width, color }),
+          },
+        },
+      },
+      rasterBrushes: {
+        'plugin-chalk': {
+          label: 'Plugin Chalk',
+          preset: makeCustomDab('plugin:ext.ink/plugin-chalk', 'Plugin Chalk'),
+        },
+      },
+    });
+    registry.syncPluginPrimitives(pluginReg.tools());
+    registry.syncPluginRasterBrushes(pluginReg.rasterBrushes());
+    registry.registerDab(makeCustomDab('user-sketch', 'My Sketch'), { source: 'user' });
+    registry.registerDab(makeCustomDab('imp-charcoal', 'Charcoal'), { source: 'import', tags: ['grain', 'sketch'] });
+    registry.registerDab(makeCustomDab('cat-watercolor', 'Watercolor'), {
+      source: 'catalog',
+      packId: 'pack-wet',
+    });
+
+    const forms = buildRasterBrushForms(registry.list(), 'pencil');
+    const cats = buildRasterBrushCategories(forms, ['user-sketch'], new Map([['pack-wet', 'Wet Media']]));
+
+    expect(cats.slice(0, 5).map((c) => c.id)).toEqual(['recent', 'all', 'basic', 'classic', 'custom']);
+    expect(cats.slice(0, 5).map((c) => c.icon)).toEqual(['clock', 'gallery', 'brush', 'pencil', 'bookmark']);
+    expect(cats.some((c) => c.id === 'pack:pack-wet' && c.label === 'Wet Media' && c.icon === 'archive')).toBe(true);
+    expect(cats.some((c) => c.id === 'plugin' && c.icon === 'tools')).toBe(true);
+
+    // Search ignores category and matches label, id, or tags case-insensitively
+    expect(filterRasterBrushForms(forms, { category: 'classic', query: 'grain', recentIds: [] }).map((f) => f.id)).toEqual(['imp-charcoal']);
+    expect(filterRasterBrushForms(forms, { category: 'basic', query: 'chalk', recentIds: [] }).map((f) => f.id)).toEqual(['plugin:ext.ink/plugin-chalk']);
+
+    // Category filtering without query
+    expect(filterRasterBrushForms(forms, { category: 'basic', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
+      'dab-soft-round',
+      'dab-hard-round',
+      'dab-wash-marker',
+    ]);
+    expect(filterRasterBrushForms(forms, { category: 'custom', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
+      'user-sketch',
+      'imp-charcoal',
+    ]);
+    expect(filterRasterBrushForms(forms, { category: 'pack:pack-wet', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
+      'cat-watercolor',
+    ]);
+    expect(filterRasterBrushForms(forms, { category: 'plugin', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
+      'geometry:ink-pen',
+      'plugin:ext.ink/plugin-chalk',
+    ]);
+
+    // Recent preserves MRU order and drops missing/deleted IDs
+    expect(
+      filterRasterBrushForms(forms, {
+        category: 'recent',
+        query: '',
+        recentIds: ['deleted-id', 'imp-charcoal', 'dab-soft-round'],
+      }).map((f) => f.id),
+    ).toEqual(['imp-charcoal', 'dab-soft-round']);
+  });
+
+  it('persists recent brush IDs capped at 8, MRU deduped, and tolerates broken storage', () => {
+    const store = new Map<string, string>();
+    const memoryStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+
+    let recent: string[] = [];
+    for (let i = 1; i <= 10; i++) {
+      recent = pushRecentBrushId(`b-${i}`, recent, memoryStorage);
+    }
+    expect(recent).toHaveLength(8);
+    expect(recent[0]).toBe('b-10');
+    expect(recent[7]).toBe('b-3');
+
+    // Re-pushing existing item moves it to front without growing length
+    recent = pushRecentBrushId('b-5', recent, memoryStorage);
+    expect(recent).toHaveLength(8);
+    expect(recent[0]).toBe('b-5');
+    expect(loadRecentBrushIds(memoryStorage)).toEqual(recent);
+
+    // Corrupt or throwing storage degrades safely
+    expect(loadRecentBrushIds({ getItem: () => '{bad json' })).toEqual([]);
+    expect(loadRecentBrushIds({ getItem: () => { throw new Error('blocked'); } })).toEqual([]);
+    expect(
+      pushRecentBrushId('x', ['y'], {
+        setItem: () => { throw new Error('quota'); },
+      }),
+    ).toEqual(['x', 'y']);
+  });
+
+  it('removes a deleted brush id from recent list and persists to storage', () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => { bag.set(k, v); },
+    };
+    const next = removeRecentBrushId('user:copy-1', ['dab-soft-round', 'user:copy-1', 'dab-pencil'], storage);
+    expect(next).toEqual(['dab-soft-round', 'dab-pencil']);
+    expect(loadRecentBrushIds(storage)).toEqual(['dab-soft-round', 'dab-pencil']);
+
+    // Removing a non-existent id preserves array contents cleanly
+    expect(removeRecentBrushId('missing-id', next, storage)).toEqual(['dab-soft-round', 'dab-pencil']);
+  });
+});

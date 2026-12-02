@@ -9,6 +9,6 @@ describe('поле-число панели кисти не у́же пальца
   // gives the two pixels up.
   it('колонка числа — не меньше 44px, колонка дорожки отдаёт место', () => {
     const box = panel.slice(panel.indexOf('.brush-box {'), panel.indexOf('}', panel.indexOf('.brush-box {')));
-    expect(box).toMatch(/grid-template-columns: minmax\(0, 2fr\) minmax\(44px, 1fr\);/);
+    expect(box).toMatch(/grid-template-columns: minmax\(0, 1fr\) minmax\(44px, 3\.1rem\);/);
   });
 });

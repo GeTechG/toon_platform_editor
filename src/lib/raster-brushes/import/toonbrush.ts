@@ -537,6 +537,7 @@ async function installImportedBrushesSerialized(
         options.registry.registerDab(stored.preset, {
           source: stored.source,
           revision: stored.revision,
+          recordToken: stored.recordToken,
           ...(stored.packId ? { packId: stored.packId } : {}),
         });
       }

@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   BRUSH_PACK_CATALOG_SCHEMA,
+  isOfficialBrushPackCatalog,
+  OFFICIAL_BRUSH_PACK_CATALOG,
   readBrushPackCatalog,
 } from './catalog';
 import { DEFAULT_SETTINGS, parseUiConfig } from '../ui/presets';
@@ -170,15 +172,22 @@ describe('Data-only brush pack catalog client (Seam 1, Task 1.1)', () => {
     expect(aborted.error).toBeUndefined();
   });
 
-  test('EditorSettings defaults brushPackCatalog to empty string and round-trips through parseUiConfig', () => {
-    expect(DEFAULT_SETTINGS.brushPackCatalog).toBe('');
+  test('EditorSettings defaults brushPackCatalog to official catalog and round-trips through parseUiConfig', () => {
+    expect(DEFAULT_SETTINGS.brushPackCatalog).toBe(OFFICIAL_BRUSH_PACK_CATALOG);
+    expect(DEFAULT_SETTINGS.brushPackCatalog).toContain('toonop_plugins/build/brushes/');
+    expect(isOfficialBrushPackCatalog(OFFICIAL_BRUSH_PACK_CATALOG)).toBe(true);
+    expect(isOfficialBrushPackCatalog(OFFICIAL_BRUSH_PACK_CATALOG.slice(0, -1))).toBe(true);
+    expect(isOfficialBrushPackCatalog(`${OFFICIAL_BRUSH_PACK_CATALOG}index.json`)).toBe(true);
+    expect(isOfficialBrushPackCatalog('')).toBe(false);
+    expect(isOfficialBrushPackCatalog('https://brushes.example/')).toBe(false);
+
     const parsed = (settings: Record<string, unknown>) =>
       parseUiConfig(JSON.stringify({ preset: 'toonop', settings }))?.settings.brushPackCatalog;
 
-    expect(parsed({})).toBe('');
+    expect(parsed({})).toBe(OFFICIAL_BRUSH_PACK_CATALOG);
     expect(parsed({ brushPackCatalog: ' https://brushes.example/ ' })).toBe('https://brushes.example/');
-    expect(parsed({ brushPackCatalog: '' })).toBe('');
-    expect(parsed({ brushPackCatalog: 42 })).toBe('');
+    expect(parsed({ brushPackCatalog: '' })).toBe(OFFICIAL_BRUSH_PACK_CATALOG);
+    expect(parsed({ brushPackCatalog: 42 })).toBe(OFFICIAL_BRUSH_PACK_CATALOG);
   });
 
   test('cancels oversized streaming catalog index before buffering full response (F3)', async () => {

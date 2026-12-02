@@ -18,6 +18,20 @@ export const BRUSH_PACK_CATALOG_TIMEOUT_MS = 15_000;
 export const BRUSH_PACK_DOWNLOAD_TIMEOUT_MS = 30_000;
 export const BRUSH_PACK_INDEX_MAX_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Official data-only brush pack catalog (same GitHub raw build-branch
+ * convention as the official plugin catalog).
+ */
+export const OFFICIAL_BRUSH_PACK_CATALOG =
+  'https://raw.githubusercontent.com/GeTechG/toonop_plugins/build/brushes/';
+
+export function isOfficialBrushPackCatalog(address: string): boolean {
+  const trimmed = address.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replace(/\/index\.json$/i, '/').replace(/\/+$/, '') + '/';
+  return normalized === OFFICIAL_BRUSH_PACK_CATALOG;
+}
+
 export class ResponseTooLargeError extends Error {
   constructor(readonly limitBytes: number) {
     super(`Response exceeded ${limitBytes} bytes`);

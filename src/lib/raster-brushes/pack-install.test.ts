@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { BUILTIN_PLUGIN } from '../plugins/builtins';
+import { PluginRegistry } from '../plugins/registry';
 import { fakeIndexedDB, setIndexedDB, type Stores } from '../test-support/fake-idb';
-import { createDefaultRasterBrushRegistry } from './builtins';
+import { BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from './builtins';
 import { BRUSH_PACK_CATALOG_SCHEMA, type BrushPackCatalogEntry } from './catalog';
 import { encodeLosslessWebp } from './import/webp-codec';
 import { encodePngRgba } from './import/png';
@@ -9,18 +11,24 @@ import { analyzeBrushImportFiles } from './import/worker-core';
 import { writeZip } from './import/zip';
 import {
   analyzeCatalogBrushPack,
+  deleteUserRasterBrush,
+  duplicateRasterBrushAsUser,
   installCatalogBrushPack,
+  isCustomRasterBrushEntry,
   namespacedBrushId,
   removeCatalogBrushPack,
+  renameUserRasterBrush,
 } from './pack-install';
 import type { RasterBrushPresetBodyV1 } from './schema';
 import {
   BRUSH_DB_VERSION,
+  deleteBrushPreset,
   hashBrushAssetBytes,
   listInstalledBrushPacks,
   loadBrushPresets,
   readBrushAsset,
   resetBrushStoreConnection,
+  saveBrushPreset,
   type StoredBrushAsset,
 } from './store';
 
@@ -536,5 +544,316 @@ describe('Data-only brush pack install from catalog (Seam 2, Task 1.2)', () => {
     if (!dupPrep.ok) throw new Error('expected dup analysis ok');
     const dupCommit = await installCatalogBrushPack(dupEntry, dupPrep.analysis, undefined, { registry });
     expect(dupCommit.ok).toBe(false);
+  });
+});
+
+describe('Custom raster brush rename and delete', () => {
+  it('identifies only non-builtin user/import dab entries as custom brushes', async () => {
+    const stores: Stores = new Map();
+    setIndexedDB(fakeIndexedDB(stores, BRUSH_DB_VERSION));
+
+    const pluginReg = new PluginRegistry();
+    pluginReg.register(BUILTIN_PLUGIN, { builtin: true });
+    const registry = createDefaultRasterBrushRegistry(pluginReg);
+
+    // Built-in dab & geometry entries are NOT custom
+    expect(isCustomRasterBrushEntry(registry.get('dab-soft-round'))).toBe(false);
+    expect(isCustomRasterBrushEntry(registry.get('geometry:pencil'))).toBe(false);
+    expect(isCustomRasterBrushEntry(undefined)).toBe(false);
+
+    // Duplicated user brush IS custom
+    const userCopy = await duplicateRasterBrushAsUser('dab-soft-round', {
+      registry,
+      name: 'My Soft Round',
+    });
+    expect(isCustomRasterBrushEntry(registry.get(userCopy.id))).toBe(true);
+
+    // Imported dab brush IS custom
+    registry.registerDab(makeBitmapPreset('import:imported-brush', 'Imported', 'a'.repeat(64)), {
+      source: 'import',
+    });
+    expect(isCustomRasterBrushEntry(registry.get('import:imported-brush'))).toBe(true);
+
+    // Catalog pack and plugin dab entries are NOT custom
+    registry.registerDab(makeBitmapPreset('catalog:ink:nib', 'Pack Nib', 'b'.repeat(64)), {
+      source: 'catalog',
+      packId: 'ink',
+    });
+    registry.registerDab(makeBitmapPreset('plugin:p1:dab1', 'Plugin Brush', 'c'.repeat(64)), {
+      source: 'plugin',
+      pluginId: 'p1',
+    });
+    expect(isCustomRasterBrushEntry(registry.get('catalog:ink:nib'))).toBe(false);
+    expect(isCustomRasterBrushEntry(registry.get('plugin:p1:dab1'))).toBe(false);
+  });
+
+  it('renames a custom user dab brush in place, persists to IndexedDB, and validates input', async () => {
+    const stores: Stores = new Map();
+    setIndexedDB(fakeIndexedDB(stores, BRUSH_DB_VERSION));
+
+    const pack = await buildSampleToonbrush([
+      { id: 'nib', name: 'Pack Nib', pixel: 210 },
+    ]);
+    const entry = makeCatalogEntry({ sha256: pack.sha256 });
+    const registry = createDefaultRasterBrushRegistry();
+    const prep = await analyzeCatalogBrushPack(entry, {
+      fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => pack.bytes.slice().buffer }),
+      analyzeFiles: (files, opts) => analyzeBrushImportFiles(files, opts),
+    });
+    if (!prep.ok) throw new Error('expected pack analysis ok');
+    await installCatalogBrushPack(entry, prep.analysis, undefined, { registry });
+
+    const packBrushId = namespacedBrushId('catalog', 'ink-pack', 'nib');
+    const userCopy = await duplicateRasterBrushAsUser(packBrushId, {
+      registry,
+      name: 'Initial Copy',
+    });
+    const assetHash = pack.assetHashes[0];
+
+    // Blank / whitespace-only rename is a no-op
+    expect(await renameUserRasterBrush(userCopy.id, '   ', { registry })).toBeNull();
+    expect(registry.get(userCopy.id)?.label).toBe('Initial Copy');
+
+    // Valid rename trims whitespace and updates both registry and IndexedDB in place
+    const renamed = await renameUserRasterBrush(userCopy.id, '  Renamed Ink  ', { registry });
+    expect(renamed).not.toBeNull();
+    expect(renamed?.id).toBe(userCopy.id);
+    expect(renamed?.preset.name).toBe('Renamed Ink');
+    expect(registry.get(userCopy.id)?.label).toBe('Renamed Ink');
+
+    const storedAfter = (await loadBrushPresets()).find((p) => p.id === userCopy.id);
+    expect(storedAfter?.preset.name).toBe('Renamed Ink');
+    expect(await readBrushAsset(assetHash)).toBeDefined();
+
+    // Preserves createdAt on transactional rename and refuses to resurrect a brush deleted in another tab
+    const createdAtBefore = storedAfter!.createdAt;
+    const renamedAgain = await renameUserRasterBrush(userCopy.id, 'Renamed Twice', { registry });
+    expect(renamedAgain?.createdAt).toBe(createdAtBefore);
+
+    await deleteBrushPreset(userCopy.id);
+    // Registry is intentionally stale (still holds userCopy.id from this tab)
+    expect(await renameUserRasterBrush(userCopy.id, 'Ghost Resurrection', { registry })).toBeNull();
+    expect((await loadBrushPresets()).some((p) => p.id === userCopy.id)).toBe(false);
+    expect(registry.get(userCopy.id)).toBeUndefined();
+
+    // Non-custom brushes cannot be renamed
+    await expect(renameUserRasterBrush('dab-soft-round', 'Hacked', { registry })).rejects.toThrow();
+    await expect(renameUserRasterBrush(packBrushId, 'Hacked Pack', { registry })).rejects.toThrow();
+    expect(registry.get('dab-soft-round')?.label).not.toBe('Hacked');
+    expect(registry.get(packBrushId)?.label).toBe('Pack Nib');
+  });
+
+  it('deletes a custom user dab brush and runs pin-aware GC while refusing built-in or pack brushes', async () => {
+    const stores: Stores = new Map();
+    setIndexedDB(fakeIndexedDB(stores, BRUSH_DB_VERSION));
+
+    const pack = await buildSampleToonbrush([
+      { id: 'nib', name: 'Pack Nib', pixel: 195 },
+    ]);
+    const entry = makeCatalogEntry({ sha256: pack.sha256 });
+    const registry = createDefaultRasterBrushRegistry();
+    const prep = await analyzeCatalogBrushPack(entry, {
+      fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => pack.bytes.slice().buffer }),
+      analyzeFiles: (files, opts) => analyzeBrushImportFiles(files, opts),
+    });
+    if (!prep.ok) throw new Error('expected pack analysis ok');
+    await installCatalogBrushPack(entry, prep.analysis, undefined, { registry });
+
+    const packBrushId = namespacedBrushId('catalog', 'ink-pack', 'nib');
+    const copyA = await duplicateRasterBrushAsUser(packBrushId, { registry, name: 'Copy A' });
+    const copyB = await duplicateRasterBrushAsUser(packBrushId, { registry, name: 'Copy B' });
+    const assetHash = pack.assetHashes[0];
+
+    // Remove the catalog pack first so only Copy A and Copy B reference assetHash
+    await removeCatalogBrushPack('ink-pack', { registry });
+    expect(await readBrushAsset(assetHash)).toBeDefined();
+
+    // Non-custom built-in brush cannot be deleted
+    const builtinAttempt = await deleteUserRasterBrush('dab-soft-round', { registry });
+    expect(builtinAttempt.deleted).toBe(false);
+    expect(registry.get('dab-soft-round')).toBeDefined();
+
+    // Delete Copy A -> assetHash still referenced by Copy B so gcDeleted === 0
+    const delA = await deleteUserRasterBrush(copyA.id, { registry });
+    expect(delA.deleted).toBe(true);
+    expect(delA.gcDeleted).toBe(0);
+    expect(registry.get(copyA.id)).toBeUndefined();
+    expect((await loadBrushPresets()).some((p) => p.id === copyA.id)).toBe(false);
+    expect(await readBrushAsset(assetHash)).toBeDefined();
+
+    // Pin assetHash while deleting Copy B -> asset stays protected by pin
+    const delBPinned = await deleteUserRasterBrush(copyB.id, {
+      registry,
+      pinnedAssetHashes: () => new Set([assetHash]),
+    });
+    expect(delBPinned.deleted).toBe(true);
+    expect(registry.get(copyB.id)).toBeUndefined();
+    expect(await readBrushAsset(assetHash)).toBeDefined();
+
+    // Now create and delete another copy with no remaining references or pins -> asset GC removes it
+    const standalone = await duplicateRasterBrushAsUser('dab-soft-round', { registry, name: 'Procedural Copy' });
+    const delStandalone = await deleteUserRasterBrush(standalone.id, { registry });
+    expect(delStandalone.deleted).toBe(true);
+  });
+
+  it('rejects stale rename and delete when another tab replaced the same brush ID with a different preset (F4, F9)', async () => {
+    const stores: Stores = new Map();
+    setIndexedDB(fakeIndexedDB(stores, BRUSH_DB_VERSION));
+
+    const registryA = createDefaultRasterBrushRegistry();
+    const registryB = createDefaultRasterBrushRegistry();
+    const sharedId = 'user:reused-slot';
+
+    // Tab A & Tab B both see Soft Round copy (hardness 0.2) at sharedId
+    const softPreset: RasterBrushPresetBodyV1 = {
+      ...BUILTIN_DAB_PRESETS[0],
+      id: sharedId,
+      name: 'Soft Copy',
+      tip: {
+        kind: 'procedural',
+        shape: 'circle',
+        hardness: 0.2,
+        aspect: 1,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: true,
+      },
+    };
+    const savedSoft = await saveBrushPreset(softPreset, { source: 'user' });
+    registryA.registerDab(savedSoft.preset, { source: 'user', revision: savedSoft.revision, label: savedSoft.preset.name });
+    registryB.registerDab(savedSoft.preset, { source: 'user', revision: savedSoft.revision, label: savedSoft.preset.name });
+
+    // Tab B deletes sharedId and creates a Hard Round brush (hardness 0.95) at the same ID
+    await deleteBrushPreset(sharedId);
+    const hardPreset: RasterBrushPresetBodyV1 = {
+      ...BUILTIN_DAB_PRESETS[1],
+      id: sharedId,
+      name: 'Hard Replacement',
+      tip: {
+        kind: 'procedural',
+        shape: 'circle',
+        hardness: 0.95,
+        aspect: 1,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: true,
+      },
+    };
+    const savedHard = await saveBrushPreset(hardPreset, { source: 'user' });
+    registryB.registerDab(savedHard.preset, { source: 'user', revision: savedHard.revision, label: savedHard.preset.name });
+    expect(savedHard.revision).not.toBe(savedSoft.revision);
+
+    // F4: Stale rename from Tab A MUST NOT overwrite Hard Replacement with Soft Copy
+    const staleRename = await renameUserRasterBrush(sharedId, 'Stale Soft Rename', {
+      registry: registryA,
+      expectedRevision: savedSoft.revision,
+    });
+    expect(staleRename).toBeNull();
+    const afterRenameStored = (await loadBrushPresets()).find((p) => p.id === sharedId);
+    expect(afterRenameStored?.preset.name).toBe('Hard Replacement');
+    expect(afterRenameStored?.preset.tip.kind === 'procedural' && afterRenameStored.preset.tip.hardness).toBe(0.95);
+    expect(registryA.get(sharedId)?.label).toBe('Hard Replacement');
+
+    // F9: Stale delete confirmation captured before replacement MUST NOT delete Hard Replacement
+    const staleDelete = await deleteUserRasterBrush(sharedId, {
+      registry: registryA,
+      expectedRevision: savedSoft.revision,
+    });
+    expect(staleDelete.deleted).toBe(false);
+    const afterDeleteStored = (await loadBrushPresets()).find((p) => p.id === sharedId);
+    expect(afterDeleteStored?.revision).toBe(savedHard.revision);
+    expect(afterDeleteStored?.preset.name).toBe('Hard Replacement');
+
+    // F4 + F9 identical-content replacement (same ID and SAME content revision, new instance/recordToken)
+    const copyId = 'user:identical-recreation';
+    const copyPreset: RasterBrushPresetBodyV1 = { ...softPreset, id: copyId, name: 'Recreated Copy' };
+    const savedCopy1 = await saveBrushPreset(copyPreset, { source: 'user' });
+    const staleCopyReg = createDefaultRasterBrushRegistry();
+    staleCopyReg.registerDab(savedCopy1.preset, {
+      source: 'user',
+      revision: savedCopy1.revision,
+      recordToken: savedCopy1.recordToken,
+      label: savedCopy1.preset.name,
+    });
+
+    await deleteBrushPreset(copyId);
+    const savedCopy2 = await saveBrushPreset(copyPreset, { source: 'user' });
+    expect(savedCopy2.revision).toBe(savedCopy1.revision);
+    expect(savedCopy2.recordToken).toBeTruthy();
+    expect(savedCopy2.recordToken).not.toBe(savedCopy1.recordToken);
+
+    // Stale rename with same ID & revision MUST NOT rename recreated copy
+    const staleIdenticalRename = await renameUserRasterBrush(copyId, 'Renamed By Stale Tab', {
+      registry: staleCopyReg,
+      expectedRevision: savedCopy1.revision,
+      expectedRecordToken: savedCopy1.recordToken,
+    });
+    expect(staleIdenticalRename).toBeNull();
+    expect((await loadBrushPresets()).find((p) => p.id === copyId)?.preset.name).toBe('Recreated Copy');
+
+    // Stale delete with same ID & revision MUST NOT delete recreated copy
+    const staleIdenticalDelete = await deleteUserRasterBrush(copyId, {
+      registry: staleCopyReg,
+      expectedRevision: savedCopy1.revision,
+      expectedRecordToken: savedCopy1.recordToken,
+    });
+    expect(staleIdenticalDelete.deleted).toBe(false);
+    expect((await loadBrushPresets()).find((p) => p.id === copyId)?.recordToken).toBe(savedCopy2.recordToken);
+
+    // Legacy tokenless brush (recordToken: undefined): even if registry refreshes while dialog is open,
+    // an explicitly captured absent identity (null) rejects replacement that now bears a token
+    const legacyId = 'user:legacy-tokenless';
+    const legacyPreset: RasterBrushPresetBodyV1 = { ...softPreset, id: legacyId, name: 'Legacy Copy' };
+    const savedWithRev = await saveBrushPreset(legacyPreset, { source: 'user' });
+    const legacyStored = {
+      id: savedWithRev.id,
+      revision: savedWithRev.revision,
+      source: 'user' as const,
+      createdAt: 1234567,
+      updatedAt: 1234567,
+      preset: legacyPreset,
+    };
+    const presetsStore = stores.get('presets') ?? new Map<string, unknown>();
+    presetsStore.set(legacyId, legacyStored);
+    stores.set('presets', presetsStore);
+
+    const legacyStaleReg = createDefaultRasterBrushRegistry();
+    legacyStaleReg.registerDab(legacyPreset, {
+      source: 'user',
+      revision: savedWithRev.revision,
+      label: legacyPreset.name,
+    });
+    const capturedLegacyRevision = legacyStaleReg.get(legacyId)!.hostOp === 'dab'
+      ? (legacyStaleReg.get(legacyId) as { revision: string }).revision
+      : undefined;
+    const capturedLegacyToken = (legacyStaleReg.get(legacyId) as { recordToken?: string }).recordToken ?? null;
+    expect(capturedLegacyToken).toBeNull();
+
+    // Another tab deletes legacy record, saves identical replacement (now with recordToken), and first tab refreshes registry
+    await deleteBrushPreset(legacyId);
+    const savedReplacement = await saveBrushPreset(legacyPreset, { source: 'user' });
+    expect(savedReplacement.recordToken).toBeTruthy();
+    legacyStaleReg.registerDab(savedReplacement.preset, {
+      source: 'user',
+      revision: savedReplacement.revision,
+      recordToken: savedReplacement.recordToken,
+      label: savedReplacement.preset.name,
+    });
+
+    const staleLegacyRename = await renameUserRasterBrush(legacyId, 'Renamed Legacy After Refresh', {
+      registry: legacyStaleReg,
+      expectedRevision: capturedLegacyRevision,
+      expectedRecordToken: capturedLegacyToken,
+    });
+    expect(staleLegacyRename).toBeNull();
+    expect((await loadBrushPresets()).find((p) => p.id === legacyId)?.preset.name).toBe('Legacy Copy');
+
+    const staleLegacyDelete = await deleteUserRasterBrush(legacyId, {
+      registry: legacyStaleReg,
+      expectedRevision: capturedLegacyRevision,
+      expectedRecordToken: capturedLegacyToken,
+    });
+    expect(staleLegacyDelete.deleted).toBe(false);
+    expect((await loadBrushPresets()).find((p) => p.id === legacyId)?.recordToken).toBe(savedReplacement.recordToken);
   });
 });

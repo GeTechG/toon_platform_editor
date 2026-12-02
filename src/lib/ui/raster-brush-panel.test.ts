@@ -68,10 +68,33 @@ describe('BrushPanel, EditorState, and CanvasView dab brush wiring', () => {
     expect(panelSrc).toContain('RasterBrushPicker');
     expect(pickerSrc).toContain('editor.rasterBrushList');
     expect(pickerSrc).toContain('editor.setRasterBrush(');
+    expect(pickerSrc).toContain('buildRasterBrushForms');
+    expect(pickerSrc).toContain('buildRasterBrushCategories');
+    expect(pickerSrc).toContain('filterRasterBrushForms');
+    expect(pickerSrc).toContain('renderDabStrokePreviewDataUrl');
+    expect(pickerSrc).toContain('brushPreview(');
     expect(panelSrc).toContain('editor.activeDabPreset');
     expect(panelSrc).toContain('editor.setDabFlow(');
     expect(panelSrc).toContain('editor.setDabSpacing(');
     expect(panelSrc).toContain('editor.setDabHardness(');
+    expect(stateSrc).toContain('get hasDabOverrides(): boolean');
+    expect(stateSrc).toContain('resetDabOverrides(): void');
+    expect(pickerSrc).toContain('editor.hasDabOverrides');
+    expect(pickerSrc).toContain('editor.resetDabOverrides()');
+    expect(stateSrc).toContain('renameRasterBrush(');
+    expect(stateSrc).toContain('deleteRasterBrush(');
+    expect(pickerSrc).toContain('editor.renameRasterBrush(');
+    expect(pickerSrc).toContain('editor.deleteRasterBrush(');
+    expect(pickerSrc).toContain('editor.askText(');
+    expect(pickerSrc).toContain('editor.ask(');
+
+    // No duplicate vector Тип dropdown or vector live figure inside the raster branch
+    const rasterBranchStart = panelSrc.indexOf('{#if showRasterPresets}');
+    const vectorBranchStart = panelSrc.indexOf('{:else}', panelSrc.indexOf('<RasterBrushPicker'));
+    const rasterBranch = panelSrc.slice(rasterBranchStart, vectorBranchStart);
+    expect(rasterBranch).not.toContain('{#if offered}');
+    expect(rasterBranch).not.toContain('t(\'brush.type\')');
+    expect(rasterBranch).not.toContain('class="live"');
 
     // CanvasView drives live dab strokes via StrokeInterpolator and commits via commitRasterDabStroke
     expect(canvasSrc).toContain('StrokeInterpolator');
@@ -87,5 +110,29 @@ describe('BrushPanel, EditorState, and CanvasView dab brush wiring', () => {
     // F10: shared brushSizeLogical routes through activeDabPreset / setDabSize
     expect(stateSrc).toContain('const dab = this.activeDabPreset;\n    if (dab) return Math.round(dab.size.default);');
     expect(stateSrc).toContain('if (this.activeDabEntry) {\n      this.setDabSize(value);');
+
+    // F2: brush import dropzone stops dragover/drop propagation before window handlers reject it
+    const dialogSrc = await Bun.file(new URL('./BrushImportDialog.svelte', import.meta.url)).text();
+    const dragOverStart = dialogSrc.indexOf('function onDragOver(');
+    const dragOverBlock = dialogSrc.slice(dragOverStart, dialogSrc.indexOf('function onDragLeave('));
+    const dropStart = dialogSrc.indexOf('function onDrop(');
+    const dropBlock = dialogSrc.slice(dropStart, dialogSrc.indexOf('async function onPngModeChange('));
+    expect(dragOverBlock).toContain('event.stopPropagation()');
+    expect(dropBlock).toContain('event.stopPropagation()');
+
+    // F8: deleteRasterBrush/renameRasterBrush fallback keeps brushType synchronized with geometry fallback eraser/pencil
+    const fallbackStart = stateSrc.indexOf('private fallbackRemovedRasterBrush(');
+    const fallbackBlock = stateSrc.slice(fallbackStart, stateSrc.indexOf('async exportRasterBrushes('));
+    expect(fallbackBlock).toContain('mapGeometryToolSelection(');
+    expect(fallbackBlock).toContain('this.brushType =');
+    expect(fallbackBlock).toContain('this.fallbackRemovedRasterBrush(id);');
+
+    // F1 + F3 + F4 + F9 wiring: pendingHydratedPreferredTool & planHydratedRasterBrushActivation,
+    // picker uses viewport-gated IntersectionObserver, and rename/delete capture revision + recordToken
+    expect(stateSrc).toContain('nextPendingHydratedPreferredTool(');
+    expect(stateSrc).toContain('planHydratedRasterBrushActivation(');
+    expect(pickerSrc).toContain('IntersectionObserver');
+    expect(pickerSrc).toContain('active.revision');
+    expect(pickerSrc).toContain('active.recordToken');
   });
 });
