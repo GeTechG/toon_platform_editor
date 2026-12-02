@@ -96,7 +96,10 @@
   let analyzing = $state(false);
   let installing = $state(false);
   let exporting = $state(false);
-  let report = $state('');
+  let reports = $state<Record<BrushManagerTab, string>>({ import: '', catalog: '', export: '' });
+  function setReport(target: BrushManagerTab, text: string): void {
+    reports = { ...reports, [target]: text };
+  }
   /** Monotonic generation counter preventing stale async analyses from overwriting newer state (F12). */
   let analysisGen = 0;
 
@@ -116,6 +119,29 @@
       ? getInstallableSelectedItems(pendingCatalogPreview.analysis.items, catalogPreviewKeys)
       : [],
   );
+  const footerNote = $derived.by(() => {
+    const activeReport = reports[tab];
+    if (activeReport) return activeReport;
+    if (
+      tab === 'import'
+      && !analyzing
+      && analysis
+      && installableSelection.length === 0
+      && analysis.items.some(isItemSelectable)
+    ) {
+      return t('brush.import_select_to_install');
+    }
+    if (
+      tab === 'catalog'
+      && catalogBusyId === ''
+      && pendingCatalogPreview
+      && catalogInstallableSelection.length === 0
+      && pendingCatalogPreview.analysis.items.some(isItemSelectable)
+    ) {
+      return t('brush.import_select_to_install');
+    }
+    return '';
+  });
 
   async function refreshInstalledPacks(): Promise<void> {
     installedPacks = await editor.listInstalledBrushPacks();
@@ -220,7 +246,7 @@
     gen: number,
   ): Promise<void> {
     analyzing = true;
-    report = '';
+    setReport('import', '');
 
     // F2: Validate count, format allowlist, per-file size, and aggregate size BEFORE reading bytes
     const preflight = preflightSelectedBrushFiles(chosenFiles);
@@ -302,7 +328,7 @@
     gen: number,
   ): Promise<void> {
     analyzing = true;
-    report = '';
+    setReport('import', '');
 
     const base = retainedNonPngAnalysis ?? { items: [], assets: {}, errors: [] };
     const pngReadErrors: ImportFileError[] = [];
@@ -433,29 +459,29 @@
     if (!analysis || installableSelection.length === 0 || installing || analyzing) return;
     const installGen = analysisGen;
     installing = true;
-    report = '';
+    setReport('import', '');
     try {
       const result = await editor.installImportedBrushes(installableSelection, analysis.assets);
       // F16: Never let a stale install completion mutate a newer batch's selection or report
       if (installGen !== analysisGen) return;
       if (result.failed.length > 0) {
-        report = t('brush.import_installed_partial', {
+        setReport('import', t('brush.import_installed_partial', {
           installed: result.installed.length,
           failed: result.failed.length,
           reason: result.failed[0].message,
-        });
+        }));
         // F13: Keep ONLY failed items selected so user can retry without duplicating succeeded items
         selectedImportKeys = new Set(result.failed.map((f) => f.key));
       } else if (result.installed.length === 0 && result.skipped.length > 0) {
-        report = t('brush.import_skipped_identical', { count: result.skipped.length });
+        setReport('import', t('brush.import_skipped_identical', { count: result.skipped.length }));
         selectedImportKeys = new Set();
       } else {
-        report = t('brush.import_installed_report', { count: result.installed.length });
+        setReport('import', t('brush.import_installed_report', { count: result.installed.length }));
         selectedImportKeys = new Set();
       }
     } catch (err) {
       if (installGen !== analysisGen) return;
-      report = err instanceof Error ? err.message : String(err);
+      setReport('import', err instanceof Error ? err.message : String(err));
     } finally {
       installing = false;
     }
@@ -472,15 +498,15 @@
     const ids = [...selectedExportIds];
     if (ids.length === 0 || exporting) return;
     exporting = true;
-    report = '';
+    setReport('export', '');
     try {
       const { bytes, fileName } = await editor.exportRasterBrushes(ids);
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       saveFile(new Blob([copy], { type: 'application/zip' }), fileName);
-      report = t('brush.export_done', { name: fileName });
+      setReport('export', t('brush.export_done', { name: fileName }));
     } catch (err) {
-      report = err instanceof Error ? err.message : String(err);
+      setReport('export', err instanceof Error ? err.message : String(err));
     } finally {
       exporting = false;
     }
@@ -502,12 +528,12 @@
       ? installedPacks.find((p) => p.id === entry.id)?.version
       : undefined;
     catalogBusyId = entry.id;
-    report = '';
+    setReport('catalog', '');
     try {
       const inspected = await editor.analyzeCatalogBrushPack(entry, leaving.signal);
       if (leaving.signal.aborted) return;
       if (!inspected.ok) {
-        report = t('brush.catalog_failed_report', { name: entry.name, reason: inspected.error });
+        setReport('catalog', t('brush.catalog_failed_report', { name: entry.name, reason: inspected.error }));
         await refreshInstalledPacks();
         return;
       }
@@ -520,20 +546,20 @@
         expectedPrevVersion,
       });
       if (!committed.ok) {
-        report = t('brush.catalog_failed_report', { name: entry.name, reason: committed.error });
+        setReport('catalog', t('brush.catalog_failed_report', { name: entry.name, reason: committed.error }));
         await refreshInstalledPacks();
         return;
       }
-      report = isUpdate
+      setReport('catalog', isUpdate
         ? t('brush.catalog_updated_report', { name: entry.name, version: entry.version })
-        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length });
+        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length }));
       await refreshInstalledPacks();
     } catch (err) {
       if (!leaving.signal.aborted) {
-        report = t('brush.catalog_failed_report', {
+        setReport('catalog', t('brush.catalog_failed_report', {
           name: entry.name,
           reason: err instanceof Error ? err.message : String(err),
-        });
+        }));
       }
     } finally {
       catalogBusyId = '';
@@ -545,28 +571,28 @@
     if (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogBusyId) return;
     const { entry, analysis: packAnalysis, isUpdate, expectedPrevVersion } = pendingCatalogPreview;
     catalogBusyId = entry.id;
-    report = '';
+    setReport('catalog', '');
     try {
       const committed = await editor.installCatalogBrushPack(entry, packAnalysis, catalogPreviewKeys, {
         expectedPrevVersion,
       });
       if (!committed.ok) {
-        report = t('brush.catalog_failed_report', { name: entry.name, reason: committed.error });
+        setReport('catalog', t('brush.catalog_failed_report', { name: entry.name, reason: committed.error }));
         await refreshInstalledPacks();
         return;
       }
       pendingCatalogPreview = null;
       catalogPreviewKeys = new Set();
-      report = isUpdate
+      setReport('catalog', isUpdate
         ? t('brush.catalog_updated_report', { name: entry.name, version: entry.version })
-        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length });
+        : t('brush.catalog_installed_report', { name: entry.name, count: committed.presets.length }));
       await refreshInstalledPacks();
     } catch (err) {
       if (!leaving.signal.aborted) {
-        report = t('brush.catalog_failed_report', {
+        setReport('catalog', t('brush.catalog_failed_report', {
           name: entry.name,
           reason: err instanceof Error ? err.message : String(err),
-        });
+        }));
       }
     } finally {
       catalogBusyId = '';
@@ -582,17 +608,17 @@
   async function onRemoveInstalledPack(pack: StoredBrushPack): Promise<void> {
     if (catalogBusyId) return;
     catalogBusyId = pack.id;
-    report = '';
+    setReport('catalog', '');
     try {
       await editor.removeCatalogBrushPack(pack.id);
-      report = t('brush.catalog_removed_report', { name: pack.name });
+      setReport('catalog', t('brush.catalog_removed_report', { name: pack.name }));
       await refreshInstalledPacks();
     } catch (err) {
       if (!leaving.signal.aborted) {
-        report = t('brush.catalog_failed_report', {
+        setReport('catalog', t('brush.catalog_failed_report', {
           name: pack.name,
           reason: err instanceof Error ? err.message : String(err),
-        });
+        }));
       }
     } finally {
       catalogBusyId = '';
@@ -736,7 +762,7 @@
                 {@const selectable = isItemSelectable(item)}
                 {@const checked = selectedImportKeys.has(item.key)}
                 {@const thumb = previewUrls.get(item.key)}
-                <li class="preview-row status-{item.status}">
+                <li class="preview-row status-{item.status}" class:needs-opt-in={item.requiresOptIn && !checked}>
                   <label class="row-check">
                     <input
                       type="checkbox"
@@ -756,7 +782,7 @@
                         <span class="badge badge-{item.status}">{t(statusLabelKey(item.status))}</span>
                       </span>
                       {#if item.requiresOptIn}
-                        <span class="opt-in-note">{t('brush.import_opt_in')}</span>
+                        <span class="opt-in-note">{checked ? t('brush.import_opt_in_checked') : t('brush.import_opt_in_hint')}</span>
                       {/if}
                       {#if item.omittedFeatures.length > 0}
                         <span class="detail">{t('brush.import_omitted_label')} {item.omittedFeatures.join(', ')}</span>
@@ -765,7 +791,7 @@
                         <span class="detail">{t('brush.import_missing_label')} {item.missingResources.join(', ')}</span>
                       {/if}
                       {#if item.reasons.length > 0}
-                        <span class="detail">{item.reasons.join(' ')}</span>
+                        <span class="detail">{item.reasons.join(' · ')}</span>
                       {/if}
                     </span>
                   </label>
@@ -801,7 +827,7 @@
             {@const selectable = isItemSelectable(item)}
             {@const checked = catalogPreviewKeys.has(item.key)}
             {@const thumb = previewUrls.get(item.key)}
-            <li class="preview-row status-{item.status}">
+            <li class="preview-row status-{item.status}" class:needs-opt-in={item.requiresOptIn && !checked}>
               <label class="row-check">
                 <input
                   type="checkbox"
@@ -821,7 +847,7 @@
                     <span class="badge badge-{item.status}">{t(statusLabelKey(item.status))}</span>
                   </span>
                   {#if item.requiresOptIn}
-                    <span class="opt-in-note">{t('brush.import_opt_in')}</span>
+                    <span class="opt-in-note">{checked ? t('brush.import_opt_in_checked') : t('brush.import_opt_in_hint')}</span>
                   {/if}
                   {#if item.omittedFeatures.length > 0}
                     <span class="detail">{t('brush.import_omitted_label')} {item.omittedFeatures.join(', ')}</span>
@@ -830,7 +856,7 @@
                     <span class="detail">{t('brush.import_missing_label')} {item.missingResources.join(', ')}</span>
                   {/if}
                   {#if item.reasons.length > 0}
-                    <span class="detail">{item.reasons.join(' ')}</span>
+                    <span class="detail">{item.reasons.join(' · ')}</span>
                   {/if}
                 </span>
               </label>
@@ -979,7 +1005,7 @@
   </div>
 
   <footer class="sheet-foot">
-    <p class="report" role="status">{report}</p>
+    <p class="report" role="status">{footerNote}</p>
     {#if tab !== 'catalog' || pendingCatalogPreview}
       <button
         class="key primary"
@@ -1192,6 +1218,10 @@
     border-radius: var(--r-md);
     background: var(--well);
     padding: 0.55rem 0.7rem;
+  }
+  .preview-row.needs-opt-in {
+    outline: 1.5px dashed var(--accent);
+    outline-offset: -1.5px;
   }
   .row-check {
     display: flex;

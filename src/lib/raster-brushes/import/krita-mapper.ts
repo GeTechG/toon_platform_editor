@@ -6,11 +6,13 @@ import {
   type DabPaintOp,
   type DynamicsBinding,
   type DynamicsSensor,
+  type MultiplicativeCombine,
   type MultiplicativeDynamicsChannel,
   type ProceduralTipShape,
   type RasterBrushDynamicsV1,
   type RasterBrushPresetBodyV1,
   type RasterBrushTipV1,
+  type RotationMode,
   type TipColorMode,
 } from '../schema';
 import { BrushImportError } from './limits';
@@ -125,9 +127,80 @@ const XML_SECURITY_ERROR_CODES = new Set([
 ]);
 
 /**
+ * Parses Krita sensor XML (`<params id="...">` or `<params id="sensorslist">` with
+ * `<params>` / `<ChildSensor>` children). Strips only benign bare `<!DOCTYPE params>`
+ * markers emitted by Qt QDomDocument and rethrows XML security violations.
+ */
+function parseKritaSensorXmlNodes(rawSensorXml: string): XmlElement[] | 'parse-error' {
+  const sensorXmlForParser = !/<!ENTITY/i.test(rawSensorXml)
+    ? rawSensorXml.replace(/^\s*<!DOCTYPE\s+params\s*>\s*(?=<params\b)/i, '')
+    : rawSensorXml;
+  let doc: XmlElement;
+  try {
+    doc = parseXmlStrict(sensorXmlForParser);
+  } catch (err) {
+    if (err instanceof BrushImportError && XML_SECURITY_ERROR_CODES.has(err.code)) {
+      throw err;
+    }
+    return 'parse-error';
+  }
+
+  const sensorNodes: XmlElement[] = [];
+  if (doc.tag === 'params') {
+    const id = doc.attrs.id?.toLowerCase();
+    if (id === 'sensorslist') {
+      for (const ch of doc.children) {
+        if (ch.tag === 'params' || ch.tag.toLowerCase() === 'childsensor') {
+          sensorNodes.push(ch);
+        }
+      }
+    } else if (id) {
+      sensorNodes.push(doc);
+    }
+  }
+  return sensorNodes;
+}
+
+function readNodeCurveText(node: XmlElement | undefined): string | undefined {
+  const curveNode = node?.children.find((c) => c.tag === 'curve' || c.attrs.name === 'curve');
+  return curveNode?.text.trim() || undefined;
+}
+
+function readLegacyCustomCurve(params: ReadonlyMap<string, string>, optionName: string): string | undefined {
+  const customKey = `Custom${optionName}`;
+  if (params.has(customKey) && !parseBoolParam(params.get(customKey))) {
+    return undefined;
+  }
+  return (params.get(`Curve${optionName}`) ?? params.get(`${optionName}Curve`))?.trim() || undefined;
+}
+
+function resolveKritaSensorCurves(
+  params: ReadonlyMap<string, string>,
+  optionName: string,
+  sensorNodes: readonly XmlElement[],
+): (node: XmlElement) => string | undefined {
+  const commonCurve = params.get(`${optionName}commonCurve`)?.trim() || undefined;
+  const useSameKey = `${optionName}UseSameCurve`;
+  // Krita defaults UseSameCurve to true when omitted and seeds a missing commonCurve from the final sensor's effective curve.
+  const useSameCurve = params.has(useSameKey)
+    ? parseBoolParam(params.get(useSameKey))
+    : true;
+
+  const hasAnyEmbeddedCurve = sensorNodes.some((n) => readNodeCurveText(n) !== undefined);
+  const lastNodeCurve = readNodeCurveText(sensorNodes[sensorNodes.length - 1]);
+  const legacyParamCurve = readLegacyCustomCurve(params, optionName);
+  const sharedCurveText = commonCurve ?? (hasAnyEmbeddedCurve ? lastNodeCurve : legacyParamCurve);
+
+  return (node: XmlElement) => {
+    if (useSameCurve) return sharedCurveText;
+    return readNodeCurveText(node) ?? (!hasAnyEmbeddedCurve ? legacyParamCurve : undefined);
+  };
+}
+
+/**
  * Extracts Krita dynamic option sensors (e.g. `PressureSize`, `PressureOpacity`,
  * `PressureFlow` plus Krita 5 `SizeSensor` / `OpacitySensor` / `FlowSensor` XML).
- * - Honors explicit `Pressure<Opt>=false` (never activates a disabled option via stale XML).
+ * - Honors explicit `Pressure<Opt>=false` and `<Opt>UseCurve=false` (never activates a disabled option via stale XML).
  * - Uses legacy default pressure ONLY when no explicit sensor XML field is present.
  * - Propagates strict XML security errors to reject the file.
  * - NEVER silently substitutes `1.0` or `pressure` for unrecognized/unsupported sensors.
@@ -138,17 +211,18 @@ function parseKritaDynamicChannel(
 ): ParsedKritaSensorChannel {
   const unsupportedSensors: string[] = [];
   const enabledKey = `Pressure${optionName}`;
+  const useCurveEnabledKey = `${optionName}UseCurve`;
   const sensorKey = `${optionName}Sensor`;
-  const useCurveKey = `Curve${optionName}`;
-  const legacyCurveKey = `${optionName}Curve`;
 
   const hasEnabledFlag = params.has(enabledKey);
   const enabled = hasEnabledFlag ? parseBoolParam(params.get(enabledKey)) : false;
+  const hasUseCurveFlag = params.has(useCurveEnabledKey);
+  const useCurveEnabled = hasUseCurveFlag ? parseBoolParam(params.get(useCurveEnabledKey)) : true;
   const hasSensorField = params.has(sensorKey);
   const rawSensorXml = params.get(sensorKey)?.trim();
 
-  // Explicit `Pressure<Opt>=false` disables the option even if stale `<Opt>Sensor` XML remains
-  if (hasEnabledFlag && !enabled) {
+  // Explicit `Pressure<Opt>=false` or `<Opt>UseCurve=false` disables the option even if default/stale `<Opt>Sensor` XML remains
+  if ((hasEnabledFlag && !enabled) || (hasUseCurveFlag && !useCurveEnabled)) {
     return { active: false, unsupportedSensors };
   }
   if (!enabled && !hasSensorField) {
@@ -163,38 +237,16 @@ function parseKritaDynamicChannel(
   let hasActiveSensor = false;
 
   if (rawSensorXml && rawSensorXml.length > 0) {
-    // Real Krita 5.x Qt QDomDocument prepends a bare `<!DOCTYPE params>` marker
-    // (no internal subset, no SYSTEM/PUBLIC, no ENTITY) before `<params ...>`.
-    // Strip ONLY that exact benign marker while rejecting any other DOCTYPE/ENTITY.
-    const sensorXmlForParser = !/<!ENTITY/i.test(rawSensorXml)
-      ? rawSensorXml.replace(/^\s*<!DOCTYPE\s+params\s*>\s*(?=<params\b)/i, '')
-      : rawSensorXml;
-    let doc: XmlElement;
-    try {
-      doc = parseXmlStrict(sensorXmlForParser);
-    } catch (err) {
-      if (err instanceof BrushImportError && XML_SECURITY_ERROR_CODES.has(err.code)) {
-        throw err;
-      }
+    const sensorNodes = parseKritaSensorXmlNodes(rawSensorXml);
+    if (sensorNodes === 'parse-error') {
       return { active: true, unsupportedSensors: [`${optionName}:unparsed-sensor`] };
     }
-
-    const sensorNodes: XmlElement[] = [];
-    if (doc.tag === 'params') {
-      const id = doc.attrs.id?.toLowerCase();
-      if (id === 'sensorslist') {
-        for (const ch of doc.children) {
-          if (ch.tag === 'params') sensorNodes.push(ch);
-        }
-      } else if (id) {
-        sensorNodes.push(doc);
-      }
-    }
-
     if (sensorNodes.length === 0) {
       // Explicit sensor XML present but unrecognized structure -> omit explicitly, NEVER fall back to pressure
       return { active: true, unsupportedSensors: [`${optionName}:unrecognized-sensor`] };
     }
+
+    const resolveCurve = resolveKritaSensorCurves(params, optionName, sensorNodes);
 
     for (const node of sensorNodes) {
       const rawId = (node.attrs.id ?? '').trim();
@@ -209,14 +261,12 @@ function parseKritaDynamicChannel(
         unsupportedSensors.push(`${optionName}:${rawId}`);
         continue;
       }
-      const curveNode = node.children.find((c) => c.tag === 'curve' || c.attrs.name === 'curve');
-      const curve = parseKritaCurve(curveNode?.text ?? params.get(useCurveKey) ?? params.get(legacyCurveKey));
-      bindings.push({ sensor: mapped, curve });
+      bindings.push({ sensor: mapped, curve: parseKritaCurve(resolveCurve(node)) });
     }
   } else if (enabled) {
     // Classic Krita 2.2/5.0 Pressure<Opt>=true with NO explicit sensor XML -> pen pressure
     hasActiveSensor = true;
-    const curve = parseKritaCurve(params.get(useCurveKey) ?? params.get(legacyCurveKey));
+    const curve = parseKritaCurve(readLegacyCustomCurve(params, optionName));
     bindings.push({ sensor: 'pressure', curve });
   }
 
@@ -229,14 +279,134 @@ function parseKritaDynamicChannel(
     return { active: true, unsupportedSensors };
   }
 
+  const rawCurveMode = params.get(`${optionName}curveMode`)?.trim();
+  let combine: MultiplicativeCombine = 'multiply';
+  if (rawCurveMode === '2') {
+    combine = 'max';
+  } else if (rawCurveMode === '3') {
+    combine = 'min';
+  } else if (rawCurveMode && rawCurveMode !== '0' && bindings.length > 1) {
+    const modeLabel = rawCurveMode === '1' ? 'add' : rawCurveMode === '4' ? 'difference' : rawCurveMode;
+    unsupportedSensors.push(`${optionName}:curveMode(${modeLabel})`);
+  }
+
   return {
     active: true,
     unsupportedSensors,
     channel: {
-      combine: 'multiply',
+      combine,
       strength,
       bindings,
     },
+  };
+}
+
+function isIdentityKritaCurve(raw: string | undefined): boolean {
+  if (!raw || raw.trim().length === 0) return true;
+  const pts = parseKritaCurve(raw);
+  return (
+    pts[0][0] <= 1e-3
+    && pts[pts.length - 1][0] >= 1 - 1e-3
+    && pts.every(([x, y]) => Math.abs(x - y) <= 1e-3)
+  );
+}
+
+/**
+ * Maps Krita `PressureRotation` / `RotationUseCurve` / `RotationSensor` into
+ * schema v1 `stroke.rotationMode` and `stroke.rotationJitterDeg`, reporting
+ * approximations whenever curves, extra sensors, or sensor flags cannot be
+ * represented faithfully.
+ */
+function parseKritaRotation(params: ReadonlyMap<string, string>): {
+  readonly rotationMode: RotationMode;
+  readonly rotationJitterDeg: number;
+  readonly omittedFeatures: readonly string[];
+  readonly approximatedReasons: readonly string[];
+} {
+  const omittedFeatures: string[] = [];
+  const approximatedReasons: string[] = [];
+
+  const hasEnabledFlag = params.has('PressureRotation');
+  const enabled = hasEnabledFlag ? parseBoolParam(params.get('PressureRotation')) : false;
+  const hasUseCurveFlag = params.has('RotationUseCurve');
+  const useCurveEnabled = hasUseCurveFlag ? parseBoolParam(params.get('RotationUseCurve')) : true;
+  if ((hasEnabledFlag && !enabled) || !enabled) {
+    return { rotationMode: 'fixed', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+  if (hasUseCurveFlag && !useCurveEnabled) {
+    const staticVal = parseNumParam(params.get('RotationValue'), 1);
+    if (Math.abs(staticVal - 1) > 1e-3) {
+      omittedFeatures.push('Rotation:static-value');
+      approximatedReasons.push('Static RotationValue offset is omitted in v1');
+    }
+    return { rotationMode: 'fixed', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+
+  const rawSensorXml = params.get('RotationSensor')?.trim();
+  if (!rawSensorXml) {
+    omittedFeatures.push('Rotation:unrecognized-sensor');
+    approximatedReasons.push('Rotation sensor configuration could not be represented and is omitted');
+    return { rotationMode: 'fixed', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+
+  const sensorNodes = parseKritaSensorXmlNodes(rawSensorXml);
+  if (sensorNodes === 'parse-error' || sensorNodes.length === 0) {
+    omittedFeatures.push('Rotation:unrecognized-sensor');
+    approximatedReasons.push('Rotation sensor configuration could not be represented and is omitted');
+    return { rotationMode: 'fixed', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+
+  const resolveCurve = resolveKritaSensorCurves(params, 'Rotation', sensorNodes);
+
+  if (sensorNodes.length > 1) {
+    omittedFeatures.push('Rotation:multi-sensor');
+    approximatedReasons.push('Multi-sensor rotation combination is approximated in v1');
+  }
+
+  const drawingNode = sensorNodes.find((n) => (n.attrs.id ?? '').trim().toLowerCase() === 'drawingangle');
+  const fuzzyNode = sensorNodes.find((n) => {
+    const id = (n.attrs.id ?? '').trim().toLowerCase();
+    return id === 'fuzzy' || id === 'fuzzydab';
+  });
+  const activeNode = drawingNode ?? fuzzyNode;
+
+  if (!activeNode) {
+    for (const node of sensorNodes) {
+      const rawId = (node.attrs.id ?? '').trim() || 'unrecognized-sensor';
+      omittedFeatures.push(`Rotation:${rawId}`);
+    }
+    approximatedReasons.push('Unsupported rotation sensor is omitted in v1');
+    return { rotationMode: 'fixed', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+
+  const activeId = (activeNode.attrs.id ?? '').trim().toLowerCase();
+  const effectiveCurve = resolveCurve(activeNode);
+  if (!isIdentityKritaCurve(effectiveCurve)) {
+    omittedFeatures.push('Rotation:curve');
+    approximatedReasons.push('Custom rotation sensor curve is approximated in v1');
+  }
+
+  if (activeId === 'drawingangle') {
+    const hasCustomDrawingAngle = parseBoolParam(activeNode.attrs.lockedAngleMode)
+      || parseBoolParam(activeNode.attrs.fanCornersEnabled)
+      || Math.abs(parseNumParam(activeNode.attrs.angleOffset, 0)) > 1e-4
+      || Math.abs(parseNumParam(params.get('RotationValue'), 1) - 1) > 1e-4;
+    if (hasCustomDrawingAngle) {
+      omittedFeatures.push('Rotation:drawingangle-settings');
+      approximatedReasons.push('Custom drawingangle rotation settings (offset/lock/fan corners) are approximated in v1');
+    }
+    return { rotationMode: 'follow', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+
+  const strength = clampNumber(parseNumParam(params.get('RotationValue'), 1), 0, 1);
+  if (strength >= 0.99) {
+    return { rotationMode: 'random', rotationJitterDeg: 0, omittedFeatures, approximatedReasons };
+  }
+  return {
+    rotationMode: 'fixed',
+    rotationJitterDeg: clampNumber(strength * 180, 0, 360),
+    omittedFeatures,
+    approximatedReasons,
   };
 }
 
@@ -430,16 +600,12 @@ export function mapKritaPreset(
 
   // Build tip: either MaskGenerator procedural or resolved bitmap
   let tip: RasterBrushTipV1;
-  let sizeDefault = 24;
+  let rawSizeDefault = 24;
 
   if (tipResolution.status === 'resolved' && tipResolution.tip) {
     const resolved = tipResolution.tip;
     const scale = parseNumParam(brushEl?.attrs.scale, 1);
-    sizeDefault = clampNumber(
-      Math.max(resolved.width, resolved.height) * scale,
-      MIN_RASTER_BRUSH_SIZE_LOGICAL,
-      MAX_RASTER_BRUSH_SIZE_LOGICAL,
-    );
+    rawSizeDefault = Math.max(resolved.width, resolved.height) * scale;
     tip = {
       kind: 'bitmap',
       assetHash: resolved.asset.hash,
@@ -484,7 +650,7 @@ export function mapKritaPreset(
     const spikes = Math.round(parseNumParam(maskEl.attrs.spikes, 2));
     const antiAlias = maskEl.attrs.antialiasEdges === undefined ? true : parseBoolParam(maskEl.attrs.antialiasEdges);
 
-    sizeDefault = clampNumber(diameter, MIN_RASTER_BRUSH_SIZE_LOGICAL, MAX_RASTER_BRUSH_SIZE_LOGICAL);
+    rawSizeDefault = diameter;
 
     // MaskGenerator shape & symmetry checks (J1-O6)
     let shape: ProceduralTipShape = 'circle';
@@ -536,6 +702,22 @@ export function mapKritaPreset(
       antiAlias,
     };
   }
+
+  // When PressureSize is enabled with SizeUseCurve=false, Krita skips sensor evaluation
+  // while still applying the static SizeValue multiplier to the un-clamped dab diameter (F4, F6).
+  if (
+    parseBoolParam(params.get('PressureSize'))
+    && params.has('SizeUseCurve')
+    && !parseBoolParam(params.get('SizeUseCurve'))
+  ) {
+    const staticSizeMult = clampNumber(parseNumParam(params.get('SizeValue'), 1), 0.01, 1);
+    rawSizeDefault *= staticSizeMult;
+  }
+  const sizeDefault = clampNumber(
+    rawSizeDefault,
+    MIN_RASTER_BRUSH_SIZE_LOGICAL,
+    MAX_RASTER_BRUSH_SIZE_LOGICAL,
+  );
 
   // If a core unsupported feature is present:
   // - with bitmap tip -> Tip recovered only (opt-in starter brush)
@@ -597,6 +779,12 @@ export function mapKritaPreset(
   }
 
   const hasDynamics = Object.keys(dynamics).length > 0;
+  const rotationRes = parseKritaRotation(params);
+  if (rotationRes.omittedFeatures.length > 0) {
+    omittedFeatures.push(...rotationRes.omittedFeatures);
+    approximatedReasons.push(...rotationRes.approximatedReasons);
+  }
+  const { rotationMode, rotationJitterDeg } = rotationRes;
   const idSuffix = tip.kind === 'bitmap' ? tip.assetHash.slice(0, 8) : `p-${index}`;
   const preset: RasterBrushPresetBodyV1 = {
     schema: 1,
@@ -613,8 +801,8 @@ export function mapKritaPreset(
     stroke: {
       spacing,
       scatterRadius,
-      rotationMode: 'fixed',
-      rotationJitterDeg: 0,
+      rotationMode,
+      rotationJitterDeg,
       stabilizer: 'none',
     },
     paint: {

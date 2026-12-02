@@ -151,4 +151,26 @@ describe('Brush import UI model & iOS pickerAccept (Seam 6, Task 3.1)', () => {
     expect(agg.accepted.map((f) => f.name)).toEqual(['a.bundle']);
     expect(agg.errors[0]?.code).toBe('ZIP_BOMB');
   });
+
+  it('renders explicit opt-in selection guidance in BrushImportDialog and defines matching ru/en i18n keys', async () => {
+    const dialogSrc = await Bun.file(new URL('./BrushImportDialog.svelte', import.meta.url)).text();
+    const ru = await Bun.file(new URL('../i18n/ru.json', import.meta.url)).json() as { brush: Record<string, string> };
+    const en = await Bun.file(new URL('../i18n/en.json', import.meta.url)).json() as { brush: Record<string, string> };
+
+    expect(dialogSrc).toContain("t('brush.import_opt_in_hint')");
+    expect(dialogSrc).toContain("t('brush.import_opt_in_checked')");
+    expect(dialogSrc).toContain("t('brush.import_select_to_install')");
+    expect(dialogSrc).toContain('needs-opt-in');
+    // F5: footerNote must hide selection guidance while analyzing/busy and scope reports per tab
+    expect(dialogSrc).toMatch(/!analyzing\s*&&\s*analysis/);
+    expect(dialogSrc).toContain('reports[tab]');
+
+    for (const key of ['import_opt_in_hint', 'import_opt_in_checked', 'import_select_to_install']) {
+      expect(typeof ru.brush[key]).toBe('string');
+      expect(ru.brush[key].length).toBeGreaterThan(5);
+      expect(ru.brush[key]).not.toMatch(/…|клик|щёлк|щелк/i);
+      expect(typeof en.brush[key]).toBe('string');
+      expect(en.brush[key].length).toBeGreaterThan(5);
+    }
+  });
 });
