@@ -3036,12 +3036,16 @@
       const useFill = strokeButton !== 0;
       const color = useFill ? editor.fillColor : editor.brushColor;
       const seed = (Date.now() ^ Math.imul(e.pointerId + 1, 2654435761)) >>> 0;
+      const viewScale = sheetWidth > 0 && editor.doc.width > 0
+        ? FIXED_POINT_SCALE / Math.max(1e-6, unitsPerPx())
+        : 1;
       const interpolator = new StrokeInterpolator(pinned.presetBody, {
         size: pinned.presetBody.size.default,
         opacity: pinned.presetBody.paint.opacity,
         flow: pinned.presetBody.paint.flow,
         seed,
         pressureEnabled: editor.settings.penPressure,
+        viewScale,
       });
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);

@@ -653,6 +653,7 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(preset.stroke.autoSpacing).toEqual({ enabled: true, coeff: 0.05, isotropic: false });
 
     // Normal drawing stroke (~1 px/ms, pressure=0.7): size stays healthy (> 8px, no collapse to 2px)
+    // and AutoSpacing enforces Krita MIN_DISTANCE_SPACING = 0.5px -> 64px / 0.5 + 1 = 129 dabs
     const normalStroke = new StrokeInterpolator(preset, { seed: 101 });
     normalStroke.pushBatch([
       { x: 20, y: 40, pressure: 0.7, timeStamp: 0, pointerType: 'pen' },
@@ -661,7 +662,8 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
       { x: 68, y: 40, pressure: 0.7, timeStamp: 48, pointerType: 'pen' },
       { x: 84, y: 40, pressure: 0.7, timeStamp: 64, pointerType: 'pen' },
     ]);
-    expect(normalStroke.count).toBeGreaterThan(20);
+    expect(normalStroke.count).toBe(129);
+    expect(normalStroke.dabs()[1 * DAB_STRIDE] - normalStroke.dabs()[0]).toBeCloseTo(0.5, 4);
     const lastNormalSize = normalStroke.dabs()[(normalStroke.count - 1) * DAB_STRIDE + DAB_SIZE];
     expect(lastNormalSize).toBeGreaterThan(8);
 
@@ -677,14 +679,34 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(fullCorePixels).toBeGreaterThan(150);
     expect(fullCorePixels).toBeGreaterThan(softEdgePixels);
 
-    // Fast flick (> 15 px/ms) tapers size down cleanly (< 4px)
+    // Mouse stroke defaults inactive pressure to 1.0 -> 20 * 0.9 * 0.236181 ≈ 4.25px, vs pen at 0.739535 -> 18px
+    const mouseStroke = new StrokeInterpolator(preset, { seed: 103 });
+    mouseStroke.push({ x: 10, y: 10, timeStamp: 0, pointerType: 'mouse' });
+    expect(mouseStroke.dabs()[DAB_SIZE]).toBeCloseTo(20 * 0.9 * 0.236181, 3);
+    const peakPenStroke = new StrokeInterpolator(preset, { seed: 103 });
+    peakPenStroke.push({ x: 10, y: 10, pressure: 0.739535, timeStamp: 0, pointerType: 'pen' });
+    expect(peakPenStroke.dabs()[DAB_SIZE]).toBeCloseTo(18, 3);
+
+    // viewScale=4 tapers identically to viewScale=1 at equivalent screen speed
+    const zoom1 = new StrokeInterpolator(preset, { seed: 104, viewScale: 1 });
+    const zoom4 = new StrokeInterpolator(preset, { seed: 104, viewScale: 4 });
+    for (let i = 0; i <= 6; i++) {
+      zoom1.push({ x: i * 16, y: 10, timeStamp: i * 10, pointerType: 'mouse' });
+      zoom4.push({ x: i * 4, y: 10, timeStamp: i * 10, pointerType: 'mouse' });
+    }
+    expect(zoom4.dabs()[(zoom4.count - 1) * DAB_STRIDE + DAB_SIZE]).toBeCloseTo(
+      zoom1.dabs()[(zoom1.count - 1) * DAB_STRIDE + DAB_SIZE],
+      3,
+    );
+
+    // Fast flick (> 15 px/ms) tapers below 0.5px (no artificial 0.5px floor)
     const flickStroke = new StrokeInterpolator(preset, { seed: 102 });
     flickStroke.pushBatch([
       { x: 10, y: 10, pressure: 0.7, timeStamp: 0, pointerType: 'pen' },
       { x: 210, y: 10, pressure: 0.7, timeStamp: 10, pointerType: 'pen' },
     ]);
     const lastFlickSize = flickStroke.dabs()[(flickStroke.count - 1) * DAB_STRIDE + DAB_SIZE];
-    expect(lastFlickSize).toBeLessThan(4);
+    expect(lastFlickSize).toBeLessThan(0.5);
   });
 
   it('extracts Texture/Pattern (inline base64 PNG/PAT & .bundle patterns/) and maps TexturingMode + Strength dynamics (Task 6.1)', async () => {

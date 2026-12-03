@@ -37,6 +37,7 @@ export const DAB_DARKEN = 16;
 export const DAB_NOISE_SEED = 17;
 
 export const MIN_DAB_SPACING_PX = 0.25;
+export const KRITA_MIN_DAB_SPACING_PX = 0.5;
 export const VELOCITY_EMA_TAU_MS = 20;
 export const VELOCITY_NORM_PX_PER_MS = 2.0;
 export const KRITA_VELOCITY_NORM_PX_PER_MS = 30.0;
@@ -72,6 +73,8 @@ export interface InterpolatorOptions {
   readonly seed?: number;
   /** Whether pen/stylus pressure is enabled by user settings. */
   readonly pressureEnabled?: boolean;
+  /** View pixels per logical sheet pixel (for Krita screen-space speed smoothing). */
+  readonly viewScale?: number;
 }
 
 export interface DabPushResult {
@@ -317,6 +320,7 @@ export function evaluateCurve(
 interface SensorReading {
   readonly pressureActive: boolean;
   readonly pressure: number;
+  readonly inactivePressure: number | null;
   readonly velocity: number;
   readonly hasTilt: boolean;
   readonly tiltX: number;
@@ -341,7 +345,7 @@ function readSensor(
 ): number | null {
   switch (sensor) {
     case 'pressure':
-      return s.pressureActive ? s.pressure : null;
+      return s.pressureActive ? s.pressure : s.inactivePressure;
     case 'velocity':
       return s.velocity;
     case 'tiltMagnitude':
@@ -498,6 +502,7 @@ export class StrokeInterpolator {
   readonly #strengthMode: 'blend' | 'scale';
   readonly #velocityNorm: number;
   readonly #useKritaSpeedSmoother: boolean;
+  readonly #viewScale: number;
   readonly #maskingInterp: StrokeInterpolator | null;
 
   #buffer: Float32Array;
@@ -531,6 +536,7 @@ export class StrokeInterpolator {
   #kritaSpeedDistances: { dist: number }[] = [];
   #kritaDtHistory: number[] = [];
   #kritaLastSpeed = 0;
+  #kritaPendingZeroDtDist = 0;
 
   constructor(preset: RasterBrushPresetBodyV1, options: InterpolatorOptions = {}) {
     this.preset = preset;
@@ -547,6 +553,9 @@ export class StrokeInterpolator {
     this.#strengthMode = preset.strengthMode ?? 'blend';
     this.#velocityNorm = preset.velocityNormPxPerMs ?? VELOCITY_NORM_PX_PER_MS;
     this.#useKritaSpeedSmoother = preset.velocityNormPxPerMs !== undefined;
+    this.#viewScale = options.viewScale !== undefined && Number.isFinite(options.viewScale) && options.viewScale > 0
+      ? options.viewScale
+      : 1;
     this.#buffer = new Float32Array(INITIAL_DAB_CAPACITY * DAB_STRIDE);
     if (preset.maskingBrush) {
       const mCfg = preset.maskingBrush;
@@ -559,6 +568,7 @@ export class StrokeInterpolator {
         flow: mCfg.preset.paint.flow,
         seed: (this.seed ^ 0x9e3779b9) >>> 0,
         pressureEnabled: this.#pressureEnabled,
+        viewScale: this.#viewScale,
       });
     } else {
       this.#maskingInterp = null;
@@ -702,6 +712,7 @@ export class StrokeInterpolator {
     this.#kritaSpeedDistances = [{ dist: 0 }];
     this.#kritaDtHistory = [];
     this.#kritaLastSpeed = 0;
+    this.#kritaPendingZeroDtDist = 0;
   }
 
   #hasAnyStrokeRandom(): boolean {
@@ -716,9 +727,16 @@ export class StrokeInterpolator {
     return false;
   }
 
-  #pushKritaSpeed(dist: number, dtMs: number): number {
-    if (dist <= 1e-6) return this.#kritaLastSpeed;
-    this.#kritaDtHistory.push(Math.max(0.5, dtMs));
+  #pushKritaSpeed(viewDist: number, dtMs: number): number {
+    if (dtMs <= 0) {
+      this.#kritaPendingZeroDtDist += viewDist;
+      return this.#kritaLastSpeed;
+    }
+    const groupDist = viewDist + this.#kritaPendingZeroDtDist;
+    this.#kritaPendingZeroDtDist = 0;
+    if (groupDist <= 1e-6) return this.#kritaLastSpeed;
+
+    this.#kritaDtHistory.push(dtMs);
     if (this.#kritaDtHistory.length > 200) this.#kritaDtHistory.shift();
     // Filtered mean (80% trimmed mean around central values matching KisFilteredRollingMean(200, 0.8))
     const sorted = [...this.#kritaDtHistory].sort((a, b) => a - b);
@@ -728,7 +746,7 @@ export class StrokeInterpolator {
     for (let i = 0; i < keep; i++) dtSum += sorted[startIdx + i];
     const avgDt = dtSum / keep;
 
-    this.#kritaSpeedDistances.push({ dist });
+    this.#kritaSpeedDistances.push({ dist: groupDist });
     if (this.#kritaSpeedDistances.length > KRITA_SPEED_MAX_HISTORY) {
       this.#kritaSpeedDistances.shift();
     }
@@ -744,9 +762,6 @@ export class StrokeInterpolator {
       }
     }
     if (totalTime > 0 && totalDist > KRITA_SPEED_MIN_DISTANCE) {
-      this.#kritaLastSpeed = totalDist / totalTime;
-    } else if (totalTime > 0 && items > 1) {
-      // Short first segment fallback so short strokes reflect non-zero motion
       this.#kritaLastSpeed = totalDist / totalTime;
     }
     return this.#kritaLastSpeed;
@@ -847,15 +862,16 @@ export class StrokeInterpolator {
     const dx = targetX - this.#prevX;
     const dy = targetY - this.#prevY;
     const dist = Math.hypot(dx, dy);
-    const dt = Math.max(1, time - this.#prevTime);
+    const rawDt = Math.max(0, time - this.#prevTime);
 
     let startSpeed: number;
     let endSpeed: number;
     if (this.#useKritaSpeedSmoother) {
       startSpeed = this.#kritaLastSpeed;
-      endSpeed = this.#pushKritaSpeed(dist, dt);
+      endSpeed = this.#pushKritaSpeed(dist * this.#viewScale, rawDt);
       this.#emaSpeed = endSpeed;
     } else {
+      const dt = Math.max(1, rawDt);
       const instSpeed = dist / dt;
       const emaAlpha = 1 - Math.exp(-dt / VELOCITY_EMA_TAU_MS);
       startSpeed = this.#emaSpeed;
@@ -965,6 +981,7 @@ export class StrokeInterpolator {
     return {
       pressureActive: this.#pressureActive,
       pressure: clamp(pressure, 0, 1),
+      inactivePressure: this.#useKritaSpeedSmoother ? 1.0 : null,
       velocity,
       hasTilt,
       tiltX: tx,
@@ -1006,8 +1023,16 @@ export class StrokeInterpolator {
     const curveMode = this.#curveMode;
     const strengthMode = this.#strengthMode;
 
+    const baseAspect = this.preset.tip.kind === 'pipe' ? (this.preset.tip.aspect ?? 1) : this.preset.tip.aspect;
+    const ratioMult = dyn?.ratio ? evalMultiplicative(dyn.ratio, sensors, curveMode, strengthMode, 0.05, 1) : 1;
+    const effectiveAspect = clamp(baseAspect * ratioMult, 0.05, 1);
+
     const sizeMult = evalMultiplicative(dyn?.size, sensors, curveMode, strengthMode, 0, 8);
-    const dabSize = Math.max(0.5, this.baseSize * sizeMult);
+    const rawSize = this.baseSize * sizeMult;
+    if (this.#useKritaSpeedSmoother && (rawSize < 0.01 || rawSize * effectiveAspect < 0.01)) {
+      return KRITA_MIN_DAB_SPACING_PX;
+    }
+    const dabSize = this.#useKritaSpeedSmoother ? rawSize : Math.max(0.5, rawSize);
 
     const flowMult = evalMultiplicative(dyn?.flow, sensors, curveMode, strengthMode, 0, 1);
     const dabFlow = clamp(this.baseFlow * flowMult, 0, 1);
@@ -1017,10 +1042,6 @@ export class StrokeInterpolator {
     const dabOpacity = (this.preset.paint.mode === 'wash' && !dyn?.opacity)
       ? this.baseOpacity
       : clamp(this.baseOpacity * evalMultiplicative(dyn?.opacity, sensors, curveMode, strengthMode, 0, 1), 0, 1);
-
-    const baseAspect = this.preset.tip.kind === 'pipe' ? (this.preset.tip.aspect ?? 1) : this.preset.tip.aspect;
-    const ratioMult = dyn?.ratio ? evalMultiplicative(dyn.ratio, sensors, curveMode, strengthMode, 0.05, 1) : 1;
-    const effectiveAspect = clamp(baseAspect * ratioMult, 0.05, 1);
 
     const dabSoftness = dyn?.softness
       ? evalMultiplicative(dyn.softness, sensors, curveMode, strengthMode, 0.1, 1)
@@ -1206,23 +1227,27 @@ export class StrokeInterpolator {
     this.#count += 1;
 
     const spacingMult = evalMultiplicative(dyn?.spacing, sensors, curveMode, strengthMode, 0.01, 10);
+    const minSpacing = (this.preset.stroke.autoSpacing?.enabled || this.#useKritaSpeedSmoother)
+      ? KRITA_MIN_DAB_SPACING_PX
+      : MIN_DAB_SPACING_PX;
     const autoCfg = this.preset.stroke.autoSpacing;
     if (autoCfg?.enabled) {
       const dabW = dabSize;
-      const dabH = Math.max(0.5, dabSize * effectiveAspect);
+      const minDabH = (this.#useKritaSpeedSmoother && this.preset.tip.kind === 'procedural') ? 0.01 : 0.5;
+      const dabH = Math.max(minDabH, dabSize * effectiveAspect);
       if (autoCfg.isotropic) {
         const s = calcKritaAutoSpacing(Math.max(dabW, dabH), autoCfg.coeff) * spacingMult;
-        return Math.max(MIN_DAB_SPACING_PX, s);
+        return Math.max(minSpacing, s);
       }
-      const sx = calcKritaAutoSpacing(dabW, autoCfg.coeff) * spacingMult;
-      const sy = calcKritaAutoSpacing(dabH, autoCfg.coeff) * spacingMult;
+      const sx = Math.max(minSpacing, calcKritaAutoSpacing(dabW, autoCfg.coeff) * spacingMult);
+      const sy = Math.max(minSpacing, calcKritaAutoSpacing(dabH, autoCfg.coeff) * spacingMult);
       const rel = headingRad - angleRad;
       const ca = Math.cos(rel);
       const sa = Math.sin(rel);
-      const denom = Math.hypot(ca / Math.max(1e-6, sx), sa / Math.max(1e-6, sy));
+      const denom = Math.hypot(ca / sx, sa / sy);
       const step = denom > 1e-6 ? 1 / denom : Math.max(sx, sy);
-      return Math.max(MIN_DAB_SPACING_PX, step);
+      return Math.max(minSpacing, step);
     }
-    return Math.max(MIN_DAB_SPACING_PX, dabSize * this.preset.stroke.spacing * spacingMult);
+    return Math.max(minSpacing, dabSize * this.preset.stroke.spacing * spacingMult);
   }
 }

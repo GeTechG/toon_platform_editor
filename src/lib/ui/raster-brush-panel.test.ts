@@ -98,6 +98,7 @@ describe('BrushPanel, EditorState, and CanvasView dab brush wiring', () => {
 
     // CanvasView drives live dab strokes via StrokeInterpolator and commits via commitRasterDabStroke
     expect(canvasSrc).toContain('StrokeInterpolator');
+    expect(canvasSrc).toContain('viewScale');
     expect(canvasSrc).toContain('buildLiveDabIncremental');
     expect(canvasSrc).toContain('editor.commitRasterDabStroke(');
 

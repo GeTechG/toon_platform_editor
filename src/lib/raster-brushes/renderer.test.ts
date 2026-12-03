@@ -18,9 +18,11 @@ import {
   DAB_VAL_DELTA,
   DAB_X,
   DAB_Y,
+  StrokeInterpolator,
 } from './interpolator';
 import {
   applySharpnessThreshold,
+  clearDabStampCache,
   dabStreamBounds,
   getMaskedLiveScratchBytes,
   hasDynamicWashOpacity,
@@ -1820,5 +1822,384 @@ describe('Canvas 2D dab renderer pixel math', () => {
     expect(runBatches([[0, dabsInput.length]])).toEqual(expectedCorner);
     // 2. Split multi-dab batches crossing eviction boundary
     expect(runBatches([[0, 35], [35, dabsInput.length]])).toEqual(expectedCorner);
+  });
+
+  it('renders rotated Sharpness procedural dabs pixel-for-pixel identically between renderDabsToCanvas2D and renderDabsToRgba', () => {
+    const w = 48;
+    const h = 48;
+    const inkSharpPreset = makePreset({
+      size: { default: 20, min: 1, max: 300 },
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        fadeX: 0.5,
+        fadeY: 0.5,
+        aspect: 0.35,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 0.6 },
+      stroke: { ...makePreset().stroke, rotationMode: 'follow' },
+      sharpness: { softness: 35, alignOutline: false, threshold: 0.22 },
+    });
+
+    const dabs = makeDabBuffer([
+      { x: 18, y: 24, size: 18, opacity: 1, flow: 0.6, angle: 0.6, hardness: 0.5, aspect: 0.35, sharpness: 1.22 },
+      { x: 24, y: 24, size: 18, opacity: 1, flow: 0.6, angle: 1.1, hardness: 0.5, aspect: 0.35, sharpness: 1.22 },
+      { x: 30, y: 24, size: 18, opacity: 1, flow: 0.6, angle: 2.3, hardness: 0.5, aspect: 0.35, sharpness: 1.22 },
+    ]);
+
+    const rgbaDst = new Uint8ClampedArray(w * h * 4);
+    renderDabsToRgba(rgbaDst, w, h, dabs, 0, 3, inkSharpPreset, '#111111');
+
+    const canvasData = new Uint8ClampedArray(w * h * 4);
+    const ctx: DabCanvasTarget & {
+      canvas: { width: number; height: number };
+      getImageData(sx: number, sy: number, sw: number, sh: number): ImageData;
+      putImageData(img: ImageData, dx: number, dy: number): void;
+    } = {
+      canvas: { width: w, height: h },
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      scale() {},
+      drawImage() {
+        throw new Error('drawImage stamp path must not be used for rotated sharpness when pixel path is available');
+      },
+      getImageData(sx, sy, sw, sh) {
+        const sub = new Uint8ClampedArray(sw * sh * 4);
+        for (let r = 0; r < sh; r++) {
+          const s0 = ((sy + r) * w + sx) * 4;
+          sub.set(canvasData.subarray(s0, s0 + sw * 4), r * sw * 4);
+        }
+        return { width: sw, height: sh, data: sub } as unknown as ImageData;
+      },
+      putImageData(img, dx, dy) {
+        for (let r = 0; r < img.height; r++) {
+          const d0 = ((dy + r) * w + dx) * 4;
+          canvasData.set(img.data.subarray(r * img.width * 4, (r + 1) * img.width * 4), d0);
+        }
+      },
+    };
+
+    renderDabsToCanvas2D(ctx, dabs, 0, 3, inkSharpPreset, '#111111', {
+      maskMode: 'wash-scratch',
+    });
+    expect(canvasData).toEqual(rgbaDst);
+
+    const tapPreset = {
+      ...inkSharpPreset,
+      velocityNormPxPerMs: 30,
+      stroke: { ...inkSharpPreset.stroke, rotationMode: 'fixed' as const },
+    };
+    for (const [size, aspect] of [[1, 0.25], [1.25, 0.85]]) {
+      const tap = makeDabBuffer([
+        { x: 8.5, y: 8.5, size, opacity: 1, flow: 1, angle: Math.PI / 4, hardness: 0.5, aspect, sharpness: 1.22 },
+      ]);
+      canvasData.fill(0);
+      renderDabsToCanvas2D(ctx, tap, 0, 1, tapPreset, '#111111', { maskMode: 'wash-scratch' });
+      expect(pixelAt(canvasData, w, 8, 8)[3]).toBe(255);
+    }
+  });
+
+  it('respects sub-0.5px procedural dab height for Krita procedural presets while preserving 0.5px floor for legacy bitmap brushes', () => {
+    const w = 16;
+    const h = 16;
+    const thinPreset = makePreset({
+      size: { default: 1, min: 1, max: 100 },
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        fadeX: 0.5,
+        fadeY: 0.5,
+        aspect: 0.25,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      paint: { mode: 'build-up', op: 'normal', opacity: 1, flow: 1 },
+    });
+    // Centered at (8.5, 8.3): pixel (8, 8) center is (8.5, 8.5), dy = 0.2.
+    // With exact height = 1 * 0.25 = 0.25 (halfH = 0.125), |dy| = 0.2 > 0.125 -> outside ellipse -> alpha = 0.
+    // If height were wrongly clamped to 0.5 (halfH = 0.25), dy = 0.2 < 0.25 would be painted!
+    const dst = new Uint8ClampedArray(w * h * 4);
+    const dabs = makeDabBuffer([{ x: 8.5, y: 8.3, size: 1.0, opacity: 1, flow: 1, hardness: 0.5, aspect: 0.25 }]);
+    renderDabsToRgba(dst, w, h, dabs, 0, 1, thinPreset, '#000000');
+    expect(pixelAt(dst, w, 8, 8)[3]).toBe(0);
+
+    // Legacy thin bitmap brush (20x1 tip, size=4, aspect=0.05 -> nominal height 0.2px, legacy 0.5px floor reaches y=8.5)
+    const thinBitmapPreset = makePreset({
+      size: { default: 4, min: 1, max: 300 },
+      tip: {
+        kind: 'bitmap',
+        assetHash: '0'.repeat(64),
+        colorMode: 'alpha',
+        aspect: 0.05,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      paint: { mode: 'build-up', op: 'normal', opacity: 1, flow: 1, blendOp: 'copy' },
+      stroke: { spacing: 0.25, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+    });
+    const bmpStroke = new StrokeInterpolator(thinBitmapPreset, { seed: 1 });
+    bmpStroke.pushBatch([
+      { x: 3.5, y: 8.3, timeStamp: 0 },
+      { x: 12.5, y: 8.3, timeStamp: 100 },
+    ]);
+    const bmpDst = new Uint8ClampedArray(w * h * 4);
+    renderDabsToRgba(bmpDst, w, h, bmpStroke.dabs(), 0, bmpStroke.count, thinBitmapPreset, '#111111', {
+      width: 20,
+      height: 1,
+      rgba: new Uint8ClampedArray(20 * 4).fill(255),
+    });
+    let painted = 0;
+    for (let i = 3; i < bmpDst.length; i += 4) {
+      if (bmpDst[i] > 0) painted++;
+    }
+    expect(painted).toBe(14);
+  });
+
+  it('uses cached stamping for fixed-angle Sharpness brushes and keeps bitmap edges hard', () => {
+    const origOffscreen = (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+    let allocatedStamps = 0;
+    let maxStampSide = 0;
+    class CountingStampCanvas {
+      width: number;
+      height: number;
+      lastImageData: Uint8ClampedArray | null = null;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+        allocatedStamps++;
+        maxStampSide = Math.max(maxStampSide, w, h);
+      }
+      getContext() {
+        return {
+          createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+          putImageData: (img: ImageData) => {
+            this.lastImageData = img.data;
+          },
+        };
+      }
+    }
+    (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = CountingStampCanvas;
+    clearDabStampCache();
+
+    try {
+      const roundSharp = makePreset({
+        size: { default: 300, min: 1, max: 300 },
+        velocityNormPxPerMs: 30,
+        tip: {
+          kind: 'procedural',
+          shape: 'circle',
+          hardness: 0.5,
+          falloff: 'default',
+          aspect: 1,
+          angleDeg: 0,
+          anchor: [0.5, 0.5],
+          antiAlias: false,
+        },
+        paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 0.6 },
+        stroke: { spacing: 0.1, autoSpacing: { enabled: true, coeff: 0.05 }, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+        sharpness: { threshold: 0.22, softness: 35, alignOutline: false },
+      });
+      const roundInterp = new StrokeInterpolator(roundSharp, { seed: 1 });
+      roundInterp.pushBatch([
+        { x: 200, y: 160, timeStamp: 0 },
+        { x: 1200, y: 160, timeStamp: 1000 },
+      ]);
+      expect(roundInterp.count).toBe(1155);
+
+      let drawCalls = 0;
+      let rotateCalls = 0;
+      let lastDrawWidth = 0;
+      let cachedDrawsBeforeRead: number | undefined;
+      const fastCtx: DabCanvasTarget = {
+        canvas: { width: 1500, height: 320 },
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {
+          rotateCalls++;
+        },
+        scale() {},
+        drawImage(_image, _x, _y, width) {
+          drawCalls++;
+          lastDrawWidth = width;
+        },
+        getImageData() {
+          throw new Error('getImageData must not be called for cached unrotated/fixed sharp stamps');
+        },
+        putImageData() {
+          throw new Error('putImageData must not be called for cached unrotated/fixed sharp stamps');
+        },
+      };
+
+      renderDabsToCanvas2D(fastCtx, roundInterp.dabs(), 0, roundInterp.count, roundSharp, '#111111', {
+        maskMode: 'wash-scratch',
+      });
+      expect(allocatedStamps).toBe(1);
+      expect(drawCalls).toBe(roundInterp.count);
+      expect(rotateCalls).toBe(0);
+
+      // Fixed-angle (30 deg) elliptical Sharpness brush also builds one pre-rotated cached stamp
+      allocatedStamps = 0;
+      drawCalls = 0;
+      rotateCalls = 0;
+      const angledEllipticalSharp = makePreset({
+        size: { default: 300, min: 1, max: 300 },
+        velocityNormPxPerMs: 30,
+        tip: {
+          kind: 'procedural',
+          shape: 'ellipse',
+          hardness: 0.5,
+          falloff: 'default',
+          aspect: 0.35,
+          angleDeg: 30,
+          anchor: [0.5, 0.5],
+          antiAlias: false,
+        },
+        paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 0.6 },
+        stroke: { spacing: 0.1, autoSpacing: { enabled: true, coeff: 0.05 }, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+        sharpness: { threshold: 0.22, softness: 35, alignOutline: false },
+      });
+      const angledInterp = new StrokeInterpolator(angledEllipticalSharp, { seed: 2 });
+      angledInterp.pushBatch([
+        { x: 200, y: 160, timeStamp: 0 },
+        { x: 1200, y: 160, timeStamp: 1000 },
+      ]);
+      renderDabsToCanvas2D(fastCtx, angledInterp.dabs(), 0, angledInterp.count, angledEllipticalSharp, '#111111', {
+        maskMode: 'wash-scratch',
+      });
+      expect(allocatedStamps).toBe(1);
+      expect(drawCalls).toBe(angledInterp.count);
+      expect(rotateCalls).toBe(0);
+
+      const normalDrawWidth = lastDrawWidth;
+      allocatedStamps = 0;
+      maxStampSide = 0;
+      drawCalls = 0;
+      renderDabsToCanvas2D(fastCtx, angledInterp.dabs(), 0, angledInterp.count, angledEllipticalSharp, '#111111', {
+        maskMode: 'wash-scratch',
+        scale: 2,
+      });
+      expect(allocatedStamps).toBe(1);
+      expect(drawCalls).toBe(angledInterp.count);
+      expect(maxStampSide).toBeLessThanOrEqual(512);
+      expect(Math.abs(lastDrawWidth - 2 * normalDrawWidth)).toBeLessThanOrEqual(1);
+
+      const tail = makeDabBuffer([
+        { x: 400.25, y: 100.25, size: 0.5, opacity: 1, flow: 1, angle: Math.PI / 6, aspect: 0.35, sharpness: 1.22 },
+      ]);
+      const tapered = new Float32Array((angledInterp.count + 1) * DAB_STRIDE);
+      tapered.set(angledInterp.dabs());
+      tapered.set(tail, angledInterp.count * DAB_STRIDE);
+      drawCalls = 0;
+      let tailAlpha = 0;
+      renderDabsToCanvas2D({
+        ...fastCtx,
+        getImageData(_x, _y, width, height) {
+          cachedDrawsBeforeRead = drawCalls;
+          expect(width).toBeLessThan(10);
+          expect(height).toBeLessThan(10);
+          return { width, height, data: new Uint8ClampedArray(width * height * 4) } as ImageData;
+        },
+        putImageData(img, x, y) {
+          tailAlpha = pixelAt(img.data, img.width, 800 - x, 200 - y)[3];
+        },
+      }, tapered, 0, angledInterp.count + 1, angledEllipticalSharp, '#111111', {
+        maskMode: 'wash-scratch',
+        scale: 2,
+      });
+      expect(cachedDrawsBeforeRead).toBe(angledInterp.count);
+      expect(tailAlpha).toBe(255);
+
+      const stampPixels = (size: number, threshold = 0.22, softness = 35): Uint8ClampedArray | null => {
+        const dab = makeDabBuffer([
+          { x: 32, y: 32, size, opacity: 1, flow: 1, angle: 24 * Math.PI / 180, aspect: 0.6, sharpness: 1 + threshold },
+        ]);
+        const preset = {
+          ...angledEllipticalSharp,
+          sharpness: { threshold, softness, alignOutline: false },
+        };
+        let pixels: Uint8ClampedArray | null = null;
+        renderDabsToCanvas2D({
+          ...fastCtx,
+          drawImage(image) {
+            pixels = (image as unknown as CountingStampCanvas).lastImageData;
+          },
+        }, dab, 0, 1, preset, '#111111');
+        return pixels;
+      };
+      stampPixels(48.51);
+      const warmPixels = stampPixels(49.14);
+      clearDabStampCache();
+      const coldPixels = stampPixels(49.14);
+      expect(coldPixels).toBeInstanceOf(Uint8ClampedArray);
+      expect(warmPixels).toEqual(coldPixels);
+      expect(stampPixels(20, 0, 0)?.some((value, index) => index % 4 === 3 && value > 0)).toBe(false);
+      expect(stampPixels(20, 0.001, 0)?.some((value, index) => index % 4 === 3 && value === 255)).toBe(true);
+
+      const bitmapPreset = makePreset({
+        tip: {
+          kind: 'bitmap', assetHash: '0'.repeat(64), colorMode: 'alpha', aspect: 0.5,
+          angleDeg: 30, anchor: [0.5, 0.5], antiAlias: true,
+        },
+        sharpness: { threshold: 0.8, softness: 0, alignOutline: false },
+      });
+      const bitmapDab = makeDabBuffer([
+        { x: 8.5, y: 8.5, size: 8, opacity: 1, flow: 1, angle: Math.PI / 6 },
+      ]);
+      let bitmapAlpha: number[] = [];
+      renderDabsToCanvas2D({
+        ...fastCtx,
+        imageSmoothingEnabled: true,
+        drawImage(image) {
+          expect(this.imageSmoothingEnabled).toBe(false);
+          const mask = (image as unknown as CountingStampCanvas).lastImageData!;
+          bitmapAlpha = [mask[3], mask[7]];
+        },
+      }, bitmapDab, 0, 1, bitmapPreset, '#111111', {
+        tipPixels: { width: 2, height: 1, rgba: new Uint8ClampedArray([0, 0, 0, 255, 0, 0, 0, 0]) },
+      });
+      expect(bitmapAlpha).toEqual([255, 0]);
+
+      const pressurePreset: RasterBrushPresetBodyV1 = {
+        ...angledEllipticalSharp,
+        dynamics: { size: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0], [1, 1]] }] } },
+      };
+      const pressureStroke = new StrokeInterpolator(pressurePreset, { seed: 3 });
+      pressureStroke.pushBatch([
+        { x: 200, y: 160, timeStamp: 0, pressure: 0.98, pointerType: 'pen' },
+        { x: 700, y: 160, timeStamp: 500, pressure: 1, pointerType: 'pen' },
+      ]);
+      clearDabStampCache();
+      allocatedStamps = 0;
+      const pressureOptions = {
+        maskMode: 'wash-scratch',
+        scale: 2,
+      } as const;
+      renderDabsToCanvas2D(fastCtx, pressureStroke.dabs(), 0, pressureStroke.count, pressurePreset, '#111111', pressureOptions);
+      expect(pressureStroke.count).toBeGreaterThan(500);
+      expect(allocatedStamps).toBeLessThan(32);
+      allocatedStamps = 0;
+      renderDabsToCanvas2D(fastCtx, pressureStroke.dabs(), 0, pressureStroke.count, pressurePreset, '#111111', pressureOptions);
+      expect(allocatedStamps).toBe(0);
+    } finally {
+      clearDabStampCache();
+      (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = origOffscreen;
+    }
   });
 });

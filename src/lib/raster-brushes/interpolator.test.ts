@@ -781,4 +781,298 @@ describe('StrokeInterpolator', () => {
     expect(interp.count).toBe(1);
     expect(interp.maskingCount).toBe(3);
   });
+
+  it('enforces 0.5px Krita minimum spacing and per-axis anisotropic autoSpacing clamping without breaking native 0.25px', () => {
+    // Ink_Pen_Texturized-like Krita preset: diameter=20, aspect=0.35, autoSpacingCoeff=0.05
+    // At size=20: sx = 0.05 * sqrt(20) = 0.2236 < 0.5, sy = 0.05 * sqrt(7) = 0.1323 < 0.5 -> clamped to 0.5px
+    const kritaAuto = basePreset({
+      size: { default: 20, min: 1, max: 300 },
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        aspect: 0.35,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      stroke: {
+        spacing: 0.1,
+        autoSpacing: { enabled: true, coeff: 0.05, isotropic: false },
+        scatterRadius: 0,
+        rotationMode: 'fixed',
+        rotationJitterDeg: 0,
+        stabilizer: 'none',
+      },
+    });
+    const interp = new StrokeInterpolator(kritaAuto, { size: 20, seed: 1 });
+    interp.pushBatch([
+      { x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' },
+      { x: 10, y: 0, timeStamp: 100, pointerType: 'mouse' },
+    ]);
+    // Over 10px at 0.5px step: 0, 0.5, 1.0, ..., 10.0 -> 21 dabs (not 41 at 0.25px)
+    expect(interp.count).toBe(21);
+    expect(interp.dabs()[1 * DAB_STRIDE + 0]).toBeCloseTo(0.5, 4);
+
+    // Per-axis clamping check: sx = 0.05 * sqrt(256) = 0.8 (> 0.5), sy = 0.05 * sqrt(16) = 0.2 (< 0.5 -> clamped to 0.5)
+    // Moving at 45 deg (rel = PI/4): step = 1 / hypot(cos(45)/0.8, sin(45)/0.5)
+    const aniso45 = basePreset({
+      size: { default: 256, min: 1, max: 300 },
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        aspect: 16 / 256,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      stroke: {
+        spacing: 0.1,
+        autoSpacing: { enabled: true, coeff: 0.05, isotropic: false },
+        scatterRadius: 0,
+        rotationMode: 'fixed',
+        rotationJitterDeg: 0,
+        stabilizer: 'none',
+      },
+    });
+    const interp45 = new StrokeInterpolator(aniso45, { size: 256, seed: 2 });
+    interp45.pushBatch([
+      { x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' },
+      { x: 10, y: 10, timeStamp: 100, pointerType: 'mouse' },
+    ]);
+    const expectedStep = 1 / Math.hypot(Math.SQRT1_2 / 0.8, Math.SQRT1_2 / 0.5);
+    const dab1Dist = Math.hypot(interp45.dabs()[1 * DAB_STRIDE + 0], interp45.dabs()[1 * DAB_STRIDE + 1]);
+    const dab2Dist = Math.hypot(interp45.dabs()[2 * DAB_STRIDE + 0], interp45.dabs()[2 * DAB_STRIDE + 1]);
+    expect(dab2Dist - dab1Dist).toBeCloseTo(expectedStep, 3);
+  });
+
+  it('defaults inactive pressure to 1.0 for Krita presets (mouse, disabled pen pressure, indeterminate touch rebuild) while preserving native skip', () => {
+    const kritaPressurePreset = basePreset({
+      size: { default: 20, min: 1, max: 300 },
+      curveInterpolation: 'cubic',
+      strengthMode: 'scale',
+      velocityNormPxPerMs: 30,
+      dynamics: {
+        size: {
+          combine: 'multiply',
+          strength: 0.9,
+          bindings: [
+            {
+              sensor: 'pressure',
+              curve: [[0, 0.331658], [0.576744, 0.557789], [0.739535, 1], [1, 0.236181]],
+            },
+          ],
+        },
+      },
+    });
+
+    // 1. Mouse input (no pressure): Krita PRESSURE_DEFAULT = 1.0 -> 20 * 0.9 * 0.236181 ≈ 4.251258
+    const mouseInterp = new StrokeInterpolator(kritaPressurePreset, { size: 20, seed: 1 });
+    mouseInterp.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    expect(mouseInterp.dabs()[DAB_SIZE]).toBeCloseTo(20 * 0.9 * 0.236181, 3);
+
+    // 2. Pen with pressureEnabled: false: Krita PRESSURE_DEFAULT = 1.0 -> ~4.251
+    const disabledPenInterp = new StrokeInterpolator(kritaPressurePreset, { size: 20, seed: 1, pressureEnabled: false });
+    disabledPenInterp.push({ x: 0, y: 0, pressure: 0.739535, timeStamp: 0, pointerType: 'pen' });
+    expect(disabledPenInterp.dabs()[DAB_SIZE]).toBeCloseTo(20 * 0.9 * 0.236181, 3);
+
+    // 3. Pen with pressureEnabled: true and pressure=0.739535 -> 20 * 0.9 * 1.0 = 18
+    const activePenInterp = new StrokeInterpolator(kritaPressurePreset, { size: 20, seed: 1, pressureEnabled: true });
+    activePenInterp.push({ x: 0, y: 0, pressure: 0.739535, timeStamp: 0, pointerType: 'pen' });
+    expect(activePenInterp.dabs()[DAB_SIZE]).toBeCloseTo(18, 3);
+
+    // 4. Indeterminate touch starting at 0.5 (inactive -> 1.0 -> ~4.251) then real pressure 0.739535 triggers causal rebuild
+    const touchInterp = new StrokeInterpolator(kritaPressurePreset, { size: 20, seed: 2, pressureEnabled: true });
+    const r0 = touchInterp.push({ x: 0, y: 0, pressure: 0.5, timeStamp: 0, pointerType: 'touch' });
+    expect(r0.rebuilt).toBe(false);
+    expect(touchInterp.dabs()[DAB_SIZE]).toBeCloseTo(20 * 0.9 * 0.236181, 3);
+    const r1 = touchInterp.push({ x: 5, y: 0, pressure: 0.739535, timeStamp: 16, pointerType: 'touch' });
+    expect(r1.rebuilt).toBe(true);
+    touchInterp.push({ x: 20, y: 0, pressure: 0.739535, timeStamp: 32, pointerType: 'touch' });
+    // After rebuild from sample 0, dab 0 uses pressure=0.5 (cubic curve at 0.5 ≈ 0.359 -> size ~6.46px, NOT 4.25px)
+    const expectedP05 = 20 * 0.9 * evaluateCurve(
+      [[0, 0.331658], [0.576744, 0.557789], [0.739535, 1], [1, 0.236181]],
+      0.5,
+      'cubic',
+    );
+    expect(touchInterp.dabs()[DAB_SIZE]).toBeCloseTo(expectedP05, 3);
+    expect(touchInterp.dabs()[(touchInterp.count - 1) * DAB_STRIDE + DAB_SIZE]).toBeCloseTo(18, 2);
+  });
+
+  it('computes Krita speed in view pixels (viewScale), skips speed update <= 5 view px, and preserves sub-ms dt without zero-dt poisoning', () => {
+    const speedPreset = basePreset({
+      size: { default: 20, min: 1, max: 300 },
+      curveInterpolation: 'cubic',
+      strengthMode: 'scale',
+      velocityNormPxPerMs: 30,
+      stroke: { spacing: 0.5, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+      dynamics: {
+        size: {
+          combine: 'multiply',
+          strength: 0.9,
+          bindings: [
+            { sensor: 'velocity', curve: [[0, 1], [0.102174, 0.0150754]] },
+          ],
+        },
+      },
+    });
+
+    // 1. viewScale parity: moving 4 logical px / 10ms at viewScale=4 (16 view px / 10ms)
+    // produces identical velocity-driven dab sizes to moving 16 logical px / 10ms at viewScale=1
+    const at1x = new StrokeInterpolator(speedPreset, { size: 20, seed: 1, viewScale: 1 });
+    const at4x = new StrokeInterpolator(speedPreset, { size: 20, seed: 1, viewScale: 4 });
+    for (let i = 0; i <= 8; i++) {
+      at1x.push({ x: i * 16, y: 0, timeStamp: i * 10, pointerType: 'mouse' });
+      at4x.push({ x: i * 4, y: 0, timeStamp: i * 10, pointerType: 'mouse' });
+    }
+    const lastSize1x = at1x.dabs()[(at1x.count - 1) * DAB_STRIDE + DAB_SIZE];
+    const lastSize4x = at4x.dabs()[(at4x.count - 1) * DAB_STRIDE + DAB_SIZE];
+    expect(lastSize4x).toBeCloseTo(lastSize1x, 3);
+    expect(lastSize4x).toBeLessThan(12); // zoomed-in 4x still tapers by screen speed
+
+    // 2. Short stroke <= 5 view px keeps speed = 0 (matching KisSpeedSmoother MIN_TRACKING_DISTANCE = 5)
+    const shortPreset = {
+      ...speedPreset,
+      stroke: { ...speedPreset.stroke, spacing: 0.05 },
+    };
+    const shortInterp = new StrokeInterpolator(shortPreset, { size: 20, seed: 1, viewScale: 1 });
+    shortInterp.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    shortInterp.push({ x: 4, y: 0, timeStamp: 1, pointerType: 'mouse' });
+    // Even though 4px / 1ms = 4 px/ms if unfiltered, totalDistance=4 <= 5 -> speed stays 0 -> size stays 20*0.9*1 = 18
+    expect(shortInterp.count).toBeGreaterThan(2);
+    expect(shortInterp.dabs()[(shortInterp.count - 1) * DAB_STRIDE + DAB_SIZE]).toBeCloseTo(18, 3);
+    // Once cumulative totalDistance > 5 view px, speed activates
+    shortInterp.push({ x: 8, y: 0, timeStamp: 2, pointerType: 'mouse' });
+    expect(shortInterp.dabs()[(shortInterp.count - 1) * DAB_STRIDE + DAB_SIZE]).toBeLessThan(10);
+
+    // 3. Sub-ms dt (e.g. 0.5ms coalesced tablet rate) is NOT clamped to 1ms, and zero-dt events don't poison avgDt
+    const subMs = new StrokeInterpolator(speedPreset, { size: 20, seed: 1, viewScale: 1 });
+    subMs.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    // Zero-dt coalesced event should not poison avgDt to 0 or produce NaN
+    subMs.push({ x: 2, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    expect(Number.isFinite(subMs.dabs()[(subMs.count - 1) * DAB_STRIDE + DAB_SIZE])).toBe(true);
+    // 2px per 0.5ms = 4 px/ms (if dt were clamped to 1ms, speed would be ~1-2 px/ms instead of >= 2 px/ms)
+    for (let i = 1; i <= 6; i++) {
+      subMs.push({ x: 2 + i * 2, y: 0, timeStamp: i * 0.5, pointerType: 'mouse' });
+    }
+    const subMsLastSize = subMs.dabs()[(subMs.count - 1) * DAB_STRIDE + DAB_SIZE];
+    // At ~3.5+ px/ms (> 3.06 px/ms saturation), size tapers near minimum
+    expect(subMsLastSize).toBeLessThan(1.0);
+
+    // 4. Repeated integer timestamps (coalesced zero-dt bursts) do not double-charge avgDt
+    for (const groupSize of [2, 3]) {
+      const steps = groupSize === 2 ? 40 : 60;
+      const fractional = new StrokeInterpolator(speedPreset, { size: 20, seed: 1, viewScale: 1 });
+      const repeated = new StrokeInterpolator(speedPreset, { size: 20, seed: 1, viewScale: 1 });
+      for (let i = 0; i <= steps; i++) {
+        fractional.push({ x: i, y: 0, timeStamp: i / groupSize, pointerType: 'mouse' });
+        repeated.push({ x: i, y: 0, timeStamp: Math.floor(i / groupSize), pointerType: 'mouse' });
+      }
+      const fracLastSize = fractional.dabs()[(fractional.count - 1) * DAB_STRIDE + DAB_SIZE];
+      const repLastSize = repeated.dabs()[(repeated.count - 1) * DAB_STRIDE + DAB_SIZE];
+      expect(repLastSize).toBeCloseTo(fracLastSize, 2);
+    }
+
+    // The first later timestamp closes the coalesced movement, even at the same position.
+    const densePreset = { ...speedPreset, stroke: { ...speedPreset.stroke, spacing: 0.01 } };
+    const stationary = new StrokeInterpolator(densePreset, { seed: 1 });
+    const timed = new StrokeInterpolator(densePreset, { seed: 1 });
+    stationary.pushBatch([
+      { x: 0, y: 0, timeStamp: 0 },
+      { x: 10, y: 0, timeStamp: 0 },
+      { x: 10, y: 0, timeStamp: 20 },
+      { x: 11, y: 0, timeStamp: 21 },
+    ]);
+    timed.pushBatch([
+      { x: 0, y: 0, timeStamp: 0 },
+      { x: 10, y: 0, timeStamp: 20 },
+      { x: 11, y: 0, timeStamp: 21 },
+    ]);
+    expect(stationary.dabs()[(stationary.count - 1) * DAB_STRIDE + DAB_SIZE]).toBeCloseTo(
+      timed.dabs()[(timed.count - 1) * DAB_STRIDE + DAB_SIZE],
+      3,
+    );
+  });
+
+  it('allows Krita dab sizes down to 0.01px (without 0.5px clamp) and skips dabs < 0.01px', () => {
+    const kritaTaper = basePreset({
+      size: { default: 20, min: 1, max: 300 },
+      curveInterpolation: 'cubic',
+      strengthMode: 'scale',
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        aspect: 0.35,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      stroke: {
+        spacing: 0.1,
+        autoSpacing: { enabled: true, coeff: 0.05, isotropic: false },
+        scatterRadius: 0,
+        rotationMode: 'fixed',
+        rotationJitterDeg: 0,
+        stabilizer: 'none',
+      },
+      dynamics: {
+        size: {
+          combine: 'multiply',
+          strength: 0.9,
+          bindings: [
+            { sensor: 'velocity', curve: [[0, 1], [0.102174, 0.0150754]] },
+          ],
+        },
+      },
+    });
+
+    // Fast flick (> 3.1 px/ms): rawSize = 20 * 0.9 * 0.0150754 ≈ 0.271357 (< 0.5px, height ≈ 0.095px >= 0.01px)
+    const fast = new StrokeInterpolator(kritaTaper, { size: 20, seed: 1 });
+    fast.pushBatch([
+      { x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' },
+      { x: 100, y: 0, timeStamp: 10, pointerType: 'mouse' },
+    ]);
+    const lastSize = fast.dabs()[(fast.count - 1) * DAB_STRIDE + DAB_SIZE];
+    expect(lastSize).toBeLessThan(0.5);
+    expect(lastSize).toBeCloseTo(20 * 0.9 * 0.0150754, 3);
+
+    // Too-small dab (rawSize * aspect < 0.01): skipped without emitting, still advances stroke
+    const micro = basePreset({
+      size: { default: 1, min: 1, max: 300 },
+      strengthMode: 'scale',
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'default',
+        aspect: 0.05,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+      },
+      dynamics: {
+        size: {
+          combine: 'multiply',
+          strength: 0.1,
+          bindings: [{ sensor: 'velocity', curve: [[0, 1], [1, 1]] }],
+        },
+      },
+    });
+    // rawSize = 1 * 0.1 = 0.1 -> rawSize * aspect = 0.005 < 0.01 -> skipped
+    const microInterp = new StrokeInterpolator(micro, { size: 1, seed: 1 });
+    microInterp.pushBatch([
+      { x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' },
+      { x: 5, y: 0, timeStamp: 10, pointerType: 'mouse' },
+    ]);
+    expect(microInterp.count).toBe(0);
+  });
 });

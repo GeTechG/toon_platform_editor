@@ -30,6 +30,42 @@ import {
   resolveTextureStrokeOffset,
 } from './texture';
 
+const LEGACY_MIN_DAB_HEIGHT_PX = 0.5;
+const SUBPIXEL_MIN_DAB_HEIGHT_PX = 0.01;
+const MAX_PROCEDURAL_STAMP_SIDE = 512;
+
+function minDabHeightPx(preset: Pick<RasterBrushPresetBodyV1, 'tip' | 'velocityNormPxPerMs'>): number {
+  return preset.velocityNormPxPerMs !== undefined && preset.tip.kind === 'procedural'
+    ? SUBPIXEL_MIN_DAB_HEIGHT_PX
+    : LEGACY_MIN_DAB_HEIGHT_PX;
+}
+
+function isNonZeroAngle(angle: number): boolean {
+  return Math.abs(Math.sin(angle)) > 1e-6 || Math.cos(angle) < 1 - 1e-6;
+}
+
+function rotatedStampSize(width: number, height: number, angle: number) {
+  const cos = Math.abs(Math.cos(angle));
+  const sin = Math.abs(Math.sin(angle));
+  return {
+    width: Math.ceil(width * cos + height * sin),
+    height: Math.ceil(width * sin + height * cos),
+  };
+}
+
+function isRotationallySymmetricTip(tip: RasterBrushPresetBodyV1['tip'], dabAspect: number): boolean {
+  if (tip.kind !== 'procedural') return false;
+  if (tip.shape !== 'circle' && tip.shape !== 'ellipse') return false;
+  if ((tip.spikes ?? 2) > 2) return false;
+  if (Math.abs(dabAspect - 1) > 1e-6) return false;
+  const fadeX = tip.fadeX ?? tip.hardness;
+  const fadeY = tip.fadeY ?? tip.hardness;
+  if (Math.abs(fadeX - fadeY) > 1e-6) return false;
+  if (Math.abs(tip.anchor[0] - 0.5) > 1e-6 || Math.abs(tip.anchor[1] - 0.5) > 1e-6) return false;
+  const hasMaskNoise = (tip.density !== undefined && tip.density < 1) || (tip.randomness !== undefined && tip.randomness > 0);
+  return !hasMaskNoise;
+}
+
 export interface DabTipPixels {
   readonly width: number;
   readonly height: number;
@@ -149,8 +185,19 @@ function clamp01(v: number): number {
 
 /** Krita KisSharpnessOption::applyThreshold piecewise cutoff. */
 export function applySharpnessThreshold(alpha01: number, threshold: number, softnessPct: number): number {
-  const tol = Math.floor(255 - clamp01(threshold) * 255);
-  const lowTol = Math.floor(((100 - Math.min(100, Math.max(0, softnessPct))) * tol) / 100);
+  const tol = sharpnessCutoff(threshold);
+  return applySharpnessCutoffs(alpha01, tol, sharpnessLowCutoff(tol, softnessPct));
+}
+
+function sharpnessCutoff(threshold: number): number {
+  return Math.floor(255 - clamp01(threshold) * 255);
+}
+
+function sharpnessLowCutoff(tol: number, softnessPct: number): number {
+  return Math.floor(((100 - Math.min(100, Math.max(0, softnessPct))) * tol) / 100);
+}
+
+function applySharpnessCutoffs(alpha01: number, tol: number, lowTol: number): number {
   const aU8 = Math.round(clamp01(alpha01) * 255);
   if (aU8 > tol) return 1;
   if (aU8 <= lowTol) return 0;
@@ -229,8 +276,8 @@ function sampleKritaMaskAlpha(
 
   const hfade = tip.fadeX ?? tip.hardness;
   const vfade = tip.fadeY ?? tip.hardness;
-  const xcoef = 2 / Math.max(0.5, width);
-  const ycoef = 2 / Math.max(0.5, height);
+  const xcoef = 2 / Math.max(1e-4, width);
+  const ycoef = 2 / Math.max(1e-4, height);
   const aa = tip.antiAlias;
 
   if (tip.shape === 'square') {
@@ -238,8 +285,8 @@ function sampleKritaMaskAlpha(
       const nxr = Math.abs(xr) * xcoef;
       const nyr = Math.abs(yr) * ycoef;
       if (nxr > 1 || nyr > 1) return 0;
-      const fxC = (hfade === 0 ? 1 : 2 / (hfade * Math.max(0.5, width))) / Math.max(0.01, softness);
-      const fyC = (vfade === 0 ? 1 : 2 / (vfade * Math.max(0.5, height))) / Math.max(0.01, softness);
+      const fxC = (hfade === 0 ? 1 : 2 / (hfade * Math.max(1e-4, width))) / Math.max(0.01, softness);
+      const fyC = (vfade === 0 ? 1 : 2 / (vfade * Math.max(1e-4, height))) / Math.max(0.01, softness);
       const ax = Math.abs(xr) + (aa ? 1 : 0);
       const ay = Math.abs(yr) + (aa ? 1 : 0);
       const fxr = ax * fxC;
@@ -255,8 +302,8 @@ function sampleKritaMaskAlpha(
       return clamp01(1 - val);
     }
 
-    const halfW = 0.5 * Math.max(0.5, width);
-    const halfH = 0.5 * Math.max(0.5, height);
+    const halfW = 0.5 * Math.max(1e-4, width);
+    const halfH = 0.5 * Math.max(1e-4, height);
     const ax = Math.abs(xr);
     const ay = Math.abs(yr);
     if (ax > halfW || ay > halfH) return 0;
@@ -304,8 +351,8 @@ function sampleKritaMaskAlpha(
     const n = (xr * xcoef) ** 2 + (yr * ycoef) ** 2;
     if (n > 1) return 0;
     const safeSoft = 1 / Math.max(0.01, softness);
-    const fx = (hfade <= 1e-6 ? 1 : 2 / (hfade * Math.max(0.5, width))) * safeSoft;
-    const fy = (vfade <= 1e-6 ? 1 : 2 / (vfade * Math.max(0.5, height))) * safeSoft;
+    const fx = (hfade <= 1e-6 ? 1 : 2 / (hfade * Math.max(1e-4, width))) * safeSoft;
+    const fy = (vfade <= 1e-6 ? 1 : 2 / (vfade * Math.max(1e-4, height))) * safeSoft;
     const ax = Math.abs(xr) + (aa ? 1 : 0);
     const ay = Math.abs(yr) + (aa ? 1 : 0);
     const nf = (ax * fx) ** 2 + (ay * fy) ** 2;
@@ -316,8 +363,8 @@ function sampleKritaMaskAlpha(
   }
 
   if (falloff === 'gauss') {
-    const halfW = 0.5 * Math.max(0.5, width);
-    const yRatioScale = width / Math.max(0.5, height);
+    const halfW = 0.5 * Math.max(1e-4, width);
+    const yRatioScale = width / Math.max(1e-4, height);
     const dist = Math.hypot(xr, yr * yRatioScale);
     if (dist > halfW) return 0;
     const fade = clamp01(1 - (hfade + vfade) * 0.5);
@@ -371,6 +418,7 @@ export interface DabRangeBoundsOptions {
   readonly offsetY?: number;
   readonly scale?: number;
   readonly margin?: number;
+  readonly minHeightPx?: number;
 }
 
 /**
@@ -387,9 +435,10 @@ export function dabFootprintBounds(
   anchorY: number,
   scale = 1,
   margin = 2,
+  minHeightPx = LEGACY_MIN_DAB_HEIGHT_PX,
 ): { left: number; top: number; right: number; bottom: number } {
   const w = size * scale;
-  const h = Math.max(0.5 * scale, w * aspect);
+  const h = Math.max(minHeightPx * scale, w * aspect);
   const lx0 = -w * anchorX;
   const lx1 = w * (1 - anchorX);
   const ly0 = -h * anchorY;
@@ -436,6 +485,7 @@ export function dabRangeBounds(
   const offsetY = options.offsetY ?? 0;
   const scale = options.scale ?? 1;
   const margin = options.margin ?? 2;
+  const minHeightPx = options.minHeightPx ?? LEGACY_MIN_DAB_HEIGHT_PX;
   const defaultAspect = tip?.spikes && tip.spikes > 2 ? 1 : (tip?.aspect ?? 1);
   const anchorX = tip ? tip.anchor[0] : 0.5;
   const anchorY = tip ? tip.anchor[1] : 0.5;
@@ -455,7 +505,7 @@ export function dabRangeBounds(
     const mirrorFlags = Math.round(dabs[o + DAB_MIRROR_FLAGS]);
     const effAnchorX = (mirrorFlags & 1) ? 1 - anchorX : anchorX;
     const effAnchorY = (mirrorFlags & 2) ? 1 - anchorY : anchorY;
-    const b = dabFootprintBounds(cx, cy, size, angle, dabAspect, effAnchorX, effAnchorY, scale, margin);
+    const b = dabFootprintBounds(cx, cy, size, angle, dabAspect, effAnchorX, effAnchorY, scale, margin, minHeightPx);
     if (b.left < left) left = b.left;
     if (b.top < top) top = b.top;
     if (b.right > right) right = b.right;
@@ -915,6 +965,7 @@ function stampDabsIntoRgba(
   const offsetY = transform?.offsetY ?? 0;
   const scale = transform?.scale ?? 1;
   const invScale = scale > 0 ? 1 / scale : 1;
+  const minHeight = minDabHeightPx(preset);
   const washOpScale = transform?.washOpacityScale ?? 1;
   let avgOpacity = transform?.initialAvgOpacity ?? -1;
 
@@ -967,13 +1018,13 @@ function stampDabsIntoRgba(
     if ((mode === 'wash-alpha-darken' ? (dabFlow <= 0 || dabOpacity <= 0) : alphaScale <= 0) || size <= 0) continue;
 
     const widthPx = size;
-    const heightPx = Math.max(0.5, size * aspect);
+    const heightPx = Math.max(minHeight * scale, size * aspect);
     const halfW = widthPx * 0.5;
     const halfH = heightPx * 0.5;
     const cos = Math.cos(-angle);
     const sin = Math.sin(-angle);
     const effectiveSpikes = tip.kind === 'procedural' && (tip.spikes ?? 2) > 2 ? 1 : aspect;
-    const footprint = dabFootprintBounds(cx, cy, size, angle, effectiveSpikes, effAnchorX, effAnchorY, 1, 1);
+    const footprint = dabFootprintBounds(cx, cy, size, angle, effectiveSpikes, effAnchorX, effAnchorY, 1, 1, minHeight * scale);
 
     const minX = Math.max(0, Math.floor(footprint.left));
     const maxX = Math.min(width - 1, Math.ceil(footprint.right));
@@ -1454,20 +1505,39 @@ function buildKritaProceduralStamp(
   noiseSeed: number,
   sharpThreshold?: number,
   sharpSoftness?: number,
+  angleRad = 0,
 ): HTMLCanvasElement | OffscreenCanvas {
-  const w = Math.max(1, Math.min(512, Math.round(targetW)));
-  const h = Math.max(1, Math.min(512, Math.round(targetH)));
+  const rotated = isNonZeroAngle(angleRad);
+  const roundedW = Math.max(1, Math.round(targetW));
+  const roundedH = Math.max(1, Math.round(targetH));
+  const angleKey = Math.round(angleRad * 1000);
+  const stampAngle = angleKey / 1000;
+  const rotatedSize = rotated ? rotatedStampSize(roundedW, roundedH, stampAngle) : null;
+  const fullW = rotatedSize?.width ?? roundedW;
+  const fullH = rotatedSize?.height ?? roundedH;
+  const stampScale = rotated ? Math.min(1, MAX_PROCEDURAL_STAMP_SIDE / Math.max(fullW, fullH)) : 1;
+  const cos = rotated ? Math.cos(-stampAngle) : 1;
+  const sin = rotated ? Math.sin(-stampAngle) : 0;
+  const w = Math.max(1, Math.min(MAX_PROCEDURAL_STAMP_SIDE, Math.round(fullW * stampScale)));
+  const h = Math.max(1, Math.min(MAX_PROCEDURAL_STAMP_SIDE, Math.round(fullH * stampScale)));
+  const sampleStepX = rotated ? fullW / w : 1;
+  const sampleStepY = rotated ? fullH / h : 1;
+  const sampleW = rotated ? roundedW : w;
+  const sampleH = rotated ? roundedH : h;
   const hasNoise = (tip.density !== undefined && tip.density < 1) || (tip.randomness !== undefined && tip.randomness > 0);
   const softKey = Math.round(clamp01(softness) * 100);
-  const sharpKey = sharpThreshold !== undefined
-    ? `:s${Math.round(clamp01(sharpThreshold) * 255)}:${Math.round(sharpSoftness ?? 0)}`
-    : '';
+  const tol = sharpThreshold === undefined ? undefined : sharpnessCutoff(sharpThreshold);
+  const lowTol = tol === undefined ? 0 : sharpnessLowCutoff(tol, sharpSoftness ?? 0);
+  const sharpKey = tol === undefined ? '' : `:s${tol}:${lowTol}`;
+  // Baked masks must sample the same quantized parameters used to identify them.
+  const maskSoftness = rotated ? softKey / 100 : softness;
   const softCurveKey = tip.softnessCurve
     ? `:sc${tip.softnessCurve.map((p) => p.join(',')).join(';')}`
     : '';
+  const rotKey = rotated ? `:r${roundedW}x${roundedH}:a${angleKey}` : '';
   const key = hasNoise
-    ? `krita:${tip.shape}:${tip.falloff ?? 'default'}:${w}x${h}:${softKey}:${softCurveKey}:${noiseSeed}:${eraseMask ? 'mask' : color}${sharpKey}`
-    : `krita:${tip.shape}:${tip.falloff ?? 'default'}:${w}x${h}:${softKey}:${softCurveKey}:${tip.fadeX ?? tip.hardness}:${tip.fadeY ?? tip.hardness}:${tip.spikes ?? 2}:${tip.antiAlias}:${eraseMask ? 'mask' : color}${sharpKey}`;
+    ? `krita:${tip.shape}:${tip.falloff ?? 'default'}:${w}x${h}:${softKey}:${softCurveKey}:${noiseSeed}:${eraseMask ? 'mask' : color}${sharpKey}${rotKey}`
+    : `krita:${tip.shape}:${tip.falloff ?? 'default'}:${w}x${h}:${softKey}:${softCurveKey}:${tip.fadeX ?? tip.hardness}:${tip.fadeY ?? tip.hardness}:${tip.spikes ?? 2}:${tip.antiAlias}:${eraseMask ? 'mask' : color}${sharpKey}${rotKey}`;
   const hit = stampCache.get(key);
   if (hit) {
     stampCache.delete(key);
@@ -1481,22 +1551,28 @@ function buildKritaProceduralStamp(
   const img = ctx.createImageData(w, h);
   const [r, g, b] = eraseMask ? [0, 0, 0] : parseHexColor(color);
   const data = img.data;
-  const supersample = tip.antiAlias && (w < 10 || h < 10) ? 3 : 1;
+  const supersample = tip.antiAlias && (sampleW < 10 || sampleH < 10) ? 3 : 1;
   const invSS = 1 / supersample;
   const stampNoiseOriginX = Math.round(w * 0.5);
   const stampNoiseOriginY = Math.round(h * 0.5);
 
   for (let y = 0; y < h; y++) {
-    const locY = y + 0.5 - h * 0.5;
+    const dy = (y + 0.5 - h * 0.5) * sampleStepY;
     for (let x = 0; x < w; x++) {
-      const locX = x + 0.5 - w * 0.5;
+      const dx = (x + 0.5 - w * 0.5) * sampleStepX;
       let a = 0;
       if (supersample === 1) {
-        a = sampleKritaMaskAlpha(locX, locY, w, h, tip, softness);
+        const locX = rotated ? dx * cos - dy * sin : dx;
+        const locY = rotated ? dx * sin + dy * cos : dy;
+        a = sampleKritaMaskAlpha(locX, locY, sampleW, sampleH, tip, maskSoftness);
       } else {
         for (let sy = 0; sy < supersample; sy++) {
           for (let sx = 0; sx < supersample; sx++) {
-            a += sampleKritaMaskAlpha(locX + (sx - 1) * invSS, locY + (sy - 1) * invSS, w, h, tip, softness);
+            const sdx = dx + (sx - 1) * invSS * sampleStepX;
+            const sdy = dy + (sy - 1) * invSS * sampleStepY;
+            const locX = rotated ? sdx * cos - sdy * sin : sdx;
+            const locY = rotated ? sdx * sin + sdy * cos : sdy;
+            a += sampleKritaMaskAlpha(locX, locY, sampleW, sampleH, tip, maskSoftness);
           }
         }
         a /= supersample * supersample;
@@ -1509,8 +1585,8 @@ function buildKritaProceduralStamp(
         const density = tip.density ?? 1;
         if (density < 1 && hashDabNoise01(noiseSeed, nxNoise, nyNoise, 1) > density) a = 0;
       }
-      if (sharpThreshold !== undefined) {
-        a = applySharpnessThreshold(a, sharpThreshold, sharpSoftness ?? 0);
+      if (tol !== undefined) {
+        a = applySharpnessCutoffs(a, tol, lowTol);
       }
       if (a <= 0) continue;
       const idx = (y * w + x) * 4;
@@ -1672,9 +1748,10 @@ function replayTileHistory(
   strokeSeed: number,
 ): void {
   const invScale = scale > 0 ? 1 / scale : 1;
+  const minHeightPx = minDabHeightPx(dabPreset);
   let runningAvg = -1;
   for (let i = 0; i < dabCount; i++) {
-    const bounds = dabRangeBounds(dabs, i, i + 1, dabPreset.tip, { offsetX, offsetY, scale, margin: 2 });
+    const bounds = dabRangeBounds(dabs, i, i + 1, dabPreset.tip, { offsetX, offsetY, scale, margin: 2, minHeightPx });
     if (
       bounds
       && bounds.x + bounds.width > tileX
@@ -1831,9 +1908,10 @@ function stampRangeIntoTiles(
 ): number {
   const { width: canvasW, height: canvasH, tileCols, offsetX, offsetY, scale, strokeSeed } = state;
   const invScale = scale > 0 ? 1 / scale : 1;
+  const minHeightPx = minDabHeightPx(dabPreset);
   let runningAvg = initialAvgOpacity;
   for (let i = rangeStart; i < rangeEnd; i++) {
-    const bounds = dabRangeBounds(dabs, i, i + 1, dabPreset.tip, { offsetX, offsetY, scale, margin: 2 });
+    const bounds = dabRangeBounds(dabs, i, i + 1, dabPreset.tip, { offsetX, offsetY, scale, margin: 2, minHeightPx });
     if (bounds) {
       const bx0 = Math.max(0, Math.floor(bounds.x));
       const by0 = Math.max(0, Math.floor(bounds.y));
@@ -2090,8 +2168,8 @@ function renderMaskedLiveIncremental(
   state.maskCount = maskingCount;
 
   const newDirty = unionRects(
-    dabRangeBounds(dabs, mainStart, toIndex, preset.tip, { offsetX, offsetY, scale, margin: 2 }),
-    dabRangeBounds(maskingDabs, maskStart, maskingCount, maskPreset.tip, { offsetX, offsetY, scale, margin: 2 }),
+    dabRangeBounds(dabs, mainStart, toIndex, preset.tip, { offsetX, offsetY, scale, margin: 2, minHeightPx: minDabHeightPx(preset) }),
+    dabRangeBounds(maskingDabs, maskStart, maskingCount, maskPreset.tip, { offsetX, offsetY, scale, margin: 2, minHeightPx: minDabHeightPx(maskPreset) }),
   );
   const dirty = prevDirty ? unionRects(prevDirty, newDirty) : newDirty;
   if (!dirty) return true;
@@ -2305,6 +2383,8 @@ export function renderDabsToCanvas2D(
     || preset.tip.contrast,
   );
   const needsPixelCopy = maskMode === 'none' && preset.paint.op !== 'erase' && preset.paint.blendOp === 'copy';
+  const needsFullPixelRange = needsPixelDynWash || needsPixelTex || needsPixelMasking || needsPixelColor || needsPixelTipAdj || needsPixelCopy;
+  const canReadPixels = !options.resolveStamp && typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function';
 
   if (
     needsPixelMasking
@@ -2321,23 +2401,25 @@ export function renderDabsToCanvas2D(
     return;
   }
 
-  if (
-    (needsPixelDynWash || needsPixelTex || needsPixelMasking || needsPixelColor || needsPixelTipAdj || needsPixelCopy)
-    && typeof ctx.getImageData === 'function'
-    && typeof ctx.putImageData === 'function'
-  ) {
+  if (canReadPixels && needsFullPixelRange) {
+    renderPixelRange(fromIndex, toIndex);
+    return;
+  }
+
+  function renderPixelRange(fromIndex: number, toIndex: number): void {
+    if (!ctx.getImageData || !ctx.putImageData) return;
     const strokeScratchFallback = needsPixelMasking && maskMode === 'stroke-scratch';
     const effFromIndex = strokeScratchFallback ? 0 : fromIndex;
     const effFromMaskIndex = strokeScratchFallback ? 0 : fromMaskingIndex;
     const dirty = unionRects(
-      dabRangeBounds(dabs, effFromIndex, toIndex, preset.tip, { offsetX, offsetY, scale, margin: 2 }),
+      dabRangeBounds(dabs, effFromIndex, toIndex, preset.tip, { offsetX, offsetY, scale, margin: 2, minHeightPx: minDabHeightPx(preset) }),
       needsPixelMasking && options.maskingDabs
         ? dabRangeBounds(
             options.maskingDabs,
             Math.min(effFromMaskIndex, maskingCount),
             maskingCount,
             (preset.maskingBrush!.preset as RasterBrushPresetBodyV1).tip,
-            { offsetX, offsetY, scale, margin: 2 },
+            { offsetX, offsetY, scale, margin: 2, minHeightPx: minDabHeightPx(preset.maskingBrush!.preset as RasterBrushPresetBodyV1) },
           )
         : null,
     );
@@ -2421,7 +2503,7 @@ export function renderDabsToCanvas2D(
     }
 
     const stampMode: 'build-up' | 'wash-accumulate' | 'wash-alpha-darken' =
-      maskMode === 'wash-scratch' || maskMode === 'stroke-scratch'
+      maskMode === 'wash-scratch' || (maskMode === 'stroke-scratch' && needsFullPixelRange)
         ? (needsPixelDynWash ? 'wash-alpha-darken' : 'wash-accumulate')
         : 'build-up';
 
@@ -2440,7 +2522,6 @@ export function renderDabsToCanvas2D(
       rectTransform,
     );
     ctx.putImageData(img, x0, y0);
-    return;
   }
 
   if (!hasPrimaryDelta) return;
@@ -2448,6 +2529,11 @@ export function renderDabsToCanvas2D(
   const tip = preset.tip;
   const baseAspect = tip.kind === 'pipe' ? (tip.aspect ?? 1) : tip.aspect;
   const [anchorX, anchorY] = tip.anchor;
+  const centeredAnchor = Math.abs(anchorX - 0.5) <= 1e-6 && Math.abs(anchorY - 0.5) <= 1e-6;
+  const minHeight = minDabHeightPx(preset) * scale;
+  const hasDynamicRotation = preset.stroke.rotationMode !== 'fixed' || preset.stroke.rotationJitterDeg > 0
+    || Boolean(preset.dynamics?.angle || preset.dynamics?.rotation);
+  const hasMaskNoise = tip.kind === 'procedural' && ((tip.density ?? 1) < 1 || (tip.randomness ?? 0) > 0);
   const erase = preset.paint.op === 'erase';
   const prevGco = ctx.globalCompositeOperation;
   const prevAlpha = ctx.globalAlpha;
@@ -2463,6 +2549,7 @@ export function renderDabsToCanvas2D(
     noiseSeed: number,
     sharpThreshold: number | undefined,
     sharpSoftness: number | undefined,
+    angleRad = 0,
   ): CanvasImageSource | null => {
     if (options.resolveStamp) return options.resolveStamp(pipeFrame);
     if (tip.kind === 'procedural') {
@@ -2477,6 +2564,7 @@ export function renderDabsToCanvas2D(
           noiseSeed,
           sharpThreshold,
           sharpSoftness,
+          angleRad,
         ) as unknown as CanvasImageSource;
       }
       return buildProceduralStamp(tip.shape, hardness, color, erase || maskMode === 'erase-mask') as unknown as CanvasImageSource;
@@ -2509,6 +2597,7 @@ export function renderDabsToCanvas2D(
       ctx.imageSmoothingEnabled = tip.antiAlias;
     }
 
+    let pixelRunStart = -1;
     for (let i = fromIndex; i < toIndex; i++) {
       const o = i * DAB_STRIDE;
       const x = (dabs[o + DAB_X] + offsetX) * scale;
@@ -2532,8 +2621,31 @@ export function renderDabsToCanvas2D(
       if (alpha <= 0 || size <= 0) continue;
 
       const w = size;
-      const h = (tip.kind === 'procedural' && (tip.spikes ?? 2) > 2) ? w : Math.max(0.5 * scale, size * aspect);
-      const stamp = getStamp(pipeFrame, hardness, w, h, softness, noiseSeed, sharpThreshold, sharpSoftness);
+      const h = (tip.kind === 'procedural' && (tip.spikes ?? 2) > 2) ? w : Math.max(minHeight, size * aspect);
+      const symmetric = isRotationallySymmetricTip(tip, aspect);
+      const rotatedProceduralSharpness = tip.kind === 'procedural' && sharpActive && isNonZeroAngle(angle) && !symmetric;
+      const bakeSharpRotation = rotatedProceduralSharpness && !options.resolveStamp
+        && mirrorFlags === 0 && centeredAnchor;
+      // Small rotated tips can fall between the sample centers of a cached stamp.
+      if (canReadPixels && rotatedProceduralSharpness && (!bakeSharpRotation || hasDynamicRotation || hasMaskNoise || Math.min(w, h) < 4)) {
+        if (pixelRunStart === -1) pixelRunStart = i;
+        continue;
+      }
+      if (pixelRunStart !== -1) {
+        renderPixelRange(pixelRunStart, i);
+        pixelRunStart = -1;
+      }
+      const stamp = getStamp(
+        pipeFrame,
+        hardness,
+        w,
+        h,
+        softness,
+        noiseSeed,
+        sharpThreshold,
+        sharpSoftness,
+        bakeSharpRotation ? angle : 0,
+      );
       if (!stamp) continue;
 
       if (hasSmoothingProp) {
@@ -2542,11 +2654,17 @@ export function renderDabsToCanvas2D(
       ctx.globalAlpha = Math.min(1, Math.max(0, alpha));
       ctx.save();
       ctx.translate(x, y);
-      if (angle !== 0) ctx.rotate(angle);
+      if (!bakeSharpRotation && angle !== 0 && !symmetric) ctx.rotate(angle);
       if (mirrorFlags !== 0) ctx.scale((mirrorFlags & 1) ? -1 : 1, (mirrorFlags & 2) ? -1 : 1);
-      ctx.drawImage(stamp, -w * anchorX, -h * anchorY, w, h);
+      if (bakeSharpRotation) {
+        const { width, height } = rotatedStampSize(w, h, angle);
+        ctx.drawImage(stamp, -width * 0.5, -height * 0.5, width, height);
+      } else {
+        ctx.drawImage(stamp, -w * anchorX, -h * anchorY, w, h);
+      }
       ctx.restore();
     }
+    if (pixelRunStart !== -1) renderPixelRange(pixelRunStart, toIndex);
   } finally {
     ctx.globalCompositeOperation = prevGco;
     ctx.globalAlpha = prevAlpha;

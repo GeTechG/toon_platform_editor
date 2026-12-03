@@ -434,7 +434,7 @@ export async function paintRasterDabs(
       scratch = typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(area.width, area.height)
         : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
-      const sctx = scratch.getContext('2d') as
+      const sctx = scratch.getContext('2d', { willReadFrequently: true }) as
         CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
       if (!sctx) throw new Error('Canvas is unavailable');
       renderDabsToCanvas2D(
