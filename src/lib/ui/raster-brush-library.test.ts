@@ -4,6 +4,7 @@ import { BUILTIN_PLUGIN } from '../plugins/builtins';
 import { PLUGIN_API } from '../plugins/contract';
 import { PluginRegistry } from '../plugins/registry';
 import { t } from '../i18n';
+import { setLanguageSource } from '../i18n-core';
 import { BASIC_RASTER_BRUSH_IDS, BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from '../raster-brushes/builtins';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { RasterTipResolver } from '../raster-brushes/tip-resolver';
@@ -34,6 +35,37 @@ function createFullRegistry() {
 }
 
 describe('raster-brush-library model', () => {
+  it('shows the starter brush names in the editor language', () => {
+    const { registry } = createFullRegistry();
+    const starterIds = ['dab-soft-round', 'dab-hard-round', 'dab-wash-marker'];
+    const starterLabels = () => buildRasterBrushForms(registry.list(), 'pencil')
+      .filter((form) => starterIds.includes(form.id))
+      .map((form) => form.label);
+
+    try {
+      setLanguageSource(() => 'ru');
+      expect(starterLabels()).toEqual(['Мягкая круглая кисть', 'Жёсткая круглая кисть', 'Полупрозрачный маркер']);
+      setLanguageSource(() => 'en');
+      expect(starterLabels()).toEqual(['Soft Round', 'Hard Round', 'Wash Marker']);
+    } finally {
+      setLanguageSource(() => undefined);
+    }
+  });
+
+  it('finds a starter brush by its Russian and English names in the Russian editor', () => {
+    const { registry } = createFullRegistry();
+    try {
+      setLanguageSource(() => 'ru');
+      const forms = buildRasterBrushForms(registry.list(), 'pencil');
+      for (const query of ['мягкая круглая', 'soft round']) {
+        const matches = filterRasterBrushForms(forms, { category: 'all', query, recentIds: [] });
+        expect(matches.map((form) => form.id)).toEqual(['dab-soft-round']);
+      }
+    } finally {
+      setLanguageSource(() => undefined);
+    }
+  });
+
   it('offers four additional basic paint brushes without installing a pack', () => {
     const { registry } = createFullRegistry();
     const forms = filterRasterBrushForms(buildRasterBrushForms(registry.list(), 'pencil'), {

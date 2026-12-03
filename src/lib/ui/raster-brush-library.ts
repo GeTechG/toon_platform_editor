@@ -39,12 +39,21 @@ const MAX_RECENT_BRUSHES = 8;
 const EXCLUDED_GEOMETRY_TOOLS = new Set(['feather', 'pixel']);
 const HIDDEN_DUPLICATE_DAB_IDS = new Set(['dab-soft-eraser']);
 const BASIC_BRUSH_LABELS = new Map<string, string>([
+  ['dab-soft-round', 'brush.basic_soft_round'],
+  ['dab-hard-round', 'brush.basic_hard_round'],
+  ['dab-wash-marker', 'brush.basic_wash_marker'],
+  ['dab-soft-eraser', 'brush.basic_soft_eraser'],
   [BASIC_RASTER_BRUSH_IDS.airbrush, 'brush.basic_airbrush'],
   [BASIC_RASTER_BRUSH_IDS.graphite, 'brush.basic_graphite'],
   [BASIC_RASTER_BRUSH_IDS.inkPen, 'brush.basic_ink_pen'],
   [BASIC_RASTER_BRUSH_IDS.chalk, 'brush.basic_chalk'],
   [BASIC_RASTER_BRUSH_IDS.blur, 'brush.basic_blur'],
 ]);
+
+export function getRasterBrushLabel(entry: RasterBrushEntry): string {
+  const labelKey = entry.hostOp === 'dab' && entry.builtin ? BASIC_BRUSH_LABELS.get(entry.id) : undefined;
+  return labelKey ? t(labelKey) : entry.label;
+}
 
 const CLASSIC_PAINT_TOOLS: Record<string, { labelKey: string; previewToolId: string }> = {
   pencil: { labelKey: 'brush_type.normal.label', previewToolId: 'pencil' },
@@ -90,10 +99,9 @@ export function buildRasterBrushForms(
     if (entry.hostOp === 'dab') {
       if (HIDDEN_DUPLICATE_DAB_IDS.has(entry.id)) continue;
       if (isEraser && entry.preset.paint.op === 'blur') continue;
-      const labelKey = entry.builtin ? BASIC_BRUSH_LABELS.get(entry.id) : undefined;
       forms.push({
         id: entry.id,
-        label: labelKey ? t(labelKey) : entry.label,
+        label: getRasterBrushLabel(entry),
         hostOp: 'dab',
         source: entry.source,
         builtin: entry.builtin,
@@ -232,6 +240,7 @@ export function filterRasterBrushForms(
     return forms.filter(
       (form) =>
         form.label.toLowerCase().includes(q)
+        || (form.hostOp === 'dab' && form.builtin && form.entry.label.toLowerCase().includes(q))
         || form.id.toLowerCase().includes(q)
         || form.tags.some((tag) => tag.toLowerCase().includes(q)),
     );

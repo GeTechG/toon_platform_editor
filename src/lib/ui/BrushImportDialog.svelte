@@ -11,6 +11,7 @@
   import Icon from './Icon.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { pickerAccept } from './file-accept';
+  import { getRasterBrushLabel } from './raster-brush-library';
   import { saveFile } from './save-file';
   import {
     BRUSH_IMPORT_ACCEPT,
@@ -988,7 +989,7 @@
                 />
                 <span class="row-info">
                   <span class="row-head">
-                    <span class="name">{entry.label}</span>
+                    <span class="name">{getRasterBrushLabel(entry)}</span>
                     <span class="badge badge-supported">
                       {entry.hostOp === 'dab' && entry.preset.paint.mode === 'wash'
                         ? t('brush.dab_mode_wash')

@@ -10,6 +10,7 @@
     buildRasterBrushCategories,
     buildRasterBrushForms,
     filterRasterBrushForms,
+    getRasterBrushLabel,
     loadRecentBrushIds,
     pushRecentBrushId,
     removeRecentBrushId,
@@ -541,7 +542,7 @@
     {:else}
       <figure class="live-dab" aria-label={t('brush.dab_live_sample')}>
         <div class="live-head">
-          <span class="live-name">{activeForm?.label ?? active.label}</span>
+          <span class="live-name">{activeForm?.label ?? getRasterBrushLabel(active)}</span>
           {#if editor.hasDabOverrides}
             <button
               class="reset-btn"
