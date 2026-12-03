@@ -1,4 +1,5 @@
 import type { Rect } from '../render/raster-paint';
+import { blurCanvasDabs, blurRgbaDabs } from './blur';
 import { rasterMemoryBudgets } from './memory-tier';
 import {
   DAB_ANGLE,
@@ -1299,8 +1300,8 @@ function renderWashStrokePass(
 
 /**
  * Pixel-exact software RGBA dab renderer implementing the canonical equations
- * for `build-up` (`dabOpacity`), `wash` (constant `paint.opacity` or dynamic `ALPHA_DARKEN`),
- * `normal` (`paint.blendOp` / `source-over`), and `erase` (`destination-out`).
+ * for `build-up`, `wash`, `normal` (`paint.blendOp` / `source-over`),
+ * `erase` (`destination-out`), and `blur` (local filtering of target pixels).
  */
 export function renderDabsToRgba(
   target: Uint8ClampedArray,
@@ -1315,6 +1316,10 @@ export function renderDabsToRgba(
   washOpacityOverride?: number,
   extra?: DabRenderExtraAssets,
 ): void {
+  if (preset.paint.op === 'blur') {
+    blurRgbaDabs(target, width, height, dabs, fromIndex, toIndex);
+    return;
+  }
   const fgRgb = parseHexColor(color);
   const erase = preset.paint.op === 'erase';
   const blendOp = erase ? 'destination-out' : preset.paint.blendOp;
@@ -2356,6 +2361,10 @@ export function renderDabsToCanvas2D(
   color: string,
   options: Canvas2DDabRenderOptions = {},
 ): void {
+  if (preset.paint.op === 'blur') {
+    blurCanvasDabs(ctx, dabs, fromIndex, toIndex, options);
+    return;
+  }
   const fromMaskingIndex = options.fromMaskingIndex ?? 0;
   const maskingCount = options.maskingCount ?? 0;
   const hasPrimaryDelta = toIndex > fromIndex;

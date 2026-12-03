@@ -1,5 +1,5 @@
 import { StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
-import { renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
+import { parseHexColor, renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import type { ResolvedExtraAssets } from '../raster-brushes/tip-resolver';
 
@@ -106,6 +106,7 @@ export function dabPreviewResolvedKey(
     id: preset.id,
     size: preset.size,
     paint: {
+      op: preset.paint.op === 'erase' ? 'normal' : preset.paint.op,
       mode: preset.paint.mode,
       opacity: preset.paint.opacity,
       flow: preset.paint.flow,
@@ -127,12 +128,12 @@ function normalizedPreviewDiameter(defaultSize: number, height: number): number 
   return Math.min(maxPx, Math.max(minPx, scaled));
 }
 
-function buildPreviewSamples(width: number, height: number): DabInputSample[] {
+function buildPreviewSamples(width: number, height: number, blur: boolean): DabInputSample[] {
   const samples: DabInputSample[] = [];
-  const startX = width * 0.08;
-  const spanX = width * 0.84;
+  const startX = width * (blur ? 0.37 : 0.08);
+  const spanX = width * (blur ? 0.55 : 0.84);
   const midY = height * 0.5;
-  const ampY = height * 0.22;
+  const ampY = blur ? 0 : height * 0.22;
   const steps = 32;
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
@@ -154,7 +155,7 @@ function buildPreviewSamples(width: number, height: number): DabInputSample[] {
 }
 
 /**
- * Renders a representative S-wave dab stroke into an RGBA buffer using the
+ * Renders a representative stroke into an RGBA buffer using the
  * real `StrokeInterpolator` and `renderDabsToRgba` engine. Erase-op presets
  * are previewed in `normal` op so they remain visible in the picker.
  */
@@ -170,7 +171,9 @@ export function renderDabStrokePreviewRgba(
     ? { ...preset, paint: { ...preset.paint, op: 'normal' } }
     : preset;
 
-  const previewSize = normalizedPreviewDiameter(previewPreset.size.default, height);
+  const blur = previewPreset.paint.op === 'blur';
+  const normalizedSize = normalizedPreviewDiameter(previewPreset.size.default, height);
+  const previewSize = blur ? normalizedSize * 2 : normalizedSize;
   const interpolator = new StrokeInterpolator(previewPreset, {
     size: previewSize,
     opacity: previewPreset.paint.opacity,
@@ -179,7 +182,7 @@ export function renderDabStrokePreviewRgba(
     pressureEnabled: true,
   });
 
-  const samples = buildPreviewSamples(width, height);
+  const samples = buildPreviewSamples(width, height, blur);
   for (const sample of samples) {
     interpolator.pushBatch([sample]);
     if (previewPreset.stroke.airbrush && sample.timeStamp !== undefined) {
@@ -189,6 +192,19 @@ export function renderDabStrokePreviewRgba(
   interpolator.finish();
 
   const rgba = new Uint8ClampedArray(width * height * 4);
+  if (blur) {
+    // Leave a sharp edge on the left so the softened part is easy to see.
+    const [r, g, b] = parseHexColor(color);
+    for (let y = Math.floor(height * 0.39); y < Math.ceil(height * 0.61); y++) {
+      for (let x = Math.floor(width * 0.08); x < Math.ceil(width * 0.92); x++) {
+        const i = (y * width + x) * 4;
+        rgba[i] = r;
+        rgba[i + 1] = g;
+        rgba[i + 2] = b;
+        rgba[i + 3] = 255;
+      }
+    }
+  }
   if (interpolator.count > 0) {
     renderDabsToRgba(
       rgba,

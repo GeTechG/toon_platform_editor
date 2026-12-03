@@ -1447,7 +1447,9 @@ export class EditorState {
     const entry = this.activeDabEntry;
     if (!entry) return null;
     const base = entry.preset;
-    const effectiveOp: 'erase' | 'normal' = this.tool === 'eraser' ? 'erase' : 'normal';
+    const effectiveOp: RasterBrushPresetBodyV1['paint']['op'] = this.tool === 'eraser'
+      ? 'erase'
+      : base.paint.op === 'blur' ? 'blur' : 'normal';
     const ov = this.dabOverrides[entry.id];
     if (!ov) {
       return base.paint.op === effectiveOp
@@ -1681,6 +1683,7 @@ export class EditorState {
     this.syncPluginsToRasterBrushes();
     const resolved = rasterBrushes.resolve(id, DEFAULT_RASTER_BRUSH_ID);
     if (!resolved) return;
+    if (resolved.hostOp === 'dab' && resolved.preset.paint.op === 'blur' && !this.activeLayerIsRaster) return;
     const useFormTool = this.activeLayerIsRaster && (this.tool === 'pencil' || this.tool === 'eraser');
     const plan = useFormTool
       ? planRasterBrushFormActivation(resolved, this.tool, isRasterTool)

@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test';
+import { FIXED_POINT_SCALE } from '../format/constants';
+import type { Canvas2DLike } from '../render/canvas2d';
+import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
 import {
   DAB_ANGLE,
   DAB_ASPECT,
@@ -38,6 +41,55 @@ import {
   resolveTextureStrokeOffset,
 } from './texture';
 import type { RasterBrushPresetBodyV1, RasterBrushTextureV1 } from './schema';
+
+it('blurs existing cel pixels locally without applying the selected paint color', () => {
+  const width = 24;
+  const height = 16;
+  const image = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width / 2; x++) image.set([240, 40, 0, 255], (y * width + x) * 4);
+  }
+  const pixel = (x: number, y: number) => [...image.slice((y * width + x) * 4, (y * width + x) * 4 + 4)];
+  const dabs = makeDabBuffer([{ x: 12, y: 8, size: 12, opacity: 1, flow: 1 }]);
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 1 } });
+
+  renderDabsToRgba(image, width, height, dabs, 0, 1, preset, '#0000ff');
+
+  expect(pixel(11, 8)).toEqual([240, 40, 0, 170]);
+  expect(pixel(12, 8)).toEqual([240, 40, 0, 85]);
+  expect(pixel(1, 8)).toEqual([240, 40, 0, 255]);
+  expect(pixel(12, 0)).toEqual([0, 0, 0, 0]);
+});
+
+it('keeps a 2px blur visible in live and queued previews at half resolution', () => {
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 0.85, flow: 0.75 } });
+  const dabs = makeDabBuffer([{ x: 2, y: 2, size: 2, opacity: 0.85, flow: 0.75, hardness: 0.25 }]);
+  const native = new Uint8ClampedArray(16 * 4);
+  for (let i = 3; i < native.length; i += 4) if ((i >> 2) % 4 < 2) native[i] = 255;
+  renderDabsToRgba(native, 4, 4, dabs, 0, 1, preset, '#f00');
+  const nativeAlpha = native[(1 * 4 + 2) * 4 + 3];
+  expect(nativeAlpha).toBeGreaterThan(0);
+
+  const input = { preset, dabs, count: 1, color: '#f00' };
+  const viewport = { scale: 0.5 / FIXED_POINT_SCALE, dpr: 1 };
+  const pixels = new Uint8ClampedArray(16);
+  const ctx = {
+    canvas: { width: 2, height: 2 },
+    setTransform() {},
+    getImageData: () => ({ width: 2, height: 2, data: pixels.slice() }),
+    putImageData: (img: ImageData) => { pixels.set(img.data); },
+  } as unknown as Canvas2DLike;
+  pixels[3] = pixels[11] = 255;
+  buildLiveDabIncremental(input, viewport).paintRange(ctx, 0, 1);
+  const liveAlpha = pixels[7];
+  expect(liveAlpha).toBeGreaterThan(0);
+  expect(liveAlpha).toBeLessThanOrEqual(nativeAlpha);
+
+  pixels.fill(0);
+  pixels[3] = pixels[11] = 255;
+  buildPendingLayerOps([{ kind: 'dab', id: 1, ...input }], viewport)[0].paint(ctx);
+  expect(pixels[7]).toBe(liveAlpha);
+});
 
 function makeDabBuffer(dabs: Array<{
   x: number;

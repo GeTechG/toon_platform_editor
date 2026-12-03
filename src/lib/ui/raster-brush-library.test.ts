@@ -4,8 +4,10 @@ import { BUILTIN_PLUGIN } from '../plugins/builtins';
 import { PLUGIN_API } from '../plugins/contract';
 import { PluginRegistry } from '../plugins/registry';
 import { t } from '../i18n';
-import { BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from '../raster-brushes/builtins';
+import { BASIC_RASTER_BRUSH_IDS, BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from '../raster-brushes/builtins';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import { RasterTipResolver } from '../raster-brushes/tip-resolver';
+import { isDabEntryCompatibleWithTool, planRasterBrushFormActivation, syncRasterBrushForToolChange } from '../raster-brushes/selection';
 import {
   buildRasterBrushCategories,
   buildRasterBrushForms,
@@ -32,6 +34,43 @@ function createFullRegistry() {
 }
 
 describe('raster-brush-library model', () => {
+  it('offers four additional basic paint brushes without installing a pack', () => {
+    const { registry } = createFullRegistry();
+    const forms = filterRasterBrushForms(buildRasterBrushForms(registry.list(), 'pencil'), {
+      category: 'basic', query: '', recentIds: [],
+    });
+    expect(forms.map((form) => form.id)).toEqual(expect.arrayContaining([
+      BASIC_RASTER_BRUSH_IDS.airbrush, BASIC_RASTER_BRUSH_IDS.graphite,
+      BASIC_RASTER_BRUSH_IDS.inkPen, BASIC_RASTER_BRUSH_IDS.chalk,
+    ]));
+  });
+
+  it('offers Blur with the paint brushes and keeps it out of the eraser forms', () => {
+    const { registry } = createFullRegistry();
+    const entries = registry.list();
+    const blur = buildRasterBrushForms(entries, 'pencil').find((form) => form.id === BASIC_RASTER_BRUSH_IDS.blur)!;
+    expect(blur.category).toBe('basic');
+    expect(buildRasterBrushForms(entries, 'eraser').some((form) => form.id === blur.id)).toBe(false);
+    expect(isDabEntryCompatibleWithTool(blur.entry, 'eraser')).toBe(false);
+    expect(planRasterBrushFormActivation(blur.entry, 'eraser', () => true)).toEqual({ ok: true, tool: 'pencil' });
+    const memory = { lastPaintId: blur.id, lastEraseId: 'geometry:eraser' };
+    const eraser = syncRasterBrushForToolChange('eraser', blur.id, 'normal', memory, registry, 'pencil');
+    expect(eraser).toBe('geometry:eraser');
+    expect(syncRasterBrushForToolChange('pencil', eraser, 'normal', memory, registry, 'eraser')).toBe(blur.id);
+  });
+
+  it('keeps an older imported dab-blur preset available under its saved selection', async () => {
+    const { registry } = createFullRegistry();
+    const legacy = makeCustomDab('dab-blur', 'My soft pencil');
+    const resolver = new RasterTipResolver({
+      loadPresets: async () => [{ id: legacy.id, source: 'import', preset: legacy, revision: 'legacy' }],
+    });
+    await resolver.hydrateRegistry(registry);
+    const forms = buildRasterBrushForms(registry.list(), 'pencil');
+    expect(forms.find((form) => form.id === resolveActiveFormId('dab-blur', forms))?.label).toBe('My soft pencil');
+    expect(forms.some((form) => form.category === 'basic' && form.label === t('brush.basic_blur'))).toBe(true);
+  });
+
   it('deduplicates paint/erase pairs and exposes unified brush forms for pencil and eraser', () => {
     const { registry } = createFullRegistry();
     const entries = registry.list();
@@ -132,13 +171,18 @@ describe('raster-brush-library model', () => {
 
     // Search ignores category and matches label, id, or tags case-insensitively
     expect(filterRasterBrushForms(forms, { category: 'classic', query: 'grain', recentIds: [] }).map((f) => f.id)).toEqual(['imp-charcoal']);
-    expect(filterRasterBrushForms(forms, { category: 'basic', query: 'chalk', recentIds: [] }).map((f) => f.id)).toEqual(['plugin:ext.ink/plugin-chalk']);
+    expect(filterRasterBrushForms(forms, { category: 'basic', query: 'chalk', recentIds: [] }).map((f) => f.id)).toEqual([BASIC_RASTER_BRUSH_IDS.chalk, 'plugin:ext.ink/plugin-chalk']);
 
     // Category filtering without query
     expect(filterRasterBrushForms(forms, { category: 'basic', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
       'dab-soft-round',
       'dab-hard-round',
       'dab-wash-marker',
+      BASIC_RASTER_BRUSH_IDS.blur,
+      BASIC_RASTER_BRUSH_IDS.airbrush,
+      BASIC_RASTER_BRUSH_IDS.graphite,
+      BASIC_RASTER_BRUSH_IDS.inkPen,
+      BASIC_RASTER_BRUSH_IDS.chalk,
     ]);
     expect(filterRasterBrushForms(forms, { category: 'custom', query: '', recentIds: [] }).map((f) => f.id)).toEqual([
       'user-sketch',

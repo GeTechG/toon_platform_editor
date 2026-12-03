@@ -5,10 +5,11 @@ import { rasterSheetSize } from '../format/studio-document';
 import type { RasterCel, ToolDescriptor, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
 import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operations';
+import { blurCanvasDabs, blurDabSampleBounds } from '../raster-brushes/blur';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
 import type { PinnedRasterStroke } from '../raster-brushes/pinning';
 import { dabStreamBounds, hasDynamicWashOpacity, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
-import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import type { DabPaintOp, RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
 import { encodeRasterPixels } from './raster-encode';
 
@@ -352,15 +353,15 @@ export function rasterDabArea(
   previous: RasterCel | undefined,
   dabs: Float32Array,
   count: number,
-  erase: boolean,
+  op: DabPaintOp,
   tip?: RasterBrushPresetBodyV1['tip'],
 ): Rect | null {
-  const area = dabStreamBounds(dabs, count, sheet, tip);
+  const area = op === 'blur' ? blurDabSampleBounds(sheet, dabs, count) : dabStreamBounds(dabs, count, sheet, tip);
   if (!area) return null;
-  if (erase) {
+  if (op !== 'normal') {
     if (!previous || previous.x + previous.width <= area.x || previous.y + previous.height <= area.y ||
         area.x + area.width <= previous.x || area.y + area.height <= previous.y) return null;
-    return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
+    if (op === 'erase') return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
   }
   if (previous) {
     const right = Math.max(area.x + area.width, previous.x + previous.width);
@@ -379,9 +380,10 @@ export async function paintRasterDabs(
   deviceMemory?: number,
   readAsset: (hash: string) => Promise<Blob | undefined> = readRasterAsset,
 ): Promise<RasterPaint> {
-  const erase = payload.preset.paint.op === 'erase';
+  const { op } = payload.preset.paint;
+  const erase = op === 'erase';
   const wash = payload.preset.paint.mode === 'wash';
-  const area = rasterDabArea(rasterSheetSize(doc), previous, payload.dabs, payload.count, erase, payload.preset.tip);
+  const area = rasterDabArea(rasterSheetSize(doc), previous, payload.dabs, payload.count, op, payload.preset.tip);
   if (!area) return { changed: false };
 
   const admitted = admitsWorkRect(area.width, area.height, deviceMemory);
@@ -408,7 +410,10 @@ export async function paintRasterDabs(
       }
     }
     const hasMasking = Boolean(payload.preset.maskingBrush && payload.maskingDabs && (payload.maskingCount ?? 0) > 0);
-    if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
+    if (op === 'blur') {
+      const changed = blurCanvasDabs(ctx, payload.dabs, 0, payload.count, { offsetX: -area.x, offsetY: -area.y });
+      if (!changed) return { changed: false };
+    } else if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
       renderDabsToCanvas2D(
         ctx as unknown as DabCanvasTarget,
         payload.dabs,

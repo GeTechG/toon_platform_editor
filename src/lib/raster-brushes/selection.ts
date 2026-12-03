@@ -105,7 +105,7 @@ export function syncRasterBrushForToolChange(
   if (tool === 'eraser') {
     if (prevTool !== 'pencil') {
       const alreadyErase = current !== undefined && (
-        (current.hostOp === 'dab' && (
+        (current.hostOp === 'dab' && current.preset.paint.op !== 'blur' && (
           current.id === memory.lastEraseId
           || (!leavingOtherTool && current.erase)
         ))
@@ -118,9 +118,9 @@ export function syncRasterBrushForToolChange(
       : brushType === 'old'
         ? 'geometry:oldschool-eraser'
         : 'geometry:eraser';
-    return registry.resolve(memory.lastEraseId, fallbackEraser)?.id
-      ?? registry.resolve(fallbackEraser, 'geometry:eraser')?.id
-      ?? 'geometry:eraser';
+    const remembered = registry.get(memory.lastEraseId);
+    if (remembered && !(remembered.hostOp === 'dab' && remembered.preset.paint.op === 'blur')) return remembered.id;
+    return registry.resolve(fallbackEraser, 'geometry:eraser')?.id ?? 'geometry:eraser';
   }
   if (tool === 'pencil') {
     if (prevTool !== 'eraser') {
@@ -237,7 +237,7 @@ export function planRasterBrushFormActivation(
   isEligibleRasterTool: (tool: string) => boolean,
 ): { ok: true; tool: Tool; brushType?: BrushType } | { ok: false } {
   if (entry.hostOp === 'dab') {
-    const tool: Tool = activeTool === 'eraser' ? 'eraser' : 'pencil';
+    const tool: Tool = activeTool === 'eraser' && entry.preset.paint.op !== 'blur' ? 'eraser' : 'pencil';
     return isEligibleRasterTool(tool) ? { ok: true, tool } : { ok: false };
   }
   return planRasterBrushActivation(entry, isEligibleRasterTool);
@@ -470,13 +470,12 @@ export function planHydratedRasterBrushActivation(params: {
 }
 
 /**
- * Every `dab` brush form can paint (`pencil`) or erase (`eraser`) on a raster
- * layer; non-brush tools (`bucket`, `pixel`, `feather`, etc.) never run dab strokes.
+ * Regular dab forms can paint or erase on a raster layer. Blur is a paint-side effect.
  */
 export function isDabEntryCompatibleWithTool(
   entry: RasterBrushEntry | null | undefined,
   tool: Tool,
 ): entry is DabRasterBrushEntry {
   if (!entry || entry.hostOp !== 'dab') return false;
-  return tool === 'pencil' || tool === 'eraser';
+  return tool === 'pencil' || (tool === 'eraser' && entry.preset.paint.op !== 'blur');
 }

@@ -22,7 +22,7 @@ export type PipeSelector = 'constant' | 'incremental' | 'random' | 'pressure' | 
 export type RotationMode = 'fixed' | 'follow' | 'random';
 export type StabilizerMode = 'none' | 'ema';
 export type DabPaintMode = 'build-up' | 'wash';
-export type DabPaintOp = 'normal' | 'erase';
+export type DabPaintOp = 'normal' | 'erase' | 'blur';
 export type BrushPaintBlendOp =
   | 'source-over'
   | 'destination-out'
@@ -327,7 +327,7 @@ const PIPE_SELECTORS = new Set<string>(['constant', 'incremental', 'random', 'pr
 const ROTATION_MODES = new Set<string>(['fixed', 'follow', 'random']);
 const STABILIZER_MODES = new Set<string>(['none', 'ema']);
 const PAINT_MODES = new Set<string>(['build-up', 'wash']);
-const PAINT_OPS = new Set<string>(['normal', 'erase']);
+const PAINT_OPS = new Set<string>(['normal', 'erase', 'blur']);
 const PAINT_BLEND_OPS = new Set<string>([
   'source-over', 'destination-out', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
   'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion',
@@ -906,7 +906,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
       issues.push({ path: 'paint.mode', message: 'paint.mode must be build-up or wash' });
     }
     if (typeof raw.paint.op !== 'string' || !PAINT_OPS.has(raw.paint.op)) {
-      issues.push({ path: 'paint.op', message: 'paint.op must be normal or erase' });
+      issues.push({ path: 'paint.op', message: 'paint.op must be normal, erase, or blur' });
     }
     if (!isFiniteInRange(raw.paint.opacity, 0.01, 1)) {
       issues.push({ path: 'paint.opacity', message: 'paint.opacity must be in [0.01, 1]' });
@@ -1086,6 +1086,24 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     issues.push({ path: 'strengthMode', message: 'strengthMode must be blend or scale' });
   }
   const velocityNormPxPerMs = validateOptionalNumInRange(raw.velocityNormPxPerMs, 'velocityNormPxPerMs', 0.1, 200, issues);
+
+  if (paint?.op === 'blur') {
+    if (paint.mode !== 'build-up' || paint.blendOp !== undefined) {
+      issues.push({ path: 'paint', message: 'blur requires build-up mode without a blend operation' });
+    }
+    if (tip?.kind !== 'procedural' || tip.shape !== 'circle' || tip.aspect !== 1
+      || tip.anchor[0] !== 0.5 || tip.anchor[1] !== 0.5 || (tip.spikes ?? 2) > 2
+      || (tip.falloff !== undefined && tip.falloff !== 'smoothstep')
+      || tip.fadeX !== undefined || tip.fadeY !== undefined || (tip.density ?? 1) !== 1 || (tip.randomness ?? 0) !== 0) {
+      issues.push({ path: 'tip', message: 'blur requires a centered round tip with smoothstep falloff' });
+    }
+    if (depth > 0 || sharpness || texture || maskingBrush) {
+      issues.push({ path: 'paint.op', message: 'blur does not support sharpness, texture, or masking' });
+    }
+    if (dynamics && Object.keys(dynamics).some((key) => !['size', 'opacity', 'flow', 'spacing', 'scatter', 'rate'].includes(key))) {
+      issues.push({ path: 'dynamics', message: 'blur supports size, opacity, flow, spacing, scatter, and rate dynamics' });
+    }
+  }
 
   if (issues.length > 0 || !size || !tip || !stroke || !paint) {
     return { ok: false, issues };
