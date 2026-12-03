@@ -8,7 +8,7 @@ import type { BrushImportStatus, ImportBrushItem, ImportFileError } from '../ras
  * standalone `.gbr` files are rejected by the worker). Always pass through
  * `pickerAccept(...)` so iOS WKFileUploadPanel does not grey out custom types.
  */
-export const BRUSH_IMPORT_ACCEPT = '.toonbrush,.kpp,.bundle,.abr,.png,.gbr';
+export const BRUSH_IMPORT_ACCEPT = '.toonbrush,.kpp,.bundle,.abr,.png,.gbr,.gih,.pat';
 
 const SUPPORTED_PICKER_EXTS = new Set(['.toonbrush', '.kpp', '.bundle', '.abr', '.png']);
 const STANDALONE_GIMP_EXTS = new Set(['.gbr', '.gih', '.vbr', '.gdyn']);
@@ -48,7 +48,7 @@ export function preflightSelectedBrushFiles<F extends FileMetaLike>(
 
   for (const file of files) {
     const ext = fileExtensionLower(file.name);
-    const allowedCompanion = hasKpp && ext === '.gbr';
+    const allowedCompanion = hasKpp && (ext === '.gbr' || ext === '.gih' || ext === '.pat');
 
     if (!SUPPORTED_PICKER_EXTS.has(ext) && !allowedCompanion) {
       if (STANDALONE_GIMP_EXTS.has(ext)) {

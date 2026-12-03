@@ -9,6 +9,7 @@ import {
   toggleImportSelection,
 } from './brush-import-ui';
 import { pickerAccept } from './file-accept';
+import { analyzeBrushImportFiles } from '../raster-brushes/import/worker-core';
 import type { ImportBrushItem } from '../raster-brushes/import/types';
 
 const makeItem = (key: string, status: ImportBrushItem['status']): ImportBrushItem => ({
@@ -53,6 +54,8 @@ describe('Brush import UI model & iOS pickerAccept (Seam 6, Task 3.1)', () => {
     expect(BRUSH_IMPORT_ACCEPT).toContain('.abr');
     expect(BRUSH_IMPORT_ACCEPT).toContain('.png');
     expect(BRUSH_IMPORT_ACCEPT).toContain('.gbr');
+    expect(BRUSH_IMPORT_ACCEPT).toContain('.gih');
+    expect(BRUSH_IMPORT_ACCEPT).toContain('.pat');
 
     const desktopNav = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', platform: 'Linux x86_64', maxTouchPoints: 0 };
     expect(pickerAccept(BRUSH_IMPORT_ACCEPT, desktopNav)).toBe(BRUSH_IMPORT_ACCEPT);
@@ -135,13 +138,25 @@ describe('Brush import UI model & iOS pickerAccept (Seam 6, Task 3.1)', () => {
     expect(soloGbr.accepted).toHaveLength(0);
     expect(soloGbr.errors[0]?.code).toBe('UNSUPPORTED_STANDALONE_FORMAT');
 
-    // Companion .gbr IS allowed when .kpp is also in the selection
+    // Companion .gbr, .gih, and .pat ARE allowed when .kpp is also in the selection (F7)
     const paired = preflightSelectedBrushFiles([
       { name: 'ink.kpp', size: 1024 },
       { name: 'tip.gbr', size: 1024 },
+      { name: 'pipe.gih', size: 1024 },
+      { name: 'paper.pat', size: 1024 },
     ]);
     expect(paired.errors).toHaveLength(0);
-    expect(paired.accepted).toHaveLength(2);
+    expect(paired.accepted).toHaveLength(4);
+
+    // Standalone .gih and .pat without .kpp remain rejected
+    const soloGih = preflightSelectedBrushFiles([{ name: 'pipe.gih', size: 1024 }]);
+    expect(soloGih.accepted).toHaveLength(0);
+    expect(soloGih.errors[0]?.code).toBe('UNSUPPORTED_STANDALONE_FORMAT');
+    const soloPat = preflightSelectedBrushFiles([{ name: 'paper.pat', size: 1024 }]);
+    expect(soloPat.accepted).toHaveLength(0);
+    expect(soloPat.errors[0]?.code).toBe('UNSUPPORTED_FILE_FORMAT');
+
+    // Aggregate batch > 64 MiB rejected
 
     // Aggregate batch > 64 MiB rejected
     const agg = preflightSelectedBrushFiles([
@@ -150,6 +165,28 @@ describe('Brush import UI model & iOS pickerAccept (Seam 6, Task 3.1)', () => {
     ]);
     expect(agg.accepted.map((f) => f.name)).toEqual(['a.bundle']);
     expect(agg.errors[0]?.code).toBe('ZIP_BOMB');
+  });
+
+  it('forwards .gih and .pat companions alongside .kpp in worker-core while rejecting them standalone (F7)', async () => {
+    const dispatched: string[] = [];
+    await analyzeBrushImportFiles(
+      [
+        { name: 'ink.kpp', bytes: new Uint8Array(4) },
+        { name: 'pipe.gih', bytes: new Uint8Array(4) },
+        { name: 'grain.pat', bytes: new Uint8Array(4) },
+      ],
+      {},
+      {
+        importKrita: async (kritaFiles) => {
+          dispatched.push(...kritaFiles.map((f) => f.name));
+          return { items: [], assets: {}, errors: [] };
+        },
+      },
+    );
+    expect(dispatched).toEqual(['ink.kpp', 'pipe.gih', 'grain.pat']);
+
+    const soloRes = await analyzeBrushImportFiles([{ name: 'solo.gih', bytes: new Uint8Array(4) }]);
+    expect(soloRes.errors[0]?.code).toBe('UNSUPPORTED_STANDALONE_FORMAT');
   });
 
   it('renders explicit opt-in selection guidance in BrushImportDialog and defines matching ru/en i18n keys', async () => {

@@ -161,8 +161,10 @@
   }
 
   function dabPreviewSrc(preset: RasterBrushPresetBodyV1, inverse: boolean): string | null {
+    void editor.rasterTipsVersion;
     return dabPreviewQueue.getOrEnqueue(preset, inverse ? 'inverse' : 'ink', {
       peekCachedTipPixels: (p) => editor.peekCachedDabTipPixels(p),
+      peekCachedExtraAssets: (p) => editor.peekDabExtraAssets(p),
       ensureTipReady: (p) => editor.ensureRasterBrushTipReady(p),
       renderWithTip: renderDabStrokePreviewDataUrl,
     }).dataUrl;

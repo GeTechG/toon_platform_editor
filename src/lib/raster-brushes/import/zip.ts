@@ -10,6 +10,8 @@ import {
 export interface ZipReadLimits {
   readonly maxEntries?: number;
   readonly maxTotalUncompressedBytes?: number;
+  /** Optional predicate for Krita `.bundle` imports to safely skip unrelated resource entries without decompressing them. */
+  readonly ignorePaths?: (path: string) => boolean;
 }
 
 export interface ZipWriteEntry {
@@ -186,7 +188,26 @@ export async function readZipBounded(
     }
     seenPaths.add(validPath);
 
-    checkForbiddenEntryContent(validPath);
+    const ignored = Boolean(limits.ignorePaths?.(validPath));
+    if (!ignored) {
+      checkForbiddenEntryContent(validPath);
+    } else {
+      const ext = fileExtensionLower(validPath);
+      if (FORBIDDEN_ARCHIVE_EXTENSIONS.has(ext)) {
+        throw new BrushImportError(
+          'ZIP_NESTED_ARCHIVE',
+          `Nested archive forbidden in ZIP: ${validPath}`,
+          { path: validPath },
+        );
+      }
+      if (ext !== '.svg' && FORBIDDEN_EXECUTABLE_EXTENSIONS.has(ext)) {
+        throw new BrushImportError(
+          'ZIP_EXECUTABLE_CONTENT',
+          `Executable or script content forbidden in ZIP: ${validPath}`,
+          { path: validPath },
+        );
+      }
+    }
 
     if (method !== 0 && method !== 8) {
       throw new BrushImportError('ZIP_UNSUPPORTED_METHOD', `Unsupported ZIP compression method ${method} for ${validPath}`, {
@@ -200,6 +221,10 @@ export async function readZipBounded(
       throw new BrushImportError('ZIP_BOMB', `ZIP uncompressed size exceeds ${maxTotal} bytes`, {
         limit: maxTotal,
       });
+    }
+
+    if (ignored) {
+      continue;
     }
 
     fileEntries.push({

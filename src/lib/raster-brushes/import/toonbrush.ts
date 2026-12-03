@@ -83,6 +83,7 @@ export async function exportToonbrushPack(
 
   const validatedPresets: RasterBrushPresetBodyV1[] = [];
   const neededHashes = new Set<string>();
+  const pipeHashes = new Set<string>();
 
   for (const raw of presets) {
     const checked = validateRasterBrushPresetBodyV1(raw);
@@ -95,6 +96,10 @@ export async function exportToonbrushPack(
     validatedPresets.push(checked.value);
     for (const hash of referencedAssetHashes(checked.value)) {
       neededHashes.add(hash);
+    }
+    if (checked.value.tip.kind === 'pipe') pipeHashes.add(checked.value.tip.assetHash);
+    if (checked.value.maskingBrush?.preset.tip.kind === 'pipe') {
+      pipeHashes.add(checked.value.maskingBrush.preset.tip.assetHash);
     }
   }
 
@@ -125,7 +130,7 @@ export async function exportToonbrushPack(
     if (actualHash !== hash) {
       throw new BrushImportError('TOONBRUSH_HASH_MISMATCH', `Asset hash mismatch during export: ${hash}`);
     }
-    const header = parseLosslessWebpHeader(asset.bytes);
+    const header = parseLosslessWebpHeader(asset.bytes, pipeHashes.has(hash) ? { maxWidth: 16384 } : undefined);
     const decodedRgbaBytes = header.width * header.height * 4;
     if (decodedRgbaBytes > remainingDecodedBytes) {
       throw new BrushImportError(
@@ -249,7 +254,11 @@ export async function importToonbrushPack(
             { expected: hash, actual: actualHash },
           );
         }
-        const header = parseLosslessWebpHeader(assetBytes);
+        const isPipeAsset =
+          (preset.tip.kind === 'pipe' && hash === preset.tip.assetHash)
+          || (preset.maskingBrush?.preset.tip.kind === 'pipe' && hash === preset.maskingBrush.preset.tip.assetHash);
+        const dimOpts = isPipeAsset ? { maxWidth: 16384 } : undefined;
+        const header = parseLosslessWebpHeader(assetBytes, dimOpts);
         const rgbaBytes = header.width * header.height * 4;
         if (rgbaBytes > remainingDecodedBytes) {
           throw new BrushImportError(
@@ -260,7 +269,7 @@ export async function importToonbrushPack(
         }
         remainingDecodedBytes -= rgbaBytes;
         // F6: actually decode the lossless WebP payload to reject truncated/corrupt assets
-        const info = await verifyLosslessWebpDecodable(assetBytes);
+        const info = await verifyLosslessWebpDecodable(assetBytes, dimOpts);
         assets[hash] = {
           hash,
           mime: 'image/webp',
@@ -269,12 +278,22 @@ export async function importToonbrushPack(
           height: info.height,
         };
       }
-      if (preset.tip.kind === 'pipe' && assets[hash]) {
+      if (preset.tip.kind === 'pipe' && hash === preset.tip.assetHash && assets[hash]) {
         const a = assets[hash];
         if (a.width < preset.tip.frameCount || a.width % preset.tip.frameCount !== 0) {
           throw new BrushImportError(
             'TOONBRUSH_INVALID',
             `Pipe tip asset width ${a.width} is not divisible by frameCount ${preset.tip.frameCount}`,
+          );
+        }
+      }
+      const maskTip = preset.maskingBrush?.preset.tip;
+      if (maskTip?.kind === 'pipe' && hash === maskTip.assetHash && assets[hash]) {
+        const a = assets[hash];
+        if (a.width < maskTip.frameCount || a.width % maskTip.frameCount !== 0) {
+          throw new BrushImportError(
+            'TOONBRUSH_INVALID',
+            `Masking pipe tip asset width ${a.width} is not divisible by frameCount ${maskTip.frameCount}`,
           );
         }
       }

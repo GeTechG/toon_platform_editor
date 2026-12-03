@@ -207,6 +207,11 @@ export class RasterWriteQueue {
         count: job.dab.count,
         opacity: job.dab.opacity,
         tipPixels: job.dab.tipPixels,
+        texturePixels: job.dab.texturePixels,
+        maskingTipPixels: job.dab.maskingTipPixels,
+        maskingDabs: job.dab.maskingDabs,
+        maskingCount: job.dab.maskingCount,
+        strokeSeed: job.dab.strokeSeed,
       };
     }
     if (job.stroke) {

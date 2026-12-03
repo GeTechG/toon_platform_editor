@@ -7,7 +7,7 @@ import { resolveCell } from '../model/cells';
 import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operations';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
 import type { PinnedRasterStroke } from '../raster-brushes/pinning';
-import { dabStreamBounds, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
+import { dabStreamBounds, hasDynamicWashOpacity, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
 import { encodeRasterPixels } from './raster-encode';
@@ -30,6 +30,11 @@ export interface DabStrokeCommitPayload {
   readonly count: number;
   readonly opacity?: number;
   readonly tipPixels?: DabTipPixels;
+  readonly texturePixels?: DabTipPixels;
+  readonly maskingTipPixels?: DabTipPixels;
+  readonly maskingDabs?: Float32Array;
+  readonly maskingCount?: number;
+  readonly strokeSeed?: number;
   readonly pinned?: PinnedRasterStroke;
 }
 
@@ -402,7 +407,8 @@ export async function paintRasterDabs(
         image.close();
       }
     }
-    if (!wash) {
+    const hasMasking = Boolean(payload.preset.maskingBrush && payload.maskingDabs && (payload.maskingCount ?? 0) > 0);
+    if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
       renderDabsToCanvas2D(
         ctx as unknown as DabCanvasTarget,
         payload.dabs,
@@ -412,6 +418,12 @@ export async function paintRasterDabs(
         payload.color,
         {
           tipPixels: payload.tipPixels,
+          texturePixels: payload.texturePixels,
+          maskingTipPixels: payload.maskingTipPixels,
+          maskingDabs: payload.maskingDabs,
+          maskingCount: payload.maskingCount,
+          washOpacityOverride: payload.opacity,
+          strokeSeed: payload.strokeSeed,
           maskMode: 'none',
           offsetX: -area.x,
           offsetY: -area.y,
@@ -434,14 +446,24 @@ export async function paintRasterDabs(
         payload.color,
         {
           tipPixels: payload.tipPixels,
+          texturePixels: payload.texturePixels,
+          maskingTipPixels: payload.maskingTipPixels,
+          maskingDabs: payload.maskingDabs,
+          maskingCount: payload.maskingCount,
+          washOpacityOverride: payload.opacity,
+          strokeSeed: payload.strokeSeed,
           maskMode: 'wash-scratch',
           offsetX: -area.x,
           offsetY: -area.y,
           scale: 1,
         },
       );
-      ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
-      ctx.globalAlpha = payload.opacity ?? payload.preset.paint.opacity;
+      ctx.globalCompositeOperation = erase
+        ? 'destination-out'
+        : (payload.preset.paint.blendOp ?? 'source-over');
+      ctx.globalAlpha = (hasDynamicWashOpacity(payload.preset) || hasMasking)
+        ? 1
+        : (payload.opacity ?? payload.preset.paint.opacity);
       try {
         ctx.drawImage(scratch as unknown as CanvasImageSource, 0, 0);
       } finally {

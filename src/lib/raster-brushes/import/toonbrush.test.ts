@@ -464,4 +464,123 @@ describe('Native .toonbrush ZIP container (Seam 2)', () => {
       code: 'ZIP_BOMB',
     });
   });
+
+  it('round-trips compound pipe + texture + maskingBrush preset and all 3 assets with identical revision (Task 5.1)', async () => {
+    // 12x4 pipe strip (3 frames of 4x4), 8x8 texture, 4x4 masking tip
+    const pipeRgba = new Uint8ClampedArray(12 * 4 * 4).fill(220);
+    const texRgba = new Uint8ClampedArray(8 * 8 * 4).fill(128);
+    const maskRgba = new Uint8ClampedArray(4 * 4 * 4).fill(180);
+    const pipeWebp = await encodeLosslessWebp(12, 4, pipeRgba);
+    const texWebp = await encodeLosslessWebp(8, 8, texRgba);
+    const maskWebp = await encodeLosslessWebp(4, 4, maskRgba);
+    const pipeHash = await hashBrushAssetBytes(pipeWebp);
+    const texHash = await hashBrushAssetBytes(texWebp);
+    const maskHash = await hashBrushAssetBytes(maskWebp);
+
+    const compound: RasterBrushPresetBodyV1 = {
+      schema: 1,
+      id: 'compound-pipe',
+      engine: 'dab',
+      engineVersion: 1,
+      name: 'Compound Pipe',
+      size: { default: 20, min: 1, max: 300 },
+      tip: {
+        kind: 'pipe',
+        assetHash: pipeHash,
+        frameCount: 3,
+        select: 'pressure',
+        colorMode: 'alpha',
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: true,
+      },
+      stroke: { spacing: 0.15, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+      paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 1 },
+      texture: {
+        assetHash: texHash,
+        mode: 'multiply',
+        scale: 1,
+        brightness: 0,
+        contrast: 1,
+        neutralPoint: 0.5,
+        invert: false,
+        cutoffPolicy: 0,
+        cutoffLeft: 0,
+        cutoffRight: 255,
+        offsetX: 0,
+        offsetY: 0,
+        randomOffsetX: false,
+        randomOffsetY: false,
+      },
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: true,
+        masterSizeCoeff: 1,
+        preset: {
+          schema: 1,
+          id: 'mask-inner',
+          engine: 'dab',
+          engineVersion: 1,
+          name: 'Mask Inner',
+          size: { default: 12, min: 1, max: 300 },
+          tip: {
+            kind: 'bitmap',
+            assetHash: maskHash,
+            colorMode: 'alpha',
+            aspect: 1,
+            angleDeg: 0,
+            anchor: [0.5, 0.5],
+            antiAlias: true,
+          },
+          stroke: { spacing: 0.2, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+          paint: { mode: 'build-up', op: 'normal', opacity: 1, flow: 1 },
+        },
+      },
+    };
+
+    const assetMap = new Map([
+      [pipeHash, { id: pipeHash, mime: 'image/webp' as const, bytes: pipeWebp, width: 12, height: 4 }],
+      [texHash, { id: texHash, mime: 'image/webp' as const, bytes: texWebp, width: 8, height: 8 }],
+      [maskHash, { id: maskHash, mime: 'image/webp' as const, bytes: maskWebp, width: 4, height: 4 }],
+    ]);
+
+    const packed = await exportToonbrushPack([compound], async (h) => assetMap.get(h));
+    const reimported = await importToonbrushPack('compound.toonbrush', packed);
+    expect(reimported.errors).toHaveLength(0);
+    expect(reimported.items[0]?.status).toBe('supported');
+    expect(Object.keys(reimported.assets).sort()).toEqual([pipeHash, texHash, maskHash].sort());
+    expect(reimported.items[0]?.preset).toEqual(compound);
+
+    // Wide 8-frame pipe strip (2400x2 > 2048px single-frame limit) round-trips cleanly
+    const wideRgba = new Uint8ClampedArray(2400 * 2 * 4).fill(180);
+    const wideWebp = await encodeLosslessWebp(2400, 2, wideRgba, { maxWidth: 16384 });
+    const wideHash = await hashBrushAssetBytes(wideWebp);
+    const widePreset: RasterBrushPresetBodyV1 = {
+      schema: 1,
+      id: 'wide-pipe-pack',
+      engine: 'dab',
+      engineVersion: 1,
+      name: 'Wide Pipe',
+      size: { default: 30, min: 1, max: 300 },
+      tip: {
+        kind: 'pipe',
+        assetHash: wideHash,
+        frameCount: 8,
+        select: 'random',
+        colorMode: 'alpha',
+        aspect: 1,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: true,
+      },
+      stroke: { spacing: 0.2, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+      paint: { mode: 'build-up', op: 'normal', opacity: 1, flow: 1 },
+    };
+    const widePack = await exportToonbrushPack([widePreset], async (h) => (
+      h === wideHash ? { id: wideHash, mime: 'image/webp', bytes: wideWebp, width: 2400, height: 2 } : undefined
+    ));
+    const wideRe = await importToonbrushPack('wide.toonbrush', widePack);
+    expect(wideRe.errors).toHaveLength(0);
+    expect(wideRe.assets[wideHash]?.width).toBe(2400);
+  });
 });

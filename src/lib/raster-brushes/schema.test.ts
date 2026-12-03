@@ -108,7 +108,7 @@ describe('validateRasterBrushPresetBodyV1', () => {
     }).ok).toBe(false);
   });
 
-  it('forbids dynamics.opacity when paint.mode is wash', () => {
+  it('allows optional dynamics.opacity when paint.mode is wash (alpha-darken)', () => {
     const washWithOpacity = makeProceduralPreset({
       paint: { mode: 'wash', op: 'normal', opacity: 0.7, flow: 0.4 },
       dynamics: {
@@ -120,10 +120,7 @@ describe('validateRasterBrushPresetBodyV1', () => {
       },
     });
     const res = validateRasterBrushPresetBodyV1(washWithOpacity);
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.issues.some((i) => i.path === 'dynamics.opacity')).toBe(true);
-    }
+    expect(res.ok).toBe(true);
 
     const washWithFlow = makeProceduralPreset({
       paint: { mode: 'wash', op: 'normal', opacity: 0.7, flow: 0.4 },
@@ -211,7 +208,7 @@ describe('validateRasterBrushPresetBodyV1', () => {
       tip: {
         kind: 'pipe',
         assetHash: HASH_A,
-        frameCount: 33,
+        frameCount: 65,
         select: 'incremental',
         colorMode: 'alpha',
         angleDeg: 0,
@@ -281,5 +278,212 @@ describe('canonicalizePresetJson and computePresetRevision', () => {
     expect(revWithoutB).not.toBe(revA);
 
     expect(referencedAssetHashes(presetA)).toEqual([HASH_A]);
+  });
+
+  it('validates Stage 1 Pixel Brush optional fields while keeping legacy v1 revisions identical', async () => {
+    const legacy = makeProceduralPreset();
+    const legacyCanonicalBefore = canonicalizePresetJson(legacy);
+    const legacyRevBefore = await computePresetRevision(legacy);
+
+    const extended: RasterBrushPresetBodyV1 = {
+      ...legacy,
+      curveInterpolation: 'cubic',
+      strengthMode: 'scale',
+      velocityNormPxPerMs: 30,
+      tip: {
+        kind: 'procedural',
+        shape: 'ellipse',
+        hardness: 0.5,
+        falloff: 'gauss',
+        fadeX: 0.5,
+        fadeY: 0.35,
+        spikes: 4,
+        softnessCurve: [[0, 1], [0.5, 0.5, true], [1, 0]],
+        density: 0.85,
+        randomness: 0.25,
+        aspect: 0.35,
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: false,
+        mirrorX: true,
+        mirrorY: false,
+      },
+      stroke: {
+        ...legacy.stroke,
+        autoSpacing: { enabled: true, coeff: 0.05, isotropic: false },
+        scatterAxisX: true,
+        scatterAxisY: false,
+        drawingAngle: {
+          offsetDeg: 45,
+          locked: false,
+          fanCorners: true,
+          fanCornersStepDeg: 30,
+        },
+      },
+      sharpness: { softness: 35, alignOutline: false, threshold: 0.22 },
+      dynamics: {
+        size: {
+          combine: 'difference',
+          strength: 0.9,
+          bindings: [
+            { sensor: 'fade', curve: [[0, 1], [1, 0.2]], length: 120, periodic: false },
+            { sensor: 'randomStroke', curve: [[0, 0.5], [1, 1]], additiveMode: true },
+          ],
+        },
+        sharpness: {
+          combine: 'add',
+          strength: 0.22,
+          bindings: [{ sensor: 'tiltX', curve: [[0, 0], [1, 1]] }],
+        },
+        ratio: {
+          combine: 'multiply',
+          strength: 1,
+          bindings: [{ sensor: 'tiltY', curve: [[0, 0.2], [1, 1]] }],
+        },
+        softness: {
+          combine: 'multiply',
+          strength: 0.8,
+          bindings: [{ sensor: 'time', curve: [[0, 1], [1, 0.3]], length: 1000, periodic: true }],
+        },
+        mirror: {
+          combine: 'multiply',
+          strength: 1,
+          bindings: [{ sensor: 'random', curve: [[0, 0], [1, 1]] }],
+        },
+        rotation: {
+          combine: 'multiply',
+          strength: 1,
+          bindings: [{ sensor: 'pressure', curve: [[0, 0.25], [1, 0.75]] }],
+        },
+      },
+    };
+
+    const validated = validateRasterBrushPresetBodyV1(extended);
+    expect(validated).toEqual({ ok: true, value: extended });
+
+    // Omitted new fields leave legacy preset JSON and revision untouched
+    const checkedLegacy = validateRasterBrushPresetBodyV1(legacy);
+    expect(checkedLegacy.ok).toBe(true);
+    if (checkedLegacy.ok) {
+      expect(canonicalizePresetJson(checkedLegacy.value)).toBe(legacyCanonicalBefore);
+      expect(await computePresetRevision(checkedLegacy.value)).toBe(legacyRevBefore);
+    }
+
+    // Invalid ranges rejected
+    expect(validateRasterBrushPresetBodyV1({ ...extended, velocityNormPxPerMs: 0 }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...extended, tip: { ...extended.tip, kind: 'procedural', spikes: 1 } }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...extended, sharpness: { softness: 101, alignOutline: false } }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...extended, tip: { ...extended.tip, kind: 'procedural', falloff: 'unknown' as never } }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...extended, stroke: { ...extended.stroke, autoSpacing: { enabled: true, coeff: 0 } } }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...extended, tip: { ...extended.tip, kind: 'procedural', density: 0 } }).ok).toBe(false);
+  });
+
+  it('validates Stage 2 fields (pipe axes, texture, maskingBrush depth 1, airbrush, blendOp, extra dynamics) and collects all 3 referencedAssetHashes', () => {
+    const HASH_TEX = 'c'.repeat(64);
+    const HASH_MASK = 'd'.repeat(64);
+
+    const compound: RasterBrushPresetBodyV1 = {
+      ...makeProceduralPreset(),
+      tip: {
+        kind: 'pipe',
+        assetHash: HASH_A,
+        frameCount: 12,
+        select: 'pressure',
+        axes: [
+          { rank: 2, select: 'pressure' },
+          { rank: 6, select: 'incremental' },
+        ],
+        colorMode: 'rgba',
+        angleDeg: 0,
+        anchor: [0.5, 0.5],
+        antiAlias: true,
+        lightnessMap: true,
+        lightnessStrength: 0.75,
+        brightness: 0.1,
+        contrast: -0.2,
+        colorAsMask: false,
+      },
+      stroke: {
+        spacing: 0.15,
+        scatterRadius: 0,
+        rotationMode: 'fixed',
+        rotationJitterDeg: 0,
+        stabilizer: 'none',
+        airbrush: { rateHz: 20, ignoreSpacing: true },
+      },
+      paint: {
+        mode: 'wash',
+        op: 'normal',
+        opacity: 0.9,
+        flow: 0.8,
+        blendOp: 'multiply',
+      },
+      texture: {
+        assetHash: HASH_TEX,
+        mode: 'height',
+        scale: 1,
+        brightness: 0,
+        contrast: 1,
+        neutralPoint: 0.5,
+        invert: false,
+        cutoffPolicy: 0,
+        cutoffLeft: 0,
+        cutoffRight: 255,
+        offsetX: 0,
+        offsetY: 0,
+        randomOffsetX: true,
+        randomOffsetY: false,
+        softTexturing: true,
+      },
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: true,
+        masterSizeCoeff: 1.4,
+        preset: {
+          schema: 1,
+          id: 'mask-sub',
+          engine: 'dab',
+          engineVersion: 1,
+          name: 'Mask Sub',
+          size: { default: 16, min: 1, max: 300 },
+          tip: {
+            kind: 'bitmap',
+            assetHash: HASH_MASK,
+            colorMode: 'alpha',
+            aspect: 1,
+            angleDeg: 0,
+            anchor: [0.5, 0.5],
+            antiAlias: true,
+          },
+          stroke: { spacing: 0.1, scatterRadius: 0, rotationMode: 'fixed', rotationJitterDeg: 0, stabilizer: 'none' },
+          paint: { mode: 'build-up', op: 'normal', opacity: 1, flow: 1 },
+        },
+      },
+      dynamics: {
+        textureStrength: { combine: 'multiply', strength: 0.8, bindings: [{ sensor: 'pressure', curve: [[0, 0.2], [1, 1]] }] },
+        rate: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0.5], [1, 1]] }] },
+        hue: { combine: 'multiply', strength: 0.2, bindings: [{ sensor: 'random', curve: [[0, 0], [1, 1]] }] },
+        saturation: { combine: 'multiply', strength: 0.4, bindings: [{ sensor: 'pressure', curve: [[0, 0.3], [1, 1]] }] },
+        value: { combine: 'multiply', strength: 0.4, bindings: [{ sensor: 'pressure', curve: [[0, 0.3], [1, 1]] }] },
+        darken: { combine: 'multiply', strength: 0.5, bindings: [{ sensor: 'pressure', curve: [[0, 0], [1, 1]] }] },
+      },
+    };
+
+    const ok = validateRasterBrushPresetBodyV1(compound);
+    expect(ok).toEqual({ ok: true, value: compound });
+    expect(referencedAssetHashes(compound)).toEqual([HASH_A, HASH_TEX, HASH_MASK].sort());
+
+    // Nested maskingBrush inside maskingBrush.preset MUST be rejected!
+    const nested = {
+      ...compound,
+      maskingBrush: {
+        ...compound.maskingBrush!,
+        preset: {
+          ...compound.maskingBrush!.preset,
+          maskingBrush: compound.maskingBrush,
+        },
+      },
+    };
+    expect(validateRasterBrushPresetBodyV1(nested).ok).toBe(false);
   });
 });

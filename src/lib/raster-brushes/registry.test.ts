@@ -80,10 +80,9 @@ describe('RasterBrushRegistry', () => {
     const registry = new RasterBrushRegistry();
     const bad = {
       ...BUILTIN_DAB_PRESETS[0],
-      id: 'bad-wash',
-      paint: { mode: 'wash', op: 'normal', opacity: 0.5, flow: 0.5 },
+      id: 'bad-angle',
       dynamics: {
-        opacity: {
+        angle: {
           combine: 'multiply',
           strength: 1,
           bindings: [{ sensor: 'pressure', curve: [[0, 0], [1, 1]] }],
@@ -93,7 +92,7 @@ describe('RasterBrushRegistry', () => {
 
     const result = registry.registerDab(bad, { source: 'user' });
     expect(result.ok).toBe(false);
-    expect(registry.get('bad-wash')).toBeUndefined();
+    expect(registry.get('bad-angle')).toBeUndefined();
   });
 
   it('falls back to default brush when requested id is missing or unregistered', () => {

@@ -8,13 +8,20 @@ export interface WebpHeaderInfo {
   readonly lossless: boolean;
 }
 
+export interface WebpDimensionOptions {
+  readonly maxWidth?: number;
+  readonly maxHeight?: number;
+}
+
 /**
  * Parses a RIFF/WEBP container header without decoding pixels to verify:
  * 1) valid RIFF/WEBP magic,
  * 2) presence of VP8L (lossless) chunk,
- * 3) dimensions within `1..2048` px BEFORE allocating any pixel buffer.
+ * 3) dimensions within bounds BEFORE allocating any pixel buffer.
  */
-export function parseLosslessWebpHeader(bytes: Uint8Array): WebpHeaderInfo {
+export function parseLosslessWebpHeader(bytes: Uint8Array, options: WebpDimensionOptions = {}): WebpHeaderInfo {
+  const maxWidth = options.maxWidth ?? BRUSH_IMPORT_LIMITS.maxImageDimension;
+  const maxHeight = options.maxHeight ?? BRUSH_IMPORT_LIMITS.maxImageDimension;
   if (bytes.byteLength < 21) {
     throw new BrushImportError('TOONBRUSH_INVALID', 'Asset is too small to be a valid WebP image');
   }
@@ -63,26 +70,29 @@ export function parseLosslessWebpHeader(bytes: Uint8Array): WebpHeaderInfo {
   }
   if (
     width < BRUSH_IMPORT_LIMITS.minImageDimension
-    || width > BRUSH_IMPORT_LIMITS.maxImageDimension
+    || width > maxWidth
     || height < BRUSH_IMPORT_LIMITS.minImageDimension
-    || height > BRUSH_IMPORT_LIMITS.maxImageDimension
+    || height > maxHeight
   ) {
     throw new BrushImportError(
       'PNG_DIMENSIONS_OUT_OF_RANGE',
-      `WebP tip dimensions ${width}x${height} outside ${BRUSH_IMPORT_LIMITS.minImageDimension}..${BRUSH_IMPORT_LIMITS.maxImageDimension}`,
-      { width, height, min: BRUSH_IMPORT_LIMITS.minImageDimension, max: BRUSH_IMPORT_LIMITS.maxImageDimension },
+      `WebP tip dimensions ${width}x${height} outside ${BRUSH_IMPORT_LIMITS.minImageDimension}..${maxWidth}x${maxHeight}`,
+      { width, height, min: BRUSH_IMPORT_LIMITS.minImageDimension, max: Math.max(maxWidth, maxHeight) },
     );
   }
   return { width, height, lossless: true };
 }
 
 /**
- * Validates the RIFF/VP8L header and dimension bounds (`1..2048` px) FIRST,
+ * Validates the RIFF/VP8L header and dimension bounds FIRST,
  * then performs a real bounded WebP decode so truncated or corrupt lossless
  * payloads are rejected at import time rather than failing after install (F6).
  */
-export async function verifyLosslessWebpDecodable(bytes: Uint8Array): Promise<WebpHeaderInfo> {
-  const info = parseLosslessWebpHeader(bytes);
+export async function verifyLosslessWebpDecodable(
+  bytes: Uint8Array,
+  options: WebpDimensionOptions = {},
+): Promise<WebpHeaderInfo> {
+  const info = parseLosslessWebpHeader(bytes, options);
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   let decoded: ImageData;
@@ -113,16 +123,19 @@ export async function encodeLosslessWebp(
   width: number,
   height: number,
   rgba: Uint8ClampedArray,
+  options: WebpDimensionOptions = {},
 ): Promise<Uint8Array> {
+  const maxWidth = options.maxWidth ?? BRUSH_IMPORT_LIMITS.maxImageDimension;
+  const maxHeight = options.maxHeight ?? BRUSH_IMPORT_LIMITS.maxImageDimension;
   if (
     width < BRUSH_IMPORT_LIMITS.minImageDimension
-    || width > BRUSH_IMPORT_LIMITS.maxImageDimension
+    || width > maxWidth
     || height < BRUSH_IMPORT_LIMITS.minImageDimension
-    || height > BRUSH_IMPORT_LIMITS.maxImageDimension
+    || height > maxHeight
   ) {
     throw new BrushImportError(
       'PNG_DIMENSIONS_OUT_OF_RANGE',
-      `Tip dimensions ${width}x${height} outside ${BRUSH_IMPORT_LIMITS.minImageDimension}..${BRUSH_IMPORT_LIMITS.maxImageDimension}`,
+      `Tip dimensions ${width}x${height} outside ${BRUSH_IMPORT_LIMITS.minImageDimension}..${maxWidth}x${maxHeight}`,
       { width, height },
     );
   }

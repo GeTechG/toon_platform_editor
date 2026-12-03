@@ -616,4 +616,63 @@ describe('RasterTipResolver hydration and bounded tip resolution (F2)', () => {
       }
     }
   });
+
+  it('preloads texture and maskingBrush tip assets alongside primary tip in TipBitmapCache (Task 5.1)', async () => {
+    const texHash = 'd'.repeat(64);
+    const maskHash = 'e'.repeat(64);
+    const compound: RasterBrushPresetBodyV1 = {
+      ...BUILTIN_DAB_PRESETS[0],
+      id: 'compound-resolver',
+      name: 'Compound Resolver',
+      texture: {
+        assetHash: texHash,
+        mode: 'multiply',
+        scale: 1,
+        brightness: 0,
+        contrast: 1,
+        neutralPoint: 0.5,
+        invert: false,
+        cutoffPolicy: 0,
+        cutoffLeft: 0,
+        cutoffRight: 255,
+        offsetX: 0,
+        offsetY: 0,
+        randomOffsetX: false,
+        randomOffsetY: false,
+      },
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: true,
+        masterSizeCoeff: 1,
+        preset: makeBitmapPreset('mask-tip', maskHash),
+      },
+    };
+
+    const texBytes = new Uint8Array([1]);
+    const maskBytes = new Uint8Array([2]);
+    const resolver = new RasterTipResolver({
+      deviceMemory: 2,
+      readAsset: async (h) => {
+        if (h === texHash) return { id: texHash, mime: 'image/webp', bytes: texBytes, width: 768, height: 768 };
+        if (h === maskHash) return { id: maskHash, mime: 'image/webp', bytes: maskBytes, width: 16, height: 16 };
+        return undefined;
+      },
+      decode: async (bytes) => {
+        if (bytes === texBytes) return { width: 768, height: 768, rgba: new Uint8ClampedArray(768 * 768 * 4).fill(99) };
+        return { width: 16, height: 16, rgba: new Uint8ClampedArray(16 * 16 * 4).fill(210) };
+      },
+      loadPresets: async () => [],
+    });
+
+    const ready = await resolver.ensureReady(compound);
+    expect(ready.ok).toBe(true);
+    if (ready.ok) {
+      // Textures <= 1024x1024 are NOT downsampled to 512 on low-tier devices
+      expect(ready.texturePixels?.width).toBe(768);
+      expect(ready.maskingTipPixels?.width).toBe(16);
+    }
+    const peeked = resolver.peekExtraAssets(compound);
+    expect(peeked.texturePixels?.width).toBe(768);
+    expect(peeked.maskingTipPixels?.width).toBe(16);
+  });
 });

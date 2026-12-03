@@ -83,6 +83,7 @@ export interface PendingLayerOp {
   readonly key: string;
   readonly mode: 'direct' | 'masked' | 'replace';
   readonly erase?: boolean;
+  readonly blendOp?: GlobalCompositeOperation;
   readonly alpha?: number;
   readonly paint: (target: Canvas2DLike) => void;
 }
@@ -93,13 +94,28 @@ export interface PendingLayerOp {
  */
 export interface LiveIncremental {
   readonly count: number;
+  readonly secondaryCount?: number;
   readonly rebuildVersion?: number;
   readonly masked?: boolean;
   readonly erase?: boolean;
+  readonly blendOp?: GlobalCompositeOperation;
   readonly alpha?: number;
-  readonly paintRange: (target: Canvas2DLike, fromIndex: number, toIndex: number) => void;
+  readonly paintRange: (
+    target: Canvas2DLike,
+    fromIndex: number,
+    toIndex: number,
+    fromSecondaryIndex?: number,
+    toSecondaryIndex?: number,
+  ) => void;
   /** Optional canvas-space bounding box of `[fromIndex, toIndex)` for dirty-rect compositing. */
-  readonly dirtyRect?: (fromIndex: number, toIndex: number) => { x: number; y: number; width: number; height: number } | null;
+  readonly dirtyRect?: (
+    fromIndex: number,
+    toIndex: number,
+    fromSecondaryIndex?: number,
+    toSecondaryIndex?: number,
+  ) => { x: number; y: number; width: number; height: number } | null;
+  /** Optional cleanup hook called when live incremental scratch state is reset or disposed. */
+  readonly dispose?: (target: Canvas2DLike) => void;
 }
 
 export interface LiveLine {
@@ -107,6 +123,8 @@ export interface LiveLine {
   readonly id: number;
   /** Set when the line cuts the alpha of its layer instead of painting on it. */
   readonly erase?: boolean;
+  /** Optional custom composite operation for non-erase lines. */
+  readonly blendOp?: GlobalCompositeOperation;
   /** Set when `paint` draws the full replacement layer instead of overlaying `#active`. */
   readonly replace?: boolean;
   /** paint() uses the alpha supplied by the composer, which applies opacity once per coat. */
@@ -250,7 +268,9 @@ export class FrameComposer {
   /** Single reusable scratch/mask buffer shared by erase positive masks and wash strokes. */
   #liveMask: ComposeBuffer | undefined;
   #liveDabPainted = 0;
+  #liveDabSecondaryPainted = 0;
   #liveDabRebuild = 0;
+  #liveDabDispose: ((target: Canvas2DLike) => void) | undefined;
   /** The whole frame, when it is blitted at an alpha below one. */
   #composite: ComposeBuffer | undefined;
   /** The ghosts flattened at their alphas, over the layers below when the stack takes them in. */
@@ -314,7 +334,15 @@ export class FrameComposer {
    * opened and left a few times over ran into it. After this the composer
    * starts from nothing, as a new one would.
    */
+  #releaseLiveDabScratch(): void {
+    if (this.#liveMask && this.#liveDabDispose) {
+      this.#liveDabDispose(this.#liveMask.ctx);
+    }
+    this.#liveDabDispose = undefined;
+  }
+
   dispose(): void {
+    this.#releaseLiveDabScratch();
     const buffers = [...this.#belowBuffers, this.#active, ...this.#aboveBuffers, this.#looked, this.#scratch, this.#mask, this.#coatBase, this.#coatMarks,
       this.#live, this.#pendingSettled, this.#liveMask, this.#composite, this.#under, ...this.#ghosts.drain()];
     this.#cells?.dispose();
@@ -335,6 +363,7 @@ export class FrameComposer {
     this.#liveSeed = '';
     this.#livePainted = 0;
     this.#liveDabPainted = 0;
+    this.#liveDabSecondaryPainted = 0;
     this.#liveDabRebuild = 0;
   }
 
@@ -651,6 +680,7 @@ export class FrameComposer {
       }
       this.#pendingSeed = '';
       if (!scene.live?.incremental && this.#liveMask) {
+        this.#releaseLiveDabScratch();
         this.#liveMask.size(0, 0);
       }
       return this.#active!;
@@ -679,7 +709,7 @@ export class FrameComposer {
         op.paint(mask.ctx);
         const sctx = settled.ctx as ComposeTarget;
         sctx.setTransform(1, 0, 0, 1, 0, 0);
-        sctx.globalCompositeOperation = op.erase ? 'destination-out' : 'source-over';
+        sctx.globalCompositeOperation = op.erase ? 'destination-out' : (op.blendOp ?? 'source-over');
         sctx.globalAlpha = op.alpha ?? 1;
         try {
           sctx.drawImage(mask.image, 0, 0);
@@ -688,7 +718,7 @@ export class FrameComposer {
           sctx.globalAlpha = 1;
         }
       } else {
-        settled.ctx.globalCompositeOperation = op.erase ? 'destination-out' : 'source-over';
+        settled.ctx.globalCompositeOperation = op.erase ? 'destination-out' : (op.blendOp ?? 'source-over');
         try {
           op.paint(settled.ctx);
         } finally {
@@ -708,9 +738,11 @@ export class FrameComposer {
   #withLive(scene: FrameScene, width: number, height: number, base: ComposeBuffer): ComposeBuffer {
     const live = scene.live;
     if (!live) {
+      this.#releaseLiveDabScratch();
       this.#liveSeed = '';
       this.#livePainted = 0;
       this.#liveDabPainted = 0;
+      this.#liveDabSecondaryPainted = 0;
       this.#liveDabRebuild = 0;
       return base;
     }
@@ -727,20 +759,25 @@ export class FrameComposer {
     if (live.incremental) {
       const inc = live.incremental;
       const rebuildVersion = inc.rebuildVersion ?? 0;
+      const secCount = inc.secondaryCount ?? 0;
       const needsReset = seed !== this.#liveSeed
         || rebuildVersion !== this.#liveDabRebuild
-        || inc.count < this.#liveDabPainted;
+        || inc.count < this.#liveDabPainted
+        || secCount < this.#liveDabSecondaryPainted;
 
       if (!inc.masked) {
         if (needsReset) {
+          this.#releaseLiveDabScratch();
           reseed();
           this.#liveSeed = seed;
           this.#liveDabPainted = 0;
+          this.#liveDabSecondaryPainted = 0;
           this.#liveDabRebuild = rebuildVersion;
         }
-        if (inc.count > this.#liveDabPainted) {
-          inc.paintRange(ctx, this.#liveDabPainted, inc.count);
+        if (inc.count > this.#liveDabPainted || secCount > this.#liveDabSecondaryPainted) {
+          inc.paintRange(ctx, this.#liveDabPainted, inc.count, this.#liveDabSecondaryPainted, secCount);
           this.#liveDabPainted = inc.count;
+          this.#liveDabSecondaryPainted = secCount;
         }
         return buffer;
       }
@@ -748,18 +785,22 @@ export class FrameComposer {
       const mask = (this.#liveMask ??= this.#make());
       mask.size(width, height);
       if (needsReset) {
+        this.#releaseLiveDabScratch();
+        this.#liveDabDispose = inc.dispose;
         mask.clear();
         this.#liveSeed = seed;
         this.#liveDabPainted = 0;
+        this.#liveDabSecondaryPainted = 0;
         this.#liveDabRebuild = rebuildVersion;
-        if (inc.count > 0) {
-          inc.paintRange(mask.ctx, 0, inc.count);
+        if (inc.count > 0 || secCount > 0) {
+          inc.paintRange(mask.ctx, 0, inc.count, 0, secCount);
           this.#liveDabPainted = inc.count;
+          this.#liveDabSecondaryPainted = secCount;
         }
         reseed();
         const lctx = ctx as ComposeTarget;
         lctx.setTransform(1, 0, 0, 1, 0, 0);
-        lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+        lctx.globalCompositeOperation = inc.erase ? 'destination-out' : (inc.blendOp ?? 'source-over');
         lctx.globalAlpha = inc.alpha ?? 1;
         try {
           lctx.drawImage(mask.image, 0, 0);
@@ -769,17 +810,20 @@ export class FrameComposer {
         }
         return buffer;
       }
+      this.#liveDabDispose = inc.dispose;
 
-      if (inc.count <= this.#liveDabPainted) {
+      if (inc.count <= this.#liveDabPainted && secCount <= this.#liveDabSecondaryPainted) {
         return buffer;
       }
 
       const prevPainted = this.#liveDabPainted;
-      inc.paintRange(mask.ctx, prevPainted, inc.count);
+      const prevSecondary = this.#liveDabSecondaryPainted;
+      inc.paintRange(mask.ctx, prevPainted, inc.count, prevSecondary, secCount);
       this.#liveDabPainted = inc.count;
+      this.#liveDabSecondaryPainted = secCount;
 
       const lctx = ctx as ComposeTarget;
-      const dirty = inc.dirtyRect?.(prevPainted, inc.count);
+      const dirty = inc.dirtyRect?.(prevPainted, inc.count, prevSecondary, secCount);
       if (dirty) {
         const rx = Math.max(0, Math.floor(dirty.x));
         const ry = Math.max(0, Math.floor(dirty.y));
@@ -791,7 +835,7 @@ export class FrameComposer {
           lctx.setTransform(1, 0, 0, 1, 0, 0);
           lctx.clearRect(rx, ry, rw, rh);
           lctx.drawImage(base.image, rx, ry, rw, rh, rx, ry, rw, rh);
-          lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+          lctx.globalCompositeOperation = inc.erase ? 'destination-out' : (inc.blendOp ?? 'source-over');
           lctx.globalAlpha = inc.alpha ?? 1;
           try {
             lctx.drawImage(mask.image, rx, ry, rw, rh, rx, ry, rw, rh);
@@ -805,7 +849,7 @@ export class FrameComposer {
 
       reseed();
       lctx.setTransform(1, 0, 0, 1, 0, 0);
-      lctx.globalCompositeOperation = inc.erase ? 'destination-out' : 'source-over';
+      lctx.globalCompositeOperation = inc.erase ? 'destination-out' : (inc.blendOp ?? 'source-over');
       lctx.globalAlpha = inc.alpha ?? 1;
       try {
         lctx.drawImage(mask.image, 0, 0);
@@ -856,6 +900,7 @@ export class FrameComposer {
       return buffer;
     }
     if (live.paint) {
+      this.#releaseLiveDabScratch();
       if (live.replace) {
         buffer.clear();
       } else {
@@ -863,7 +908,7 @@ export class FrameComposer {
       }
       this.#liveSeed = '';
       this.#livePainted = 0;
-      ctx.globalCompositeOperation = live.erase ? 'destination-out' : 'source-over';
+      ctx.globalCompositeOperation = live.erase ? 'destination-out' : (live.blendOp ?? 'source-over');
       // The line is a brush's code. One that throws must not leave the buffer
       // erasing: the next frame laid the active layer into it that way, and
       // the layer was gone from the sheet.

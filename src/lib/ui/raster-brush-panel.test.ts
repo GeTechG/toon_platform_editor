@@ -102,7 +102,8 @@ describe('BrushPanel, EditorState, and CanvasView dab brush wiring', () => {
     expect(canvasSrc).toContain('editor.commitRasterDabStroke(');
 
     // F9: activeDabSession participates in dropOwnGesture, drawingBusy, penBusy, and palm rejection
-    expect(canvasSrc).toContain('if (activeDabSession) {\n      activeDabSession = null;');
+    expect(canvasSrc).toContain('clearActiveDabSession();');
+    expect(canvasSrc).toContain('if (activeDabSession) {\n      clearActiveDabSession();');
     expect(canvasSrc).toContain('pointer.session !== null || activeDabSession !== null');
     expect(canvasSrc).toContain('activeDabSession && touches.has(activeDabSession.pointerId)');
     expect(canvasSrc).toContain('gesturePointerId = e.pointerId;');
@@ -134,5 +135,9 @@ describe('BrushPanel, EditorState, and CanvasView dab brush wiring', () => {
     expect(pickerSrc).toContain('IntersectionObserver');
     expect(pickerSrc).toContain('active.revision');
     expect(pickerSrc).toContain('active.recordToken');
+
+    // F13: CanvasView starts airbrushTimer when primary OR maskingBrush uses airbrush and redraws on maskingCount growth
+    expect(canvasSrc).toContain('pinned.presetBody.maskingBrush?.preset.stroke.airbrush');
+    expect(canvasSrc).toContain('session.interpolator.maskingCount > prevMaskingCount');
   });
 });

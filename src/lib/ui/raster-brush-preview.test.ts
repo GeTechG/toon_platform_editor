@@ -274,4 +274,91 @@ describe('raster-brush-preview', () => {
       expect(res.dataUrl).toBe(`data:png:${preset.id}:ink:64x64`);
     }
   });
+
+  it('defers procedural compound thumbnail and resolve() until texture and masking assets are cached (F5, F6)', async () => {
+    const texHash = 'a'.repeat(64);
+    const maskHash = 'b'.repeat(64);
+    const texPixels = new Uint8ClampedArray(4 * 4 * 4).fill(200);
+
+    const compoundProc: RasterBrushPresetBodyV1 = {
+      ...BUILTIN_DAB_PRESETS[0],
+      id: 'compound-proc',
+      sharpness: { softness: 10, alignOutline: true, threshold: 0.5 },
+      texture: {
+        assetHash: texHash,
+        mode: 'multiply',
+        scale: 1,
+        brightness: 0,
+        contrast: 1,
+        neutralPoint: 0.5,
+        invert: false,
+        cutoffPolicy: 0,
+        cutoffLeft: 0,
+        cutoffRight: 255,
+        offsetX: 0,
+        offsetY: 0,
+        randomOffsetX: false,
+        randomOffsetY: false,
+      },
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: true,
+        masterSizeCoeff: 1,
+        preset: {
+          ...BUILTIN_DAB_PRESETS[0],
+          id: 'mask-bitmap',
+          tip: {
+            kind: 'bitmap',
+            assetHash: maskHash,
+            colorMode: 'alpha',
+            aspect: 1,
+            angleDeg: 0,
+            anchor: [0.5, 0.5],
+            antiAlias: true,
+          },
+        },
+      },
+    };
+
+    const resolver = new RasterTipResolver({
+      readAsset: async (id) => ({
+        id,
+        mime: 'image/png',
+        bytes: new Uint8Array([1, 2, 3]),
+        width: 4,
+        height: 4,
+      }),
+      decode: async () => ({ width: 4, height: 4, rgba: texPixels }),
+      loadPresets: async () => [],
+    });
+
+    // F5: resolve() MUST report loading (NOT 'procedural') while extra assets are still uncached
+    expect(resolver.resolve(compoundProc).status).toBe('loading');
+
+    // F6: queue MUST NOT synchronously cache a thumbnail lacking texturePixels / maskingTipPixels
+    const queue = new DabPreviewQueue(2);
+    const seenExtra: boolean[] = [];
+    const first = queue.getOrEnqueue(compoundProc, 'ink', {
+      peekCachedTipPixels: (p) => resolver.peekCached(p),
+      peekCachedExtraAssets: (p) => resolver.peekExtraAssets(p),
+      ensureTipReady: (p) => resolver.ensureReady(p).then((r) => r.ok),
+      renderWithTip: (_p, _v, _tip, extra) => {
+        seenExtra.push(Boolean(extra?.texturePixels && extra?.maskingTipPixels));
+        return extra?.texturePixels && extra?.maskingTipPixels ? 'data:png:compound:ready' : null;
+      },
+    });
+    expect(first.resolved).toBe(false);
+    await queue.drainForTest();
+    expect(resolver.resolve(compoundProc).status).toBe('procedural');
+    const second = queue.getOrEnqueue(compoundProc, 'ink', {
+      peekCachedTipPixels: (p) => resolver.peekCached(p),
+      peekCachedExtraAssets: (p) => resolver.peekExtraAssets(p),
+      ensureTipReady: (p) => resolver.ensureReady(p).then((r) => r.ok),
+      renderWithTip: () => null,
+    });
+    expect(second.resolved).toBe(true);
+    expect(second.dataUrl).toBe('data:png:compound:ready');
+    expect(seenExtra).toEqual([true]);
+    expect(dabPreviewCacheKey(compoundProc, 'ink')).not.toBe(dabPreviewCacheKey(BUILTIN_DAB_PRESETS[0], 'ink'));
+  });
 });

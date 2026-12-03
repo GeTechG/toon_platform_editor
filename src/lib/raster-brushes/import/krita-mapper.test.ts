@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'bun:test';
+import { DAB_SIZE, DAB_STRIDE, StrokeInterpolator } from '../interpolator';
+import { renderDabsToRgba } from '../renderer';
 import { validateRasterBrushPresetBodyV1 } from '../schema';
 import { encodeGbrV2 } from './gbr';
 import { importKritaFiles } from './krita';
+import { md5Hex } from './md5';
 import { encodePngRgba } from './png';
 import { writeZip } from './zip';
 
@@ -40,7 +43,7 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(validateRasterBrushPresetBodyV1(item.preset).ok).toBe(true);
   });
 
-  it('maps MaskGenerator type="rect" to square, enforces symmetric fade for Supported, and downgrades asymmetric fade or soft id to Approximated (J1-O6)', async () => {
+  it('maps MaskGenerator type="rect" and Stage 1 features (asymmetric fade, soft/gauss falloff, spikes, density/randomness) as Supported', async () => {
     const symSquare = await makeKpp(`<Preset name="Chisel Square" paintopid="paintbrush" version="5.0">
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" angle="45"><MaskGenerator id="default" type="rect" radius="10" ratio="0.5" hfade="0.9" vfade="0.9"/></Brush>]]></param>
     </Preset>`);
@@ -52,27 +55,39 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
       expect(sqRes.items[0].preset.tip.aspect).toBeCloseTo(0.5, 4);
       expect(sqRes.items[0].preset.tip.hardness).toBeCloseTo(0.9, 4);
       expect(sqRes.items[0].preset.tip.angleDeg).toBe(45);
+      expect(sqRes.items[0].preset.tip.falloff).toBe('default');
     }
 
     const asymFade = await makeKpp(`<Preset name="Asym Soft" paintopid="paintbrush" version="5.0">
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" radius="10" ratio="1" hfade="0.9" vfade="0.2"/></Brush>]]></param>
     </Preset>`);
     const asymRes = await importKritaFiles([{ name: 'asym.kpp', bytes: asymFade }]);
-    expect(asymRes.items[0].status).toBe('approximated');
-    expect(asymRes.items[0].requiresOptIn).toBe(true);
-    expect(asymRes.items[0].defaultSelected).toBe(false);
-    expect(asymRes.items[0].omittedFeatures.some((f) => f.includes('AsymmetricFade'))).toBe(true);
+    expect(asymRes.items[0].status).toBe('supported');
+    expect(asymRes.items[0].omittedFeatures).toEqual([]);
+    if (asymRes.items[0].preset?.tip.kind === 'procedural') {
+      expect(asymRes.items[0].preset.tip.falloff).toBe('default');
+      expect(asymRes.items[0].preset.tip.fadeX).toBeCloseTo(0.9, 4);
+      expect(asymRes.items[0].preset.tip.fadeY).toBeCloseTo(0.2, 4);
+    }
     expect(validateRasterBrushPresetBodyV1(asymRes.items[0].preset).ok).toBe(true);
 
     const softCurveMask = await makeKpp(`<Preset name="Soft Curve Mask" paintopid="paintbrush" version="5.0">
-      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="soft" type="circle" radius="10" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" density="0.7" randomness="0.3"><MaskGenerator id="soft" type="circle" radius="10" ratio="1" hfade="0.5" vfade="0.5" spikes="5" softness_curve="0,1;0.5,0.4;1,0;"/></Brush>]]></param>
     </Preset>`);
     const softRes = await importKritaFiles([{ name: 'soft.kpp', bytes: softCurveMask }]);
-    expect(softRes.items[0].status).toBe('approximated');
-    expect(softRes.items[0].omittedFeatures.some((f) => f.includes('MaskId:soft'))).toBe(true);
+    expect(softRes.items[0].status).toBe('supported');
+    expect(softRes.items[0].omittedFeatures).toEqual([]);
+    if (softRes.items[0].preset?.tip.kind === 'procedural') {
+      expect(softRes.items[0].preset.tip.falloff).toBe('soft');
+      expect(softRes.items[0].preset.tip.spikes).toBe(5);
+      expect(softRes.items[0].preset.tip.density).toBeCloseTo(0.7, 4);
+      expect(softRes.items[0].preset.tip.randomness).toBeCloseTo(0.3, 4);
+      expect(softRes.items[0].preset.tip.softnessCurve).toEqual([[0, 1], [0.5, 0.4], [1, 0]]);
+    }
+    expect(validateRasterBrushPresetBodyV1(softRes.items[0].preset).ok).toBe(true);
   });
 
-  it('classifies dynamic Opacity in Wash mode as opt-in Approximated without emitting forbidden dynamics.opacity', async () => {
+  it('supports dynamic Opacity in Wash mode via ALPHA_DARKEN without omitted features', async () => {
     const washDynOpacity = await makeKpp(`<Preset name="Wash Dynamic Opacity" paintopid="paintbrush" version="5.0">
       <param name="PaintOpAction">2</param>
       <param name="OpacityValue">0.7</param>
@@ -84,18 +99,19 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
 
     const res = await importKritaFiles([{ name: 'wash-dyn.kpp', bytes: washDynOpacity }]);
     const item = res.items[0];
-    expect(item.status).toBe('approximated');
-    expect(item.requiresOptIn).toBe(true);
-    expect(item.defaultSelected).toBe(false);
-    expect(item.omittedFeatures).toContain('Wash dynamic opacity');
+    expect(item.status).toBe('supported');
+    expect(item.requiresOptIn).toBe(false);
+    expect(item.defaultSelected).toBe(true);
+    expect(item.omittedFeatures).toEqual([]);
     expect(item.preset?.paint.mode).toBe('wash');
-    expect(item.preset?.dynamics?.opacity).toBeUndefined();
+    expect(item.preset?.dynamics?.opacity?.bindings[0].sensor).toBe('pressure');
     expect(item.preset?.dynamics?.flow?.bindings[0].sensor).toBe('pressure');
     expect(validateRasterBrushPresetBodyV1(item.preset).ok).toBe(true);
   });
 
-  it('never silently substitutes 1.0 for unsupported active sensors (Fade, Time, Perspective)', async () => {
+  it('maps fade and time sensors natively while still omitting unsupported Perspective without substituting 1.0', async () => {
     const fadeSensorKpp = await makeKpp(`<Preset name="Fade Pencil" paintopid="paintbrush" version="5.0">
+      <param name="PaintOpAction">2</param>
       <param name="PressureSize">true</param>
       <param name="SizeSensor"><![CDATA[<params id="fade"><param name="curve">0,0;1,1;</param></params>]]></param>
       <param name="PressureFlow">true</param>
@@ -107,12 +123,9 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     const item = res.items[0];
     expect(item.status).toBe('approximated');
     expect(item.requiresOptIn).toBe(true);
-    expect(item.omittedFeatures).toContain('Size:fade');
-    expect(item.omittedFeatures).toContain('Flow:time');
-    expect(item.omittedFeatures).toContain('Flow:perspective');
-    // Crucially: no bogus pressure or constant 1.0 channel was fabricated!
-    expect(item.preset?.dynamics?.size).toBeUndefined();
-    expect(item.preset?.dynamics?.flow).toBeUndefined();
+    expect(item.preset?.dynamics?.size?.bindings[0]?.sensor).toBe('fade');
+    expect(item.preset?.dynamics?.flow?.bindings.map((b) => b.sensor)).toEqual(['time']);
+    expect(item.omittedFeatures).toEqual(['Flow:perspective']);
     expect(validateRasterBrushPresetBodyV1(item.preset).ok).toBe(true);
   });
 
@@ -246,6 +259,7 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
       <param name="SizecommonCurve"><![CDATA[0,0.7;1,1;]]></param>
       <param name="SizeSensor"><![CDATA[<!DOCTYPE params> <params id="sensorslist"><ChildSensor id="speed"/><ChildSensor id="pressure"><curve>0,0.1;1,1;</curve></ChildSensor></params>]]></param>
       <param name="PressureFlow">true</param>
+      <param name="PaintOpAction">2</param>
       <param name="FlowUseCurve">true</param>
       <param name="FlowUseSameCurve">false</param>
       <param name="FlowValue">1</param>
@@ -263,7 +277,7 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(diffRes.items[0].preset?.dynamics?.flow?.combine).toBe('max');
     expect(diffRes.items[0].preset?.dynamics?.flow?.bindings.map((b) => b.sensor)).toEqual(['pressure', 'tiltMagnitude']);
 
-    // 3. curveMode 3 -> min; curveMode 1 (Add) and 4 (Difference) -> Approximated omission when multi-sensor
+    // 3. curveMode 3 -> min; curveMode 1 (Add) and 4 (Difference) -> Supported in Stage 1
     const minModeKpp = await makeKpp(`<Preset name="MinMode" paintopid="paintbrush" version="5.0">
       <param name="PressureSize">true</param>
       <param name="SizecurveMode">3</param>
@@ -274,16 +288,16 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(minRes.items[0].preset?.dynamics?.size?.combine).toBe('min');
 
     for (const [mode, label] of [['1', 'add'], ['4', 'difference']] as const) {
-      const unsupModeKpp = await makeKpp(`<Preset name="Mode-${label}" paintopid="paintbrush" version="5.0">
+      const supModeKpp = await makeKpp(`<Preset name="Mode-${label}" paintopid="paintbrush" version="5.0">
         <param name="PressureSize">true</param>
         <param name="SizeUseSameCurve">false</param>
         <param name="SizecurveMode">${mode}</param>
         <param name="SizeSensor"><![CDATA[<params id="sensorslist"><ChildSensor id="speed"/><ChildSensor id="pressure"/></params>]]></param>
         <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
       </Preset>`);
-      const modeRes = await importKritaFiles([{ name: `mode-${label}.kpp`, bytes: unsupModeKpp }]);
-      expect(modeRes.items[0].status).toBe('approximated');
-      expect(modeRes.items[0].omittedFeatures).toContain(`Size:curveMode(${label})`);
+      const modeRes = await importKritaFiles([{ name: `mode-${label}.kpp`, bytes: supModeKpp }]);
+      expect(modeRes.items[0].status).toBe('supported');
+      expect(modeRes.items[0].preset?.dynamics?.size?.combine).toBe(label);
     }
 
     // 4. Legacy shared curve without commonCurve: explicit UseSameCurve=true and omitted UseSameCurve both default to shared curve seeded from last sensor with <curve>
@@ -415,9 +429,10 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
 
     const enabledRes = await importKritaFiles([{ name: 'wash-enabled.kpp', bytes: washEnabledOpacity }]);
     const enabledItem = enabledRes.items[0];
-    expect(enabledItem.status).toBe('approximated');
-    expect(enabledItem.omittedFeatures).toContain('Wash dynamic opacity');
-    expect(enabledItem.preset?.dynamics?.opacity).toBeUndefined();
+    expect(enabledItem.status).toBe('supported');
+    expect(enabledItem.omittedFeatures).toEqual([]);
+    expect(enabledItem.preset?.dynamics?.opacity?.bindings[0]?.sensor).toBe('pressure');
+    expect(enabledItem.preset?.dynamics?.opacity?.strength).toBeCloseTo(0.9, 4);
   });
 
   it('maps PressureRotation fuzzy/fuzzydab and drawingangle sensors, honors disabled flags, and propagates XXE', async () => {
@@ -480,7 +495,7 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
     expect(xxeRes.items).toHaveLength(0);
     expect(xxeRes.errors[0]?.code).toBe('XML_FORBIDDEN_DECLARATION');
 
-    // Non-identity curve, drawingangle settings, multi-sensor rotation, and unsupported rotation sensors -> Approximated (F3)
+    // Custom rotation curve, drawingangle settings, multi-sensor rotation, and extra rotation sensors -> Supported via Stage 1 fields
     const fuzzyCustomCurve = await makeKpp(`<Preset name="Fuzzy Custom Curve" paintopid="paintbrush" version="5.0">
       <param name="PressureRotation">true</param>
       <param name="RotationUseCurve">true</param>
@@ -489,38 +504,437 @@ describe('Krita paintbrush mapper & 5-status classifier (Seam 4, Task 2.2)', () 
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="0.35" hfade="0.5" vfade="0.5"/></Brush>]]></param>
     </Preset>`);
     const fuzzyCurveRes = await importKritaFiles([{ name: 'fuzzy-curve.kpp', bytes: fuzzyCustomCurve }]);
-    expect(fuzzyCurveRes.items[0].status).toBe('approximated');
-    expect(fuzzyCurveRes.items[0].omittedFeatures).toContain('Rotation:curve');
+    expect(fuzzyCurveRes.items[0].status).toBe('supported');
+    expect(fuzzyCurveRes.items[0].preset?.dynamics?.rotation?.bindings[0]?.sensor).toBe('random');
+    expect(fuzzyCurveRes.items[0].preset?.dynamics?.rotation?.bindings[0]?.curve).toEqual([[0, 0.5], [1, 0.5]]);
 
-    // Legacy shared rotation curve: RotationUseSameCurve=true without RotationcommonCurve must still read sensor <curve> (F3)
     const fuzzyLegacySharedCurve = await makeKpp(`<Preset name="Fuzzy Legacy Shared Curve" paintopid="paintbrush" version="5.0">
       <param name="PressureRotation">true</param>
       <param name="RotationUseCurve">true</param>
       <param name="RotationUseSameCurve">true</param>
-      <param name="RotationValue">1</param>
+      <param name="RotationValue">0.75</param>
       <param name="RotationSensor"><![CDATA[<params id="fuzzy"><curve>0,0.5;1,0.5;</curve></params>]]></param>
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="0.35" hfade="0.5" vfade="0.5"/></Brush>]]></param>
     </Preset>`);
     const fuzzyLegacyRes = await importKritaFiles([{ name: 'fuzzy-legacy-curve.kpp', bytes: fuzzyLegacySharedCurve }]);
-    expect(fuzzyLegacyRes.items[0].status).toBe('approximated');
-    expect(fuzzyLegacyRes.items[0].omittedFeatures).toContain('Rotation:curve');
+    expect(fuzzyLegacyRes.items[0].status).toBe('supported');
+    expect(fuzzyLegacyRes.items[0].preset?.dynamics?.rotation?.strength).toBeCloseTo(0.75, 4);
+    expect(fuzzyLegacyRes.items[0].preset?.dynamics?.rotation?.bindings[0]?.curve).toEqual([[0, 0.5], [1, 0.5]]);
 
     const lockedDrawingAngle = await makeKpp(`<Preset name="Locked Drawing Angle" paintopid="paintbrush" version="5.0">
       <param name="PressureRotation">true</param>
-      <param name="RotationSensor"><![CDATA[<params id="drawingangle" lockedAngleMode="1" angleOffset="90"/>]]></param>
+      <param name="RotationSensor"><![CDATA[<params id="drawingangle" lockedAngleMode="1" angleOffset="90" fanCornersEnabled="1" fanCornersStep="45"/>]]></param>
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="0.35" hfade="0.5" vfade="0.5"/></Brush>]]></param>
     </Preset>`);
     const lockedRes = await importKritaFiles([{ name: 'locked-angle.kpp', bytes: lockedDrawingAngle }]);
-    expect(lockedRes.items[0].status).toBe('approximated');
-    expect(lockedRes.items[0].omittedFeatures).toContain('Rotation:drawingangle-settings');
+    expect(lockedRes.items[0].status).toBe('supported');
+    expect(lockedRes.items[0].preset?.stroke.rotationMode).toBe('follow');
+    expect(lockedRes.items[0].preset?.stroke.drawingAngle).toEqual({
+      offsetDeg: 90,
+      locked: true,
+      fanCorners: true,
+      fanCornersStepDeg: 45,
+    });
 
-    const unsupRotSensor = await makeKpp(`<Preset name="Ascension Rotation" paintopid="paintbrush" version="5.0">
+    const ascensionRot = await makeKpp(`<Preset name="Ascension Rotation" paintopid="paintbrush" version="5.0">
       <param name="PressureRotation">true</param>
       <param name="RotationSensor"><![CDATA[<params id="ascension"/>]]></param>
       <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="0.35" hfade="0.5" vfade="0.5"/></Brush>]]></param>
     </Preset>`);
-    const unsupRotRes = await importKritaFiles([{ name: 'ascension.kpp', bytes: unsupRotSensor }]);
-    expect(unsupRotRes.items[0].status).toBe('approximated');
-    expect(unsupRotRes.items[0].omittedFeatures).toContain('Rotation:ascension');
+    const ascRes = await importKritaFiles([{ name: 'ascension.kpp', bytes: ascensionRot }]);
+    expect(ascRes.items[0].status).toBe('supported');
+    expect(ascRes.items[0].preset?.dynamics?.rotation?.bindings[0]?.sensor).toBe('tiltAngle');
+  });
+
+  it('maps Stage 1 AutoSpacing, Sharpness, Mirror, Scatter X/Y, Ratio/Softness/Spacing, cubic corner points, and Krita velocityNorm=30 (Task 4.1)', async () => {
+    const kpp = await makeKpp(`<Preset name="Full Stage 1" paintopid="paintbrush" version="5.0">
+      <param name="PaintOpAction">2</param>
+      <param name="Spacing/Isotropic">true</param>
+      <param name="PressureSharpness">true</param>
+      <param name="SharpnessUseCurve">true</param>
+      <param name="SharpnessValue">0.22</param>
+      <param name="Sharpness/softness">35</param>
+      <param name="Sharpness/alignoutline">true</param>
+      <param name="SharpnessSensor"><![CDATA[<params id="speed"><curve>0,1;0.5,0.5,true;1,0;</curve></params>]]></param>
+      <param name="HorizontalMirrorEnabled">true</param>
+      <param name="VerticalMirrorEnabled">false</param>
+      <param name="PressureMirror">true</param>
+      <param name="MirrorSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="PressureScatter">true</param>
+      <param name="ScatterUseCurve">true</param>
+      <param name="ScatterValue">2.5</param>
+      <param name="Scattering/AxisX">true</param>
+      <param name="Scattering/AxisY">false</param>
+      <param name="ScatterSensor"><![CDATA[<params id="fuzzystroke"/>]]></param>
+      <param name="PressureRatio">true</param>
+      <param name="RatioSensor"><![CDATA[<params id="xtilt"/>]]></param>
+      <param name="PressureSoftness">true</param>
+      <param name="SoftnessSensor"><![CDATA[<params id="ytilt"/>]]></param>
+      <param name="PressureSpacing">true</param>
+      <param name="SpacingSensor"><![CDATA[<params id="distance" length="250" isPeriodic="true" isAdditiveMode="true"/>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" useAutoSpacing="1" autoSpacingCoeff="0.05"><MaskGenerator id="gauss" type="circle" diameter="24" ratio="0.5" hfade="0.6" vfade="0.6"/></Brush>]]></param>
+    </Preset>`);
+
+    const res = await importKritaFiles([{ name: 'stage1.kpp', bytes: kpp }]);
+    expect(res.errors).toHaveLength(0);
+    const item = res.items[0];
+    expect(item.status).toBe('supported');
+    expect(item.omittedFeatures).toEqual([]);
+    const p = item.preset!;
+    expect(validateRasterBrushPresetBodyV1(p).ok).toBe(true);
+    expect(p.curveInterpolation).toBe('cubic');
+    expect(p.strengthMode).toBe('scale');
+    expect(p.velocityNormPxPerMs).toBe(30);
+    expect(p.stroke.autoSpacing).toEqual({ enabled: true, coeff: 0.05, isotropic: true });
+    expect(p.sharpness).toEqual({ softness: 35, alignOutline: true, threshold: 0.22 });
+    expect(p.dynamics?.sharpness?.bindings[0]?.curve).toEqual([[0, 1], [0.5, 0.5, true], [1, 0]]);
+    if (p.tip.kind === 'procedural') {
+      expect(p.tip.falloff).toBe('gauss');
+      expect(p.tip.mirrorX).toBe(true);
+      expect(p.tip.mirrorY ?? false).toBe(false);
+    }
+    expect(p.dynamics?.mirror?.bindings[0]?.sensor).toBe('pressure');
+    expect(p.stroke.scatterAxisX).toBe(true);
+    expect(p.stroke.scatterAxisY).toBe(false);
+    expect(p.stroke.scatterRadius).toBeCloseTo(2.5, 4);
+    expect(p.dynamics?.scatter?.bindings[0]?.sensor).toBe('randomStroke');
+    expect(p.dynamics?.ratio?.bindings[0]?.sensor).toBe('tiltX');
+    expect(p.dynamics?.softness?.bindings[0]?.sensor).toBe('tiltY');
+    expect(p.dynamics?.spacing?.bindings[0]).toEqual({
+      sensor: 'distance',
+      curve: [[0, 0], [1, 1]],
+      length: 250,
+      periodic: true,
+      additiveMode: true,
+    });
+  });
+
+  it('imports Ink_Pen_Texturized as Supported with crisp thresholded stroke rendering and proper speed taper (Task 4.2)', async () => {
+    const inkPenKpp = await makeKpp(`<Preset name="d) Ink Pen Texturized" embedded_resources="0" paintopid="paintbrush">
+      <param name="CompositeOp" type="string"><![CDATA[normal]]></param>
+      <param name="EraserMode" type="internal">false</param>
+      <param name="PaintOpAction" type="internal">2</param>
+      <param name="OpacityValue" type="internal">1</param>
+      <param name="OpacityUseCurve" type="internal">false</param>
+      <param name="FlowValue" type="internal">0.6</param>
+      <param name="FlowUseCurve" type="internal">false</param>
+      <param name="PressureSize" type="internal">true</param>
+      <param name="SizeUseCurve" type="internal">true</param>
+      <param name="SizeUseSameCurve" type="internal">false</param>
+      <param name="SizeValue" type="internal">0.9</param>
+      <param name="SizecurveMode" type="internal">0</param>
+      <param name="SizeSensor"><![CDATA[<!DOCTYPE params> <params id="sensorslist"><ChildSensor id="speed"><curve>0,1;0.102174,0.0150754;</curve></ChildSensor><ChildSensor id="pressure"><curve>0,0.331658;0.576744,0.557789;0.739535,1;1,0.236181;</curve></ChildSensor></params>]]></param>
+      <param name="PressureRotation" type="internal">true</param>
+      <param name="RotationUseCurve" type="internal">true</param>
+      <param name="RotationUseSameCurve" type="internal">false</param>
+      <param name="RotationValue" type="internal">1</param>
+      <param name="RotationSensor"><![CDATA[<!DOCTYPE params> <params id="fuzzy"><curve>0,0;1,1;</curve></params>]]></param>
+      <param name="PressureSharpness" type="internal">true</param>
+      <param name="SharpnessUseCurve" type="internal">false</param>
+      <param name="SharpnessValue" type="internal">0.22</param>
+      <param name="Sharpness/softness" type="internal">35</param>
+      <param name="Sharpness/alignoutline" type="internal">false</param>
+      <param name="Spacing/Isotropic" type="internal">false</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" angle="0" BrushVersion="2" autoSpacingCoeff="0.05" density="1" spacing="0.1" randomness="0" useAutoSpacing="1"><MaskGenerator vfade="0.5" type="circle" diameter="20" ratio="0.35" antialiasEdges="0" hfade="0.5" spikes="2" id="default"/></Brush>]]></param>
+    </Preset>`);
+
+    const res = await importKritaFiles([{ name: 'Ink_Pen_Texturized.kpp', bytes: inkPenKpp }]);
+    expect(res.errors).toHaveLength(0);
+    const item = res.items[0];
+    expect(item.status).toBe('supported');
+    expect(item.omittedFeatures).toEqual([]);
+    expect(item.requiresOptIn).toBe(false);
+    const preset = item.preset!;
+    expect(validateRasterBrushPresetBodyV1(preset).ok).toBe(true);
+    expect(preset.velocityNormPxPerMs).toBe(30);
+    expect(preset.curveInterpolation).toBe('cubic');
+    expect(preset.strengthMode).toBe('scale');
+    expect(preset.sharpness).toEqual({ softness: 35, alignOutline: false, threshold: 0.22 });
+    expect(preset.stroke.autoSpacing).toEqual({ enabled: true, coeff: 0.05, isotropic: false });
+
+    // Normal drawing stroke (~1 px/ms, pressure=0.7): size stays healthy (> 8px, no collapse to 2px)
+    const normalStroke = new StrokeInterpolator(preset, { seed: 101 });
+    normalStroke.pushBatch([
+      { x: 20, y: 40, pressure: 0.7, timeStamp: 0, pointerType: 'pen' },
+      { x: 36, y: 40, pressure: 0.7, timeStamp: 16, pointerType: 'pen' },
+      { x: 52, y: 40, pressure: 0.7, timeStamp: 32, pointerType: 'pen' },
+      { x: 68, y: 40, pressure: 0.7, timeStamp: 48, pointerType: 'pen' },
+      { x: 84, y: 40, pressure: 0.7, timeStamp: 64, pointerType: 'pen' },
+    ]);
+    expect(normalStroke.count).toBeGreaterThan(20);
+    const lastNormalSize = normalStroke.dabs()[(normalStroke.count - 1) * DAB_STRIDE + DAB_SIZE];
+    expect(lastNormalSize).toBeGreaterThan(8);
+
+    // Render normal stroke: crisp high-contrast ink core & sharp thresholded edge
+    const rgba = new Uint8ClampedArray(110 * 80 * 4);
+    renderDabsToRgba(rgba, 110, 80, normalStroke.dabs(), 0, normalStroke.count, preset, '#111111');
+    let fullCorePixels = 0;
+    let softEdgePixels = 0;
+    for (let i = 3; i < rgba.length; i += 4) {
+      if (rgba[i] === 255) fullCorePixels++;
+      else if (rgba[i] > 0 && rgba[i] < 200) softEdgePixels++;
+    }
+    expect(fullCorePixels).toBeGreaterThan(150);
+    expect(fullCorePixels).toBeGreaterThan(softEdgePixels);
+
+    // Fast flick (> 15 px/ms) tapers size down cleanly (< 4px)
+    const flickStroke = new StrokeInterpolator(preset, { seed: 102 });
+    flickStroke.pushBatch([
+      { x: 10, y: 10, pressure: 0.7, timeStamp: 0, pointerType: 'pen' },
+      { x: 210, y: 10, pressure: 0.7, timeStamp: 10, pointerType: 'pen' },
+    ]);
+    const lastFlickSize = flickStroke.dabs()[(flickStroke.count - 1) * DAB_STRIDE + DAB_SIZE];
+    expect(lastFlickSize).toBeLessThan(4);
+  });
+
+  it('extracts Texture/Pattern (inline base64 PNG/PAT & .bundle patterns/) and maps TexturingMode + Strength dynamics (Task 6.1)', async () => {
+    const texPng = await encodePngRgba(4, 4, new Uint8ClampedArray(4 * 4 * 4).fill(180));
+    const texB64 = Buffer.from(texPng).toString('base64');
+
+    // 1. Embedded base64 PNG texture + Height TexturingMode=12 + PressureTexture/Strength/
+    const kppInlineTex = await makeKpp(`<Preset name="Textured Chalk" paintopid="paintbrush" version="5.0">
+      <param name="Texture/Pattern/Enabled">true</param>
+      <param name="Texture/Pattern/Pattern">${texB64}</param>
+      <param name="Texture/Pattern/Scale">1.5</param>
+      <param name="Texture/Pattern/Brightness">-0.1</param>
+      <param name="Texture/Pattern/Contrast">1.2</param>
+      <param name="Texture/Pattern/NeutralPoint">0.5</param>
+      <param name="Texture/Pattern/Invert">true</param>
+      <param name="Texture/Pattern/CutoffPolicy">1</param>
+      <param name="Texture/Pattern/CutoffLeft">20</param>
+      <param name="Texture/Pattern/CutoffRight">220</param>
+      <param name="Texture/Pattern/OffsetX">5</param>
+      <param name="Texture/Pattern/OffsetY">7</param>
+      <param name="Texture/Pattern/isRandomOffsetX">true</param>
+      <param name="Texture/Pattern/isRandomOffsetY">false</param>
+      <param name="Texture/Pattern/TexturingMode">12</param>
+      <param name="Texture/Pattern/UseSoftTexturing">true</param>
+      <param name="PressureTexture/Strength/">true</param>
+      <param name="Texture/Strength/Value">0.85</param>
+      <param name="Texture/Strength/UseCurve">true</param>
+      <param name="Texture/Strength/Sensor"><![CDATA[<params id="pressure"><curve>0,0.2;1,1;</curve></params>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+
+    const inlineRes = await importKritaFiles([{ name: 'tex-inline.kpp', bytes: kppInlineTex }]);
+    expect(inlineRes.errors).toHaveLength(0);
+    const it1 = inlineRes.items[0];
+    expect(it1.status).toBe('supported');
+    expect(it1.omittedFeatures).toEqual([]);
+    expect(it1.preset?.texture).toMatchObject({
+      mode: 'height',
+      scale: 1.5,
+      brightness: -0.1,
+      contrast: 1.2,
+      neutralPoint: 0.5,
+      invert: true,
+      cutoffPolicy: 1,
+      cutoffLeft: 20,
+      cutoffRight: 220,
+      offsetX: 5,
+      offsetY: 7,
+      randomOffsetX: true,
+      randomOffsetY: false,
+      softTexturing: true,
+    });
+    expect(inlineRes.assets[it1.preset!.texture!.assetHash]?.width).toBe(4);
+    expect(it1.preset?.dynamics?.textureStrength?.strength).toBeCloseTo(0.85, 4);
+    expect(validateRasterBrushPresetBodyV1(it1.preset!).ok).toBe(true);
+
+    // 2. .bundle with patterns/grain.png + TexturingMode=3 (gradient) -> Approximated with Texture:gradient
+    const gradKpp = await makeKpp(`<Preset name="Gradient Tex" paintopid="paintbrush" version="5.0">
+      <param name="Texture/Pattern/Enabled">true</param>
+      <param name="Texture/Pattern/PatternFileName">grain.png</param>
+      <param name="Texture/Pattern/TexturingMode">3</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const manifest = `<?xml version="1.0"?>
+      <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+        <manifest:file-entry manifest:media-type="patterns" manifest:full-path="patterns/grain.png"/>
+        <manifest:file-entry manifest:media-type="paintoppresets" manifest:full-path="paintoppresets/grad.kpp"/>
+      </manifest:manifest>`;
+    const texBundle = await writeZip([
+      { path: 'META-INF/manifest.xml', bytes: enc(manifest), compress: true },
+      { path: 'patterns/grain.png', bytes: texPng, compress: false },
+      { path: 'paintoppresets/grad.kpp', bytes: gradKpp, compress: false },
+    ]);
+    const bundleRes = await importKritaFiles([{ name: 'tex.bundle', bytes: texBundle }]);
+    expect(bundleRes.items[0].status).toBe('approximated');
+    expect(bundleRes.items[0].omittedFeatures).toContain('Texture:gradient');
+
+    // 3. Missing external pattern -> Missing resources
+    const missingPatKpp = await makeKpp(`<Preset name="Missing Pattern" paintopid="paintbrush" version="5.0">
+      <param name="Texture/Pattern/Enabled">true</param>
+      <param name="Texture/Pattern/PatternFileName">nonexistent.pat</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const missRes = await importKritaFiles([{ name: 'miss-pat.kpp', bytes: missingPatKpp }]);
+    expect(missRes.items[0].status).toBe('missing-resources');
+    expect(missRes.items[0].missingResources).toContain('nonexistent.pat');
+  });
+
+  it('imports Krita MaskingBrush/Preset/* sub-brush with tip resolution and downgrades nested masking (Task 6.2)', async () => {
+    const maskGbr = encodeGbrV2({
+      name: 'MaskTooth',
+      width: 4,
+      height: 4,
+      bpp: 1,
+      spacing: 25,
+      pixels: new Uint8Array(16).fill(200),
+    });
+    const maskGbrMd5 = md5Hex(maskGbr);
+    const kppMasking = await makeKpp(`<Preset name="Dual Ink" paintopid="paintbrush" version="5.0">
+      <param name="MaskingBrush/Enabled">true</param>
+      <param name="MaskingBrush/MaskingCompositeOp">multiply</param>
+      <param name="MaskingBrush/UseMasterSize">true</param>
+      <param name="MaskingBrush/MasterSizeCoeff">1.4</param>
+      <param name="MaskingBrush/Preset/OpacityValue">0.8</param>
+      <param name="MaskingBrush/Preset/PressureSize">true</param>
+      <param name="MaskingBrush/Preset/SizeSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="MaskingBrush/Preset/brush_definition"><![CDATA[<Brush type="gbr_brush" filename="tooth.gbr" md5sum="${maskGbrMd5}" spacing="0.2"/>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="24" ratio="1" hfade="0.8" vfade="0.8"/></Brush>]]></param>
+    </Preset>`);
+
+    const res = await importKritaFiles([
+      { name: 'dual.kpp', bytes: kppMasking },
+      { name: 'tooth.gbr', bytes: maskGbr },
+    ]);
+    expect(res.errors).toHaveLength(0);
+    const item = res.items[0];
+    expect(item.status).toBe('supported');
+    expect(item.omittedFeatures).toEqual([]);
+    expect(item.preset?.maskingBrush?.compositeOp).toBe('multiply');
+    expect(item.preset?.maskingBrush?.useMasterSize).toBe(true);
+    expect(item.preset?.maskingBrush?.masterSizeCoeff).toBeCloseTo(1.4, 4);
+    expect(item.preset?.maskingBrush?.preset.tip.kind).toBe('bitmap');
+    expect(validateRasterBrushPresetBodyV1(item.preset!).ok).toBe(true);
+
+    // Nested MaskingBrush inside MaskingBrush/Preset MUST be omitted (depth <= 1) -> Approximated
+    const nestedKpp = await makeKpp(`<Preset name="Nested Mask" paintopid="paintbrush" version="5.0">
+      <param name="MaskingBrush/Enabled">true</param>
+      <param name="MaskingBrush/Preset/MaskingBrush/Enabled">true</param>
+      <param name="MaskingBrush/Preset/brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.2"><MaskGenerator id="default" type="circle" diameter="10" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const nestedRes = await importKritaFiles([{ name: 'nested.kpp', bytes: nestedKpp }]);
+    expect(nestedRes.items[0].status).toBe('approximated');
+    expect(nestedRes.items[0].omittedFeatures).toContain('MaskedBrush:nested');
+    expect(validateRasterBrushPresetBodyV1(nestedRes.items[0].preset!).ok).toBe(true);
+  });
+
+  it('imports Airbrush, HSV/Darken, Predefined Adjustments/LightnessMap, and CompositeOp cleanly (Task 6.3)', async () => {
+    const kpp63 = await makeKpp(`<Preset name="Krita Full 6.3" paintopid="paintbrush" version="5.0">
+      <param name="CompositeOp">multiply</param>
+      <param name="PaintOpAction">2</param>
+      <param name="OpacityValue">0.9</param>
+      <param name="FlowValue">0.8</param>
+      <param name="Airbrush">true</param>
+      <param name="AirbrushRate">12</param>
+      <param name="AirbrushIgnoreSpacing">true</param>
+      <param name="PressureRate">true</param>
+      <param name="RateSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="Pressureh">true</param>
+      <param name="hUseCurve">true</param>
+      <param name="hSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="Pressures">true</param>
+      <param name="sUseCurve">true</param>
+      <param name="sSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="Pressurev">true</param>
+      <param name="vUseCurve">true</param>
+      <param name="vSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="PressureDarken">true</param>
+      <param name="DarkenUseCurve">true</param>
+      <param name="DarkenSensor"><![CDATA[<params id="pressure"/>]]></param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+
+    const res63 = await importKritaFiles([{ name: 'full63.kpp', bytes: kpp63 }]);
+    expect(res63.errors).toHaveLength(0);
+    const it = res63.items[0];
+    expect(it.status).toBe('supported');
+    expect(it.omittedFeatures).toEqual([]);
+    expect(it.preset?.paint.blendOp).toBe('multiply');
+    expect(it.preset?.stroke.airbrush).toEqual({ rateHz: 12, ignoreSpacing: true });
+    expect(it.preset?.dynamics?.rate).toBeDefined();
+    expect(it.preset?.dynamics?.hue).toBeDefined();
+    expect(it.preset?.dynamics?.saturation).toBeDefined();
+    expect(it.preset?.dynamics?.value).toBeDefined();
+    expect(it.preset?.dynamics?.darken).toBeDefined();
+    expect(validateRasterBrushPresetBodyV1(it.preset!).ok).toBe(true);
+
+    // Predefined brush: BrushVersion=1 (scale *= 2), AdjustmentVersion=1 (*2 scaling), BrushApplication=2 (LightnessMap)
+    const tipGbr = encodeGbrV2({
+      name: 'PreTip',
+      width: 10,
+      height: 10,
+      bpp: 4,
+      spacing: 25,
+      pixels: new Uint8Array(10 * 10 * 4).fill(180),
+    });
+    const tipMd5 = md5Hex(tipGbr);
+    const preKpp = await makeKpp(`<Preset name="Predef Adj" paintopid="paintbrush" version="5.0">
+      <param name="LightnessStrengthValue">0.7</param>
+      <param name="ColorSource/Type">plain</param>
+      <param name="CompositeOp">burn</param>
+      <param name="brush_definition"><![CDATA[<Brush type="gbr_brush" filename="pre.gbr" md5sum="${tipMd5}" BrushVersion="1" scale="1" spacing="0.2" BrushApplication="2" BrightnessAdjustment="0.15" ContrastAdjustment="-0.1" AdjustmentVersion="1"/>]]></param>
+    </Preset>`);
+    const preRes = await importKritaFiles([
+      { name: 'pre.kpp', bytes: preKpp },
+      { name: 'pre.gbr', bytes: tipGbr },
+    ]);
+    expect(preRes.errors).toHaveLength(0);
+    const preIt = preRes.items[0];
+    expect(preIt.status).toBe('supported');
+    expect(preIt.omittedFeatures).toEqual([]);
+    // BrushVersion="1" doubles scale: 10 * (1 * 2) = 20
+    expect(preIt.preset?.size.default).toBeCloseTo(20, 4);
+    expect(preIt.preset?.paint.blendOp).toBe('color-burn');
+    expect(preIt.preset?.tip.kind).toBe('bitmap');
+    expect(preIt.preset?.tip.lightnessMap).toBe(true);
+    expect(preIt.preset?.tip.lightnessStrength).toBeCloseTo(0.7, 4);
+    expect(preIt.preset?.tip.brightness).toBeCloseTo(0.3, 4);
+    // AdjustmentVersion < 2: -0.1*2 = -0.2 -> 1/(1 - (-0.2)) - 1 = -0.16666...
+    expect(preIt.preset?.tip.contrast).toBeCloseTo(-1 / 6, 4);
+
+    // Unsupported CompositeOp still downgrades to approximated
+    const badOpKpp = await makeKpp(`<Preset name="Unsupported Op" paintopid="paintbrush" version="5.0">
+      <param name="CompositeOp">behind</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const badOpRes = await importKritaFiles([{ name: 'badop.kpp', bytes: badOpKpp }]);
+    expect(badOpRes.items[0].status).toBe('approximated');
+    expect(badOpRes.items[0].omittedFeatures).toContain('CompositeOp:behind');
+
+    // Non-plain ColorSource/Type still downgrades to approximated
+    const gradSrcKpp = await makeKpp(`<Preset name="Grad ColorSource" paintopid="paintbrush" version="5.0">
+      <param name="ColorSource/Type">gradient</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const gradSrcRes = await importKritaFiles([{ name: 'gradsrc.kpp', bytes: gradSrcKpp }]);
+    expect(gradSrcRes.items[0].status).toBe('approximated');
+    expect(gradSrcRes.items[0].omittedFeatures).toContain('HSV/Color Dynamics');
+
+    // Krita 5 AirbrushOption/* + double-base64 Texture/Pattern/Pattern regression
+    const texPng = await encodePngRgba(2, 2, new Uint8ClampedArray([
+      255, 255, 255, 255, 128, 128, 128, 255,
+      64, 64, 64, 255, 0, 0, 0, 255,
+    ]));
+    const innerB64 = Buffer.from(texPng).toString('base64');
+    const doubleB64 = Buffer.from(innerB64, 'ascii').toString('base64');
+    const air5Kpp = await makeKpp(`<Preset name="Airbrush5 + DoubleB64" paintopid="paintbrush" version="5.0">
+      <param name="AirbrushOption/isAirbrushing">true</param>
+      <param name="AirbrushOption/rate">25</param>
+      <param name="AirbrushOption/ignoreSpacing">true</param>
+      <param name="Texture/Pattern/Enabled">true</param>
+      <param name="Texture/Pattern/PatternFileName">/home/user/.local/share/krita/patterns//paper.png.pat</param>
+      <param name="Texture/Pattern/Pattern">${doubleB64}</param>
+      <param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1"><MaskGenerator id="default" type="circle" diameter="20" ratio="1" hfade="0.5" vfade="0.5"/></Brush>]]></param>
+    </Preset>`);
+    const air5Res = await importKritaFiles([{ name: 'air5.kpp', bytes: air5Kpp }]);
+    expect(air5Res.errors).toHaveLength(0);
+    expect(air5Res.items[0]?.status).toBe('supported');
+    expect(air5Res.items[0]?.preset?.stroke.airbrush).toEqual({ rateHz: 25, ignoreSpacing: true });
+    expect(air5Res.items[0]?.preset?.texture).toBeDefined();
+    expect(air5Res.assets[air5Res.items[0]!.preset!.texture!.assetHash]?.width).toBe(2);
   });
 });

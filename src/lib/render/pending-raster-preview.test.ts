@@ -434,4 +434,259 @@ describe('FrameComposer ordered pending raster preview', () => {
     // MUST redraw #pendingSettled with acceptedCanvas (888), NOT reuse cached 777!
     expect(draws.some((d) => d.srcBufferId === 888)).toBe(true);
   });
+
+  it('uses alpha=1 on wash scratch compositing when dynamics.opacity is present (ALPHA_DARKEN)', () => {
+    const baseWash = makeDabPreset('wash', 'normal', 0.45, 0.8);
+    const dynWash: RasterBrushPresetBodyV1 = {
+      ...baseWash,
+      dynamics: {
+        opacity: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0], [1, 1]] }] },
+      },
+    };
+    const dabs = makeDab(50, 50, 16, 0.45, 0.8);
+
+    const flatOps = buildPendingLayerOps([
+      { kind: 'dab', id: 1, preset: baseWash, color: '#000000', dabs, count: 1 },
+    ], { scale: 1, dpr: 1 });
+    expect(flatOps[0]?.alpha).toBeCloseTo(0.45, 5);
+
+    const dynOps = buildPendingLayerOps([
+      { kind: 'dab', id: 2, preset: dynWash, color: '#000000', dabs, count: 1 },
+    ], { scale: 1, dpr: 1 });
+    expect(dynOps[0]?.alpha).toBe(1);
+
+    const dynInc = buildLiveDabIncremental({
+      preset: dynWash,
+      color: '#000000',
+      dabs,
+      count: 1,
+    }, { scale: 1, dpr: 1 });
+    expect(dynInc.alpha).toBe(1);
+  });
+
+  it('retains stable rebuildVersion and passes secondaryCount on masked strokes while recomposing mask-only deltas (F3 + F14)', () => {
+    const maskedPreset: RasterBrushPresetBodyV1 = {
+      ...makeDabPreset('wash', 'normal', 0.4, 1),
+      maskingBrush: {
+        compositeOp: 'darken',
+        useMasterSize: false,
+        masterSizeCoeff: 1,
+        preset: makeDabPreset('build-up', 'normal', 0.75, 1),
+      },
+    };
+    const primaryDabs = makeDab(50, 50, 16, 1, 1);
+    const inc1 = buildLiveDabIncremental({
+      preset: maskedPreset,
+      color: '#000000',
+      dabs: primaryDabs,
+      count: 1,
+      maskingDabs: primaryDabs,
+      maskingCount: 1,
+    }, { scale: 1, dpr: 1 });
+    expect(inc1.masked).toBe(true);
+    expect(inc1.secondaryCount).toBe(1);
+    expect(inc1.alpha).toBe(1);
+
+    const inc2MaskGrew = buildLiveDabIncremental({
+      preset: maskedPreset,
+      color: '#000000',
+      dabs: primaryDabs,
+      count: 1,
+      maskingDabs: primaryDabs,
+      maskingCount: 2,
+    }, { scale: 1, dpr: 1 });
+    expect(inc2MaskGrew.rebuildVersion).toBe(inc1.rebuildVersion);
+    expect(inc2MaskGrew.secondaryCount).toBe(2);
+
+    const inc3PrimaryGrew = buildLiveDabIncremental({
+      preset: maskedPreset,
+      color: '#000000',
+      dabs: primaryDabs,
+      count: 2,
+      maskingDabs: primaryDabs,
+      maskingCount: 2,
+    }, { scale: 1, dpr: 1 });
+    expect(inc3PrimaryGrew.rebuildVersion).toBe(inc2MaskGrew.rebuildVersion);
+
+    // FrameComposer drives paintRange & dirtyRect on mask-only growth without resetting #liveMask
+    const { factory, target, buffers } = createFakeComposerHarness();
+    const doc = createDocument();
+    doc.layers[0].kind = 'raster';
+    const viewport = { scale: 1, dpr: 1 };
+    const composer = new FrameComposer(factory);
+    const rangeCalls: Array<[number, number, number | undefined, number | undefined]> = [];
+
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+      live: {
+        id: 8,
+        incremental: {
+          count: 1,
+          secondaryCount: 1,
+          masked: true,
+          rebuildVersion: 0,
+          dirtyRect: (f, t, sf, st) => {
+            rangeCalls.push([f, t, sf, st]);
+            return { x: 40, y: 40, width: 20, height: 20 };
+          },
+          paintRange: (_ctx, f, t, sf, st) => {
+            rangeCalls.push([f, t, sf, st]);
+          },
+        },
+      },
+    });
+    const clearsAfterFrame1 = buffers.reduce((s, b) => s + b.clears, 0);
+    rangeCalls.length = 0;
+
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+      live: {
+        id: 8,
+        incremental: {
+          count: 1,
+          secondaryCount: 2,
+          masked: true,
+          rebuildVersion: 0,
+          dirtyRect: (f, t, sf, st) => {
+            rangeCalls.push([f, t, sf, st]);
+            return { x: 40, y: 40, width: 20, height: 20 };
+          },
+          paintRange: (_ctx, f, t, sf, st) => {
+            rangeCalls.push([f, t, sf, st]);
+          },
+        },
+      },
+    });
+    expect(buffers.reduce((s, b) => s + b.clears, 0)).toBe(clearsAfterFrame1);
+    expect(rangeCalls).toEqual([
+      [1, 1, 1, 2],
+      [1, 1, 1, 2],
+    ]);
+  });
+
+  it('resets and bumps rebuildVersion on wash + copy incremental growth so earlier dabs are not overwritten (F11)', () => {
+    const washCopyPreset: RasterBrushPresetBodyV1 = {
+      ...makeDabPreset('wash', 'normal', 0.5, 1),
+      paint: { mode: 'wash', op: 'normal', opacity: 0.5, flow: 1, blendOp: 'copy' },
+    };
+    const dabs = makeDab(50, 50, 16, 1, 1);
+    const inc1 = buildLiveDabIncremental({ preset: washCopyPreset, color: '#000000', dabs, count: 1 }, { scale: 1, dpr: 1 });
+    const inc2 = buildLiveDabIncremental({ preset: washCopyPreset, color: '#000000', dabs, count: 2 }, { scale: 1, dpr: 1 });
+    expect(inc1.masked).toBe(false);
+    expect(inc2.rebuildVersion).not.toBe(inc1.rebuildVersion);
+  });
+
+  it('disposes retained masked live scratch state when live stroke ends or FrameComposer disposes (F16)', () => {
+    const maskedPreset: RasterBrushPresetBodyV1 = {
+      ...makeDabPreset('wash', 'normal', 0.5, 1),
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: false,
+        masterSizeCoeff: 1,
+        preset: makeDabPreset('build-up', 'normal', 0.5, 1),
+      },
+    };
+    const dabs = makeDab(50, 50, 16, 1, 1);
+    const built = buildLiveDabIncremental({
+      preset: maskedPreset,
+      color: '#000000',
+      dabs,
+      count: 1,
+      maskingDabs: dabs,
+      maskingCount: 1,
+    }, { scale: 1, dpr: 1 });
+    expect(typeof built.dispose).toBe('function');
+
+    const { factory, target } = createFakeComposerHarness();
+    const doc = createDocument();
+    doc.layers[0].kind = 'raster';
+    const viewport = { scale: 1, dpr: 1 };
+    const composer = new FrameComposer(factory);
+    let disposedCount = 0;
+
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+      live: {
+        id: 10,
+        incremental: {
+          count: 1,
+          secondaryCount: 1,
+          masked: true,
+          rebuildVersion: 0,
+          paintRange() {},
+          dispose() {
+            disposedCount += 1;
+          },
+        },
+      },
+    });
+    // Still active across append
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+      live: {
+        id: 10,
+        incremental: {
+          count: 2,
+          secondaryCount: 2,
+          masked: true,
+          rebuildVersion: 0,
+          paintRange() {},
+          dispose() {
+            disposedCount += 1;
+          },
+        },
+      },
+    });
+    expect(disposedCount).toBe(0);
+
+    // Ending live stroke releases retained masked buffers
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+    });
+    expect(disposedCount).toBe(1);
+
+    // Re-acquiring then calling composer.dispose() releases again
+    composer.compose(target, 100, 100, {
+      doc,
+      frame: 0,
+      activeLayer: 0,
+      viewport,
+      tools: doc.tools,
+      live: {
+        id: 11,
+        incremental: {
+          count: 1,
+          secondaryCount: 1,
+          masked: true,
+          rebuildVersion: 0,
+          paintRange() {},
+          dispose() {
+            disposedCount += 1;
+          },
+        },
+      },
+    });
+    composer.dispose();
+    expect(disposedCount).toBe(2);
+  });
 });

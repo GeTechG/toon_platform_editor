@@ -918,13 +918,21 @@
     readonly releasePin: () => void;
     readonly color: string;
     readonly opacity: number;
+    readonly seed: number;
     readonly tipPixels?: import('../raster-brushes/renderer').DabTipPixels;
+    readonly texturePixels?: import('../raster-brushes/renderer').DabTipPixels;
+    readonly maskingTipPixels?: import('../raster-brushes/renderer').DabTipPixels;
     readonly interpolator: StrokeInterpolator;
     rebuildVersion: number;
+    airbrushTimer?: ReturnType<typeof setInterval>;
   } | null = null;
   function clearActiveDabSession(): void {
     const prev = activeDabSession;
     activeDabSession = null;
+    if (prev?.airbrushTimer) {
+      clearInterval(prev.airbrushTimer);
+    }
+    prev?.interpolator.finish();
     prev?.releasePin();
   }
   $effect(() => {
@@ -1445,6 +1453,11 @@
             count: activeDabSession.interpolator.count,
             opacity: activeDabSession.opacity,
             tipPixels: activeDabSession.tipPixels,
+            texturePixels: activeDabSession.texturePixels,
+            maskingTipPixels: activeDabSession.maskingTipPixels,
+            maskingDabs: activeDabSession.interpolator.maskingDabs(),
+            maskingCount: activeDabSession.interpolator.maskingCount,
+            strokeSeed: activeDabSession.seed,
             rebuildVersion: activeDabSession.rebuildVersion,
           },
           viewport,
@@ -2347,10 +2360,8 @@
     grab = null;
     megaGesture = null;
     shapeGesture = null;
-    const prevDab = activeDabSession;
     if (activeDabSession) {
-      activeDabSession = null;
-      prevDab?.releasePin();
+      clearActiveDabSession();
       strokeLayer = undefined;
     }
     if (rasterFillGesture) {
@@ -3021,6 +3032,7 @@
       const pinned = createPinnedRasterStroke(dabEntry, dabPreset);
       const releasePin = editor.pinRasterStroke(pinned);
       const tipPixels = tipState.status === 'ready' ? tipState.tipPixels : undefined;
+      const extraAssets = editor.peekDabExtraAssets(dabPreset);
       const useFill = strokeButton !== 0;
       const color = useFill ? editor.fillColor : editor.brushColor;
       const seed = (Date.now() ^ Math.imul(e.pointerId + 1, 2654435761)) >>> 0;
@@ -3034,7 +3046,7 @@
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
       const res = interpolator.pushBatch(batch);
-      activeDabSession = {
+      const session: NonNullable<typeof activeDabSession> = {
         pointerId: e.pointerId,
         layer: strokeLayer,
         cell: strokeCell,
@@ -3043,10 +3055,33 @@
         releasePin,
         color,
         opacity: pinned.presetBody.paint.opacity,
+        seed,
         tipPixels,
+        texturePixels: extraAssets.texturePixels,
+        maskingTipPixels: extraAssets.maskingTipPixels,
         interpolator,
         rebuildVersion: res.rebuilt ? 1 : 0,
       };
+      const primaryAirbrush = pinned.presetBody.stroke.airbrush;
+      const maskingAirbrush = pinned.presetBody.maskingBrush?.preset.stroke.airbrush;
+      if (primaryAirbrush || maskingAirbrush) {
+        const rateHz = Math.max(primaryAirbrush?.rateHz ?? 1, maskingAirbrush?.rateHz ?? 1);
+        const tickMs = Math.max(16, Math.round(1000 / Math.min(60, Math.max(1, rateHz))));
+        session.airbrushTimer = setInterval(() => {
+          if (activeDabSession !== session) return;
+          const prevMaskingCount = session.interpolator.maskingCount;
+          const tickRes = session.interpolator.tick(performance.now());
+          if (tickRes.rebuilt) session.rebuildVersion += 1;
+          if (
+            tickRes.toIndex > tickRes.fromIndex
+            || session.interpolator.maskingCount > prevMaskingCount
+            || tickRes.rebuilt
+          ) {
+            scheduleDraw();
+          }
+        }, tickMs);
+      }
+      activeDabSession = session;
       gesturePointerId = e.pointerId;
       scheduleDraw();
       return;
@@ -3488,9 +3523,13 @@
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
       const current = activeDabSession;
       activeDabSession = null;
+      if (current.airbrushTimer) {
+        clearInterval(current.airbrushTimer);
+      }
       if (gesturePointerId === current.pointerId) gesturePointerId = -1;
       try {
         if (onlyDismissed(e)) {
+          current.interpolator.finish();
           scheduleDraw();
           return;
         }
@@ -3498,6 +3537,7 @@
         const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
         const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
         current.interpolator.pushBatch(batch);
+        current.interpolator.finish(e.timeStamp);
         const layerIdx = editor.doc.layers.indexOf(current.layer);
         const frameIdx = frameOfMark(layerIdx, current.cell);
         if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
@@ -3508,6 +3548,11 @@
             count: current.interpolator.count,
             opacity: current.opacity,
             tipPixels: current.tipPixels,
+            texturePixels: current.texturePixels,
+            maskingTipPixels: current.maskingTipPixels,
+            maskingDabs: current.interpolator.maskingSnapshot(),
+            maskingCount: current.interpolator.maskingCount,
+            strokeSeed: current.seed,
             pinned: current.pinned,
           }, frameIdx);
         }

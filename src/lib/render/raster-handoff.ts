@@ -361,7 +361,7 @@ export async function runRasterCommitTransaction(
 }
 
 export interface PendingRasterJobPayloadLike {
-  readonly dab?: Pick<DabStrokeCommitPayload, 'dabs' | 'tipPixels'>;
+  readonly dab?: Pick<DabStrokeCommitPayload, 'dabs' | 'tipPixels' | 'texturePixels' | 'maskingTipPixels' | 'maskingDabs'>;
   readonly stroke?: Pick<ResolvedStroke, 'points' | 'pressure'>;
   readonly fill?: { readonly preview?: { readonly width: number; readonly height: number } | null };
 }
@@ -378,10 +378,14 @@ export function estimateRasterJobBytes(
   let bytes = 0;
   if (payload.dab) {
     bytes += payload.dab.dabs.byteLength;
-    const tipRgba = payload.dab.tipPixels?.rgba;
-    if (tipRgba && (!seenTipBuffers || !seenTipBuffers.has(tipRgba))) {
-      seenTipBuffers?.add(tipRgba);
-      bytes += tipRgba.byteLength;
+    if (payload.dab.maskingDabs) {
+      bytes += payload.dab.maskingDabs.byteLength;
+    }
+    for (const buf of [payload.dab.tipPixels?.rgba, payload.dab.texturePixels?.rgba, payload.dab.maskingTipPixels?.rgba]) {
+      if (buf && (!seenTipBuffers || !seenTipBuffers.has(buf))) {
+        seenTipBuffers?.add(buf);
+        bytes += buf.byteLength;
+      }
     }
   }
   if (payload.stroke) {
@@ -456,7 +460,17 @@ export function admitsPendingRasterJob(
   deviceMemory?: number,
 ): { ok: true } | { ok: false; maxOps: number; maxBytes: number } {
   const budgets = rasterMemoryBudgets(deviceMemory);
-  if (currentOps >= budgets.pendingQueueMaxOps || currentBytes + incomingBytes > budgets.pendingQueueMaxBytes) {
+  if (currentOps >= budgets.pendingQueueMaxOps) {
+    return { ok: false, maxOps: budgets.pendingQueueMaxOps, maxBytes: budgets.pendingQueueMaxBytes };
+  }
+  if (currentOps === 0) {
+    // Allow at least one stroke on an empty queue so a retained 1024x1024 texture
+    // or compound tip commits cleanly on low-tier (<= 2 GiB) devices.
+    return incomingBytes <= budgets.workRectMaxBytes
+      ? { ok: true }
+      : { ok: false, maxOps: budgets.pendingQueueMaxOps, maxBytes: budgets.pendingQueueMaxBytes };
+  }
+  if (currentBytes + incomingBytes > budgets.pendingQueueMaxBytes) {
     return { ok: false, maxOps: budgets.pendingQueueMaxOps, maxBytes: budgets.pendingQueueMaxBytes };
   }
   return { ok: true };

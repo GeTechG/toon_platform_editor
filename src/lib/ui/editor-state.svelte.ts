@@ -1140,6 +1140,12 @@ export class EditorState {
     return this.rasterTipResolver.peekCached(preset);
   }
 
+  /** Reads decoded texture and masking-tip pixels from the bounded cache without starting decode. */
+  peekDabExtraAssets(preset: RasterBrushPresetBodyV1) {
+    void this.rasterTipsVersion;
+    return this.rasterTipResolver.peekExtraAssets(preset);
+  }
+
   /** Restores the official data-only brush pack catalog address. */
   resetBrushPackCatalog(): void {
     this.setSetting('brushPackCatalog', BRUSH_PACK_CATALOG);
@@ -1693,7 +1699,7 @@ export class EditorState {
       this.pendingHydratedPreferredTool = null;
       this.rasterBrushId = resolved.id;
       rememberRasterBrushSelection(resolved, this.rasterBrushMemory, plan.tool);
-      if (resolved.hostOp === 'dab' && resolved.preset.tip.kind !== 'procedural') {
+      if (resolved.hostOp === 'dab' && referencedAssetHashes(resolved.preset).length > 0) {
         void this.ensureRasterBrushTipReady(resolved.preset);
       }
     } finally {

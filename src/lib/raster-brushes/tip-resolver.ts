@@ -10,6 +10,11 @@ export type ResolvedTipState =
   | { readonly status: 'loading'; readonly assetHash: string }
   | { readonly status: 'missing'; readonly assetHash: string };
 
+export interface ResolvedExtraAssets {
+  readonly texturePixels?: DabTipPixels;
+  readonly maskingTipPixels?: DabTipPixels;
+}
+
 export interface RasterTipResolverOptions {
   readonly cache?: TipBitmapCache;
   readonly deviceMemory?: number;
@@ -20,12 +25,17 @@ export interface RasterTipResolverOptions {
   readonly onChange?: () => void;
 }
 
-function tipCacheKey(preset: RasterBrushPresetBodyV1): { hash: string; cacheKey: string; frameCount: number } | null {
-  if (preset.tip.kind === 'procedural') return null;
-  const hash = preset.tip.assetHash;
-  const frameCount = preset.tip.kind === 'pipe' ? preset.tip.frameCount : 1;
-  const cacheKey = preset.tip.kind === 'pipe' ? `${hash}:pipe:${frameCount}` : `${hash}:bitmap`;
+function tipCacheKeyForTip(tip: RasterBrushPresetBodyV1['tip']): { hash: string; cacheKey: string; frameCount: number } | null {
+  if (tip.kind === 'procedural') return null;
+  const hash = tip.assetHash;
+  const frameCount = tip.kind === 'pipe' ? tip.frameCount : 1;
+  const cacheKey = tip.kind === 'pipe' ? `${hash}:pipe:${frameCount}` : `${hash}:bitmap`;
   return { hash, cacheKey, frameCount };
+}
+
+function textureCacheKey(preset: RasterBrushPresetBodyV1): { hash: string; cacheKey: string } | null {
+  if (!preset.texture) return null;
+  return { hash: preset.texture.assetHash, cacheKey: `${preset.texture.assetHash}:texture` };
 }
 
 /**
@@ -101,46 +111,70 @@ export class RasterTipResolver {
 
   /** Reads decoded tip pixels from the bounded cache without starting a decode on miss. */
   peekCached(preset: RasterBrushPresetBodyV1): DabTipPixels | undefined {
-    const info = tipCacheKey(preset);
+    const info = tipCacheKeyForTip(preset.tip);
     if (!info) return undefined;
     const hit = this.cache.get(info.cacheKey);
     return hit ? { width: hit.width, height: hit.height, rgba: hit.rgba } : undefined;
   }
 
-  /** Synchronous lookup for pointer-down / preview; kicks off async decode on miss. */
+  /** Reads decoded texture and masking-tip pixels from the bounded cache without starting decode. */
+  peekExtraAssets(preset: RasterBrushPresetBodyV1): ResolvedExtraAssets {
+    const texInfo = textureCacheKey(preset);
+    const texHit = texInfo ? this.cache.get(texInfo.cacheKey) : undefined;
+    const maskInfo = preset.maskingBrush ? tipCacheKeyForTip(preset.maskingBrush.preset.tip) : null;
+    const maskHit = maskInfo ? this.cache.get(maskInfo.cacheKey) : undefined;
+    return {
+      ...(texHit ? { texturePixels: { width: texHit.width, height: texHit.height, rgba: texHit.rgba } } : {}),
+      ...(maskHit ? { maskingTipPixels: { width: maskHit.width, height: maskHit.height, rgba: maskHit.rgba } } : {}),
+    };
+  }
+
+  /** Synchronous lookup for pointer-down / preview; kicks off async decode on miss for all compound assets. */
   resolve(preset: RasterBrushPresetBodyV1): ResolvedTipState {
-    const info = tipCacheKey(preset);
+    const info = tipCacheKeyForTip(preset.tip);
+    const texInfo = textureCacheKey(preset);
+    const maskInfo = preset.maskingBrush ? tipCacheKeyForTip(preset.maskingBrush.preset.tip) : null;
+
+    if (info && this.#failed.has(info.cacheKey)) {
+      return { status: 'missing', assetHash: info.hash };
+    }
+    if (texInfo && this.#failed.has(texInfo.cacheKey)) {
+      return { status: 'missing', assetHash: texInfo.hash };
+    }
+    if (maskInfo && this.#failed.has(maskInfo.cacheKey)) {
+      return { status: 'missing', assetHash: maskInfo.hash };
+    }
+
+    const hit = info ? this.cache.get(info.cacheKey) : undefined;
+    const missingHash =
+      (info && !hit ? info.hash : undefined)
+      ?? (texInfo && !this.cache.get(texInfo.cacheKey) ? texInfo.hash : undefined)
+      ?? (maskInfo && !this.cache.get(maskInfo.cacheKey) ? maskInfo.hash : undefined);
+
+    if (missingHash) {
+      void this.ensureReady(preset);
+      return { status: 'loading', assetHash: missingHash };
+    }
     if (!info) {
       return { status: 'procedural' };
     }
-    const hit = this.cache.get(info.cacheKey);
-    if (hit) {
-      return {
-        status: 'ready',
-        tipPixels: { width: hit.width, height: hit.height, rgba: hit.rgba },
-      };
-    }
-    if (this.#failed.has(info.cacheKey)) {
-      return { status: 'missing', assetHash: info.hash };
-    }
-    void this.ensureReady(preset);
-    return { status: 'loading', assetHash: info.hash };
+    return {
+      status: 'ready',
+      tipPixels: { width: hit!.width, height: hit!.height, rgba: hit!.rgba },
+    };
   }
 
-  /** Ensures a bitmap/pipe tip asset is decoded into the bounded cache (preserving pipe frame boundaries). */
-  async ensureReady(
-    preset: RasterBrushPresetBodyV1,
-  ): Promise<{ ok: true; tipPixels?: DabTipPixels } | { ok: false; reason: 'missing' | 'decode-failed' }> {
-    const info = tipCacheKey(preset);
-    if (!info) {
-      return { ok: true };
-    }
-    const { hash, cacheKey, frameCount } = info;
+  async #ensureAssetCached(
+    hash: string,
+    cacheKey: string,
+    frameCount: number,
+    maxDimensionOverride?: number,
+  ): Promise<{ ok: true; pixels: DabTipPixels } | { ok: false; reason: 'missing' | 'decode-failed' }> {
     const hit = this.cache.get(cacheKey);
     if (hit) {
       return {
         ok: true,
-        tipPixels: { width: hit.width, height: hit.height, rgba: hit.rgba },
+        pixels: { width: hit.width, height: hit.height, rgba: hit.rgba },
       };
     }
 
@@ -165,7 +199,10 @@ export class RasterTipResolver {
             return null;
           }
           try {
-            const decoded = await this.cache.getOrDecode(cacheKey, asset.bytes, asset.mime, { frameCount });
+            const decoded = await this.cache.getOrDecode(cacheKey, asset.bytes, asset.mime, {
+              frameCount,
+              ...(maxDimensionOverride !== undefined ? { maxDimension: maxDimensionOverride } : {}),
+            });
             this.#failed.delete(cacheKey);
             return { width: decoded.width, height: decoded.height, rgba: decoded.rgba };
           } catch {
@@ -189,7 +226,36 @@ export class RasterTipResolver {
     if (!pixels) {
       return { ok: false, reason };
     }
-    return { ok: true, tipPixels: pixels };
+    return { ok: true, pixels };
+  }
+
+  /** Ensures primary tip, texture pattern, and masking brush tip are decoded into the bounded cache. */
+  async ensureReady(
+    preset: RasterBrushPresetBodyV1,
+  ): Promise<
+    | { ok: true; tipPixels?: DabTipPixels; texturePixels?: DabTipPixels; maskingTipPixels?: DabTipPixels }
+    | { ok: false; reason: 'missing' | 'decode-failed' }
+  > {
+    const tipInfo = tipCacheKeyForTip(preset.tip);
+    const texInfo = textureCacheKey(preset);
+    const maskInfo = preset.maskingBrush ? tipCacheKeyForTip(preset.maskingBrush.preset.tip) : null;
+
+    const [tipRes, texRes, maskRes] = await Promise.all([
+      tipInfo ? this.#ensureAssetCached(tipInfo.hash, tipInfo.cacheKey, tipInfo.frameCount) : null,
+      texInfo ? this.#ensureAssetCached(texInfo.hash, texInfo.cacheKey, 1, 1024) : null,
+      maskInfo ? this.#ensureAssetCached(maskInfo.hash, maskInfo.cacheKey, maskInfo.frameCount) : null,
+    ]);
+
+    if (tipRes && !tipRes.ok) return tipRes;
+    if (texRes && !texRes.ok) return texRes;
+    if (maskRes && !maskRes.ok) return maskRes;
+
+    return {
+      ok: true,
+      ...(tipRes ? { tipPixels: tipRes.pixels } : {}),
+      ...(texRes ? { texturePixels: texRes.pixels } : {}),
+      ...(maskRes ? { maskingTipPixels: maskRes.pixels } : {}),
+    };
   }
 
   clearFailure(hash?: string): void {

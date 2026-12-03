@@ -68,8 +68,8 @@ export async function analyzeBrushImportFiles(
       continue;
     }
 
-    // Companion `.gbr` / `.png` selected alongside `.kpp` feeds Krita resource resolution
-    if (hasKpp && (ext === '.gbr' || ext === '.png')) {
+    // Companion `.gbr` / `.gih` / `.pat` / `.png` selected alongside `.kpp` feeds Krita resource resolution
+    if (hasKpp && (ext === '.gbr' || ext === '.gih' || ext === '.pat' || ext === '.png')) {
       kritaBatch.push(file);
       continue;
     }

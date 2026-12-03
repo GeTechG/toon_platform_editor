@@ -1,6 +1,7 @@
 import { StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
 import { renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
+import type { ResolvedExtraAssets } from '../raster-brushes/tip-resolver';
 
 export type DabPreviewVariant = 'ink' | 'inverse';
 
@@ -77,10 +78,20 @@ export function dabPreviewCacheKey(
   preset: RasterBrushPresetBodyV1,
   variant: DabPreviewVariant,
   tipPixels?: DabTipPixels,
+  extraAssets?: ResolvedExtraAssets,
 ): string {
+  const texKey = preset.texture
+    ? (extraAssets?.texturePixels ? `tex:${extraAssets.texturePixels.width}x${extraAssets.texturePixels.height}` : 'tex:pending')
+    : 'tex:none';
+  const maskNeedsPixels = Boolean(preset.maskingBrush && preset.maskingBrush.preset.tip.kind !== 'procedural');
+  const maskKey = maskNeedsPixels
+    ? (extraAssets?.maskingTipPixels ? `mask:${extraAssets.maskingTipPixels.width}x${extraAssets.maskingTipPixels.height}` : 'mask:pending')
+    : 'mask:none';
   return [
     dabPreviewResolvedKey(preset, variant),
     tipPixels ? `${tipPixels.width}x${tipPixels.height}` : 'pending',
+    texKey,
+    maskKey,
   ].join('|');
 }
 
@@ -98,9 +109,13 @@ export function dabPreviewResolvedKey(
       mode: preset.paint.mode,
       opacity: preset.paint.opacity,
       flow: preset.paint.flow,
+      blendOp: preset.paint.blendOp ?? null,
     },
     stroke: preset.stroke,
     tip: preset.tip,
+    sharpness: preset.sharpness ?? null,
+    texture: preset.texture ?? null,
+    maskingBrush: preset.maskingBrush ?? null,
     dynamics: preset.dynamics ?? null,
   });
 }
@@ -149,6 +164,7 @@ export function renderDabStrokePreviewRgba(
   height: number,
   color: string,
   tipPixels?: DabTipPixels,
+  extraAssets?: { readonly texturePixels?: DabTipPixels; readonly maskingTipPixels?: DabTipPixels },
 ): Uint8ClampedArray {
   const previewPreset: RasterBrushPresetBodyV1 = preset.paint.op === 'erase'
     ? { ...preset, paint: { ...preset.paint, op: 'normal' } }
@@ -166,7 +182,11 @@ export function renderDabStrokePreviewRgba(
   const samples = buildPreviewSamples(width, height);
   for (const sample of samples) {
     interpolator.pushBatch([sample]);
+    if (previewPreset.stroke.airbrush && sample.timeStamp !== undefined) {
+      interpolator.tick(sample.timeStamp);
+    }
   }
+  interpolator.finish();
 
   const rgba = new Uint8ClampedArray(width * height * 4);
   if (interpolator.count > 0) {
@@ -180,6 +200,14 @@ export function renderDabStrokePreviewRgba(
       previewPreset,
       color,
       tipPixels,
+      undefined,
+      {
+        texturePixels: extraAssets?.texturePixels,
+        maskingTipPixels: extraAssets?.maskingTipPixels,
+        maskingDabs: interpolator.maskingDabs(),
+        maskingCount: interpolator.maskingCount,
+        strokeSeed: 1337,
+      },
     );
   }
   return rgba;
@@ -193,16 +221,17 @@ export function renderDabStrokePreviewDataUrl(
   preset: RasterBrushPresetBodyV1,
   variant: DabPreviewVariant,
   tipPixels?: DabTipPixels,
+  extraAssets?: ResolvedExtraAssets,
 ): string | null {
   if (typeof document === 'undefined') return null;
-  const key = dabPreviewCacheKey(preset, variant, tipPixels);
+  const key = dabPreviewCacheKey(preset, variant, tipPixels, extraAssets);
   const cached = dataUrlCache.get(key);
   if (cached) return cached;
 
   const scale = previewScaleFactor();
   const w = Math.round(DAB_PREVIEW_WIDTH * scale);
   const h = Math.round(DAB_PREVIEW_HEIGHT * scale);
-  const rgba = renderDabStrokePreviewRgba(preset, w, h, VARIANT_COLORS[variant], tipPixels);
+  const rgba = renderDabStrokePreviewRgba(preset, w, h, VARIANT_COLORS[variant], tipPixels, extraAssets);
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -218,12 +247,27 @@ export function renderDabStrokePreviewDataUrl(
 
 export interface DabPreviewQueueDeps {
   readonly peekCachedTipPixels: (preset: RasterBrushPresetBodyV1) => DabTipPixels | undefined;
+  readonly peekCachedExtraAssets?: (preset: RasterBrushPresetBodyV1) => ResolvedExtraAssets;
   readonly ensureTipReady: (preset: RasterBrushPresetBodyV1) => Promise<boolean>;
   readonly renderWithTip?: (
     preset: RasterBrushPresetBodyV1,
     variant: DabPreviewVariant,
     tipPixels?: DabTipPixels,
+    extraAssets?: ResolvedExtraAssets,
   ) => string | null;
+}
+
+function hasRequiredPreviewAssets(
+  preset: RasterBrushPresetBodyV1,
+  tip: DabTipPixels | undefined,
+  extra: ResolvedExtraAssets | undefined,
+): boolean {
+  if (preset.tip.kind !== 'procedural' && !tip) return false;
+  if (preset.texture && !extra?.texturePixels) return false;
+  if (preset.maskingBrush && preset.maskingBrush.preset.tip.kind !== 'procedural' && !extra?.maskingTipPixels) {
+    return false;
+  }
+  return true;
 }
 
 interface QueuedPreviewJob {
@@ -264,17 +308,13 @@ export class DabPreviewQueue {
     }
 
     const render = deps.renderWithTip ?? renderDabStrokePreviewDataUrl;
-    if (preset.tip.kind === 'procedural') {
-      const url = render(preset, variant, undefined);
-      if (url !== null) {
-        this.cache.set(resolvedKey, url);
-      }
-      return { dataUrl: url, resolved: url !== null };
-    }
+    const cachedTip = preset.tip.kind === 'procedural' ? undefined : deps.peekCachedTipPixels(preset);
+    const cachedExtra = (preset.texture || preset.maskingBrush)
+      ? deps.peekCachedExtraAssets?.(preset)
+      : undefined;
 
-    const cachedTip = deps.peekCachedTipPixels(preset);
-    if (cachedTip) {
-      const url = render(preset, variant, cachedTip);
+    if (hasRequiredPreviewAssets(preset, cachedTip, cachedExtra)) {
+      const url = render(preset, variant, cachedTip, cachedExtra);
       if (url !== null) {
         this.cache.set(resolvedKey, url);
         return { dataUrl: url, resolved: true };
@@ -319,10 +359,13 @@ export class DabPreviewQueue {
         this.#failedKeys.add(job.key);
         return;
       }
-      const tip = job.deps.peekCachedTipPixels(job.preset);
-      if (tip && this.cache.get(job.key) === undefined) {
+      const tip = job.preset.tip.kind === 'procedural' ? undefined : job.deps.peekCachedTipPixels(job.preset);
+      const extra = (job.preset.texture || job.preset.maskingBrush)
+        ? job.deps.peekCachedExtraAssets?.(job.preset)
+        : undefined;
+      if (hasRequiredPreviewAssets(job.preset, tip, extra) && this.cache.get(job.key) === undefined) {
         const render = job.deps.renderWithTip ?? renderDabStrokePreviewDataUrl;
-        const url = render(job.preset, job.variant, tip);
+        const url = render(job.preset, job.variant, tip, extra);
         if (url !== null) {
           this.cache.set(job.key, url);
         }

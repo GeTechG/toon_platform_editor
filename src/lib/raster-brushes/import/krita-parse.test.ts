@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import { decodeGbrV2, encodeGbrV2 } from './gbr';
+import { decodeGih, encodeGih } from './gih';
 import { importKritaFiles, parseKppFile } from './krita';
+import { DAB_ANGLE, DAB_HARDNESS, DAB_FLOW, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from '../interpolator';
+import { renderDabsToRgba } from '../renderer';
 import { BrushImportError } from './limits';
 import { md5Hex } from './md5';
 import { encodePngRgba } from './png';
@@ -283,5 +286,266 @@ describe('Krita .kpp v2.2/v5.0 & .bundle parser (Seam 4)', () => {
     expect(staleRes.items[0].status).toBe('supported');
     const staleAssetHash = staleRes.items[0].preset?.tip.kind === 'bitmap' ? staleRes.items[0].preset.tip.assetHash : '';
     expect(staleRes.assets[staleAssetHash]?.width).toBe(4);
+  });
+
+  it('decodes internal multi-dim .gih pipes safely with bounded limits and imports .bundle/.kpp .gih brushes as Supported (Task 5.2)', async () => {
+    // 1. 2D .gih: dim:2 rank0:2 sel0:pressure rank1:3 sel1:incremental (6 total 4x4 frames, 1-bpp)
+    const frames = Array.from({ length: 6 }, (_, i) => ({
+      name: `frame-${i}`,
+      width: 4,
+      height: 4,
+      bpp: 1 as const,
+      spacing: 25,
+      pixels: new Uint8Array(16).fill(40 + i * 35),
+    }));
+    const gihBytes = encodeGih({
+      name: 'MultiPipe',
+      ncells: 6,
+      axes: [
+        { rank: 2, select: 'pressure' },
+        { rank: 3, select: 'incremental' },
+      ],
+      frames,
+    });
+    const dec = decodeGih(gihBytes);
+    expect(dec.frameCount).toBe(6);
+    expect(dec.frameWidth).toBe(4);
+    expect(dec.frameHeight).toBe(4);
+    expect(dec.width).toBe(24);
+    expect(dec.height).toBe(4);
+    expect(dec.colorMode).toBe('alpha');
+    expect(dec.axes).toEqual([
+      { rank: 2, select: 'pressure' },
+      { rank: 3, select: 'incremental' },
+    ]);
+    // Verify frame 0 alpha=40, frame 5 alpha=215
+    expect(dec.rgba[3]).toBe(40);
+    expect(dec.rgba[(5 * 4) * 4 + 3]).toBe(215);
+
+    // 2. Rejects > 64 frames BEFORE allocation
+    const tooManyFrames = encodeGih({
+      name: 'TooMany',
+      ncells: 65,
+      axes: [{ rank: 65, select: 'incremental' }],
+      frames: Array.from({ length: 65 }, (_, i) => ({
+        name: `f${i}`,
+        width: 1,
+        height: 1,
+        bpp: 1 as const,
+        spacing: 10,
+        pixels: new Uint8Array([255]),
+      })),
+    });
+    expect(() => decodeGih(tooManyFrames)).toThrow(BrushImportError);
+
+    // 3. Rejects total RGBA > 16 MiB BEFORE allocation (e.g. 2 frames of 1600x1600 = 20.48 MiB)
+    const hugeHeadersOnly = (() => {
+      const h = encodeGbrV2({ name: 'Big', width: 1600, height: 1600, bpp: 1, spacing: 10, pixels: new Uint8Array(0) });
+      // Patch out truncated size check in encoder isn't needed: header-only fake frames
+      const hdr = new TextEncoder().encode('Huge\n2 ncells:2 dim:1 rank0:2 sel0:incremental\n');
+      const gbr1 = h.slice(0, 32);
+      const out = new Uint8Array(hdr.length + gbr1.length * 2);
+      out.set(hdr, 0);
+      out.set(gbr1, hdr.length);
+      out.set(gbr1, hdr.length + gbr1.length);
+      return out;
+    })();
+    expect(() => decodeGih(hugeHeadersOnly)).toThrow(BrushImportError);
+
+    // 4. Imports valid .gih + .kpp as Supported pipe preset with 2D axes
+    const kppWithGih = await makeKpp(
+      '5.0',
+      `<Preset name="Valid GIH" paintopid="paintbrush" version="5.0">
+        <param name="brush_definition"><![CDATA[<Brush type="gih_brush" filename="multi.gih" spacing="0.2"/>]]></param>
+      </Preset>`,
+    );
+    const res = await importKritaFiles([
+      { name: 'valid-gih.kpp', bytes: kppWithGih },
+      { name: 'multi.gih', bytes: gihBytes },
+    ]);
+    expect(res.errors).toHaveLength(0);
+    expect(res.items[0].status).toBe('supported');
+    expect(res.items[0].preset?.tip.kind).toBe('pipe');
+    if (res.items[0].preset?.tip.kind === 'pipe') {
+      expect(res.items[0].preset.tip.frameCount).toBe(6);
+      expect(res.items[0].preset.tip.select).toBe('pressure');
+      expect(res.items[0].preset.tip.axes).toEqual([
+        { rank: 2, select: 'pressure' },
+        { rank: 3, select: 'incremental' },
+      ]);
+      expect(res.assets[res.items[0].preset.tip.assetHash]?.width).toBe(24);
+    }
+
+    // 5. Wide .gih strip (>2048px wide, e.g. 8 x 300x2 = 2400x2 within 16MiB) and EOF-short ncells match Krita
+    const wideFrames = Array.from({ length: 8 }, (_, i) => ({
+      name: `w${i}`,
+      width: 300,
+      height: 2,
+      bpp: 1 as const,
+      spacing: 15,
+      pixels: new Uint8Array(300 * 2).fill(100 + i * 15),
+    }));
+    const wideGih = encodeGih({
+      name: 'WidePipe',
+      ncells: 8,
+      axes: [{ rank: 8, select: 'random' }],
+      frames: wideFrames,
+    });
+    const wideDec = decodeGih(wideGih);
+    expect(wideDec.width).toBe(2400);
+    expect(wideDec.height).toBe(2);
+
+    const kppWide = await makeKpp(
+      '5.0',
+      `<Preset name="Wide Pipe" paintopid="paintbrush" version="5.0">
+        <param name="brush_definition"><![CDATA[<Brush type="gbr_brush" filename="wide.gih" spacing="0.2"/>]]></param>
+      </Preset>`,
+    );
+    const wideRes = await importKritaFiles([
+      { name: 'wide.kpp', bytes: kppWide },
+      { name: 'wide.gih', bytes: wideGih },
+    ]);
+    expect(wideRes.errors).toHaveLength(0);
+    expect(wideRes.items[0]?.status).toBe('supported');
+    expect(wideRes.assets[wideRes.items[0]!.preset!.tip.kind === 'pipe' ? wideRes.items[0]!.preset!.tip.assetHash : '']?.width).toBe(2400);
+
+    // Declared ncells:4 with only 1 serialized GBR frame cleanly stops at EOF -> frameCount=1
+    const shortGihHdr = new TextEncoder().encode('Fairy\n4 ncells:4 dim:1 rank0:4 sel0:random\n');
+    const oneFrame = encodeGbrV2({ name: 'f0', width: 4, height: 4, bpp: 1, spacing: 20, pixels: new Uint8Array(16).fill(200) });
+    const shortGih = new Uint8Array(shortGihHdr.length + oneFrame.length);
+    shortGih.set(shortGihHdr, 0);
+    shortGih.set(oneFrame, shortGihHdr.length);
+    expect(decodeGih(shortGih).frameCount).toBe(1);
+
+    // 6. Krita .bundle containing brushes/vector.svg ignores non-raster SVG while still rejecting hostile .js
+    const svgBundle = await writeZip([
+      {
+        path: 'META-INF/manifest.xml',
+        bytes: enc(`<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+          <manifest:file-entry manifest:media-type="paintoppresets" manifest:full-path="paintoppresets/wide.kpp"/>
+          <manifest:file-entry manifest:media-type="brushes" manifest:full-path="brushes/wide.gih"/>
+          <manifest:file-entry manifest:media-type="brushes" manifest:full-path="brushes/vector.svg"/>
+        </manifest:manifest>`),
+      },
+      { path: 'paintoppresets/wide.kpp', bytes: kppWide },
+      { path: 'brushes/wide.gih', bytes: wideGih },
+      { path: 'brushes/vector.svg', bytes: enc('<svg xmlns="http://www.w3.org/2000/svg"/>') },
+    ]);
+    const svgRes = await importKritaFiles([{ name: 'with-svg.bundle', bytes: svgBundle }]);
+    expect(svgRes.errors).toHaveLength(0);
+    expect(svgRes.items[0]?.status).toBe('supported');
+
+    const hostileBundle = await writeZip([
+      {
+        path: 'META-INF/manifest.xml',
+        bytes: enc('<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>'),
+      },
+      { path: 'seexpr_scripts/evil.js', bytes: enc('alert(1)') },
+    ]);
+    const hostileRes = await importKritaFiles([{ name: 'hostile.bundle', bytes: hostileBundle }]);
+    expect(hostileRes.errors[0]?.code).toBe('ZIP_EXECUTABLE_CONTENT');
+
+    // 7. Portrait .gih frames (8x32) normalize portrait->landscape (32x8) with angleOffsetDeg=90 (F15)
+    const portraitFrames = [0, 1].map((i) => ({
+      name: `p${i}`,
+      width: 8,
+      height: 32,
+      bpp: 1 as const,
+      spacing: 20,
+      pixels: new Uint8Array(8 * 32).fill(255),
+    }));
+    const portraitGih = encodeGih({
+      name: 'PortraitPipe',
+      ncells: 2,
+      axes: [{ rank: 2, select: 'incremental' }],
+      frames: portraitFrames,
+    });
+    const portraitDec = decodeGih(portraitGih);
+    expect(portraitDec.frameWidth).toBe(32);
+    expect(portraitDec.frameHeight).toBe(8);
+    expect(portraitDec.width).toBe(64);
+    expect(portraitDec.height).toBe(8);
+    expect(portraitDec.angleOffsetDeg).toBe(90);
+
+    const kppPortrait = await makeKpp(
+      '5.0',
+      `<Preset name="Portrait Pipe" paintopid="paintbrush" version="5.0">
+        <param name="brush_definition"><![CDATA[<Brush type="gbr_brush" filename="portrait.gih" spacing="0.2" angle="0" scale="1"/>]]></param>
+      </Preset>`,
+    );
+    const portraitRes = await importKritaFiles([
+      { name: 'portrait.kpp', bytes: kppPortrait },
+      { name: 'portrait.gih', bytes: portraitGih },
+    ]);
+    expect(portraitRes.errors).toHaveLength(0);
+    const portraitPreset = portraitRes.items[0]!.preset!;
+    expect(portraitPreset.tip.kind).toBe('pipe');
+    if (portraitPreset.tip.kind === 'pipe') {
+      expect(portraitPreset.tip.aspect).toBeCloseTo(0.25, 4);
+      expect(portraitPreset.tip.angleDeg).toBe(90);
+      expect(portraitPreset.size.default).toBe(32);
+    }
+
+    const dabs = new Float32Array(DAB_STRIDE);
+    dabs[DAB_X] = 20;
+    dabs[DAB_Y] = 20;
+    dabs[DAB_SIZE] = portraitPreset.size.default;
+    dabs[DAB_OPACITY] = 1;
+    dabs[DAB_FLOW] = 1;
+    dabs[DAB_HARDNESS] = 1;
+    dabs[DAB_ANGLE] = (portraitPreset.tip.kind === 'pipe' ? portraitPreset.tip.angleDeg : 0) * Math.PI / 180;
+    const out = new Uint8ClampedArray(40 * 40 * 4);
+    renderDabsToRgba(out, 40, 40, dabs, 0, 1, portraitPreset, '#000000', {
+      width: portraitDec.width,
+      height: portraitDec.height,
+      rgba: portraitDec.rgba,
+    });
+    // Vertical 8x32 footprint centered at (20, 20): opaque near (20, 8) and (20, 32), transparent at (10, 20) & (30, 20)
+    expect(out[(8 * 40 + 20) * 4 + 3]).toBeGreaterThan(200);
+    expect(out[(32 * 40 + 20) * 4 + 3]).toBeGreaterThan(200);
+    expect(out[(20 * 40 + 10) * 4 + 3]).toBe(0);
+    expect(out[(20 * 40 + 30) * 4 + 3]).toBe(0);
+
+    // 8. Multi-frame portrait GIH (64 frames of 32x300 = 2048x300 unrotated, 19200x32 rotated) stays in-bounds (F17)
+    const manyPortraitFrames = Array.from({ length: 64 }, (_, i) => ({
+      name: `mp${i}`,
+      width: 32,
+      height: 300,
+      bpp: 1 as const,
+      spacing: 25,
+      pixels: new Uint8Array(32 * 300).fill(220),
+    }));
+    const manyPortraitGih = encodeGih({
+      name: 'ManyPortrait',
+      ncells: 64,
+      axes: [{ rank: 64, select: 'incremental' }],
+      frames: manyPortraitFrames,
+    });
+    const manyDec = decodeGih(manyPortraitGih);
+    expect(manyDec.frameCount).toBe(64);
+    expect(manyDec.frameWidth).toBe(300);
+    expect(manyDec.frameHeight).toBe(32);
+    expect(manyDec.angleOffsetDeg).toBe(90);
+    expect(manyDec.width).toBeLessThanOrEqual(16384);
+    expect(manyDec.height).toBeLessThanOrEqual(32);
+
+    const kppManyPortrait = await makeKpp(
+      '5.0',
+      `<Preset name="Many Portrait Pipe" paintopid="paintbrush" version="5.0">
+        <param name="brush_definition"><![CDATA[<Brush type="gbr_brush" filename="many-portrait.gih" spacing="0.25" angle="0" scale="1"/>]]></param>
+      </Preset>`,
+    );
+    const manyRes = await importKritaFiles([
+      { name: 'many-portrait.kpp', bytes: kppManyPortrait },
+      { name: 'many-portrait.gih', bytes: manyPortraitGih },
+    ]);
+    expect(manyRes.errors).toHaveLength(0);
+    expect(manyRes.items[0]?.status).toBe('supported');
+    const manyPreset = manyRes.items[0]!.preset!;
+    expect(manyPreset.size.default).toBe(300);
+    if (manyPreset.tip.kind === 'pipe') {
+      expect(manyPreset.tip.aspect).toBeCloseTo(32 / 300, 3);
+      expect(manyPreset.tip.angleDeg).toBe(90);
+    }
   });
 });

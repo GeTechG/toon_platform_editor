@@ -1,6 +1,13 @@
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { ResolvedStroke } from '../model/operations';
-import { dabRangeBounds, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
+import {
+  dabRangeBounds,
+  hasDynamicWashOpacity,
+  releaseMaskedLiveScratch,
+  renderDabsToCanvas2D,
+  type DabCanvasTarget,
+  type DabTipPixels,
+} from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderStrokesLayer, type Canvas2DLike } from './canvas2d';
 import type { Viewport } from './contract';
@@ -18,6 +25,11 @@ export type PendingRasterOp =
       readonly count: number;
       readonly opacity?: number;
       readonly tipPixels?: DabTipPixels;
+      readonly texturePixels?: DabTipPixels;
+      readonly maskingTipPixels?: DabTipPixels;
+      readonly maskingDabs?: Float32Array;
+      readonly maskingCount?: number;
+      readonly strokeSeed?: number;
       readonly resolveStamp?: (pipeFrame: number) => CanvasImageSource | null;
     }
   | {
@@ -44,6 +56,11 @@ export interface LiveDabPreviewInput {
   readonly count: number;
   readonly opacity?: number;
   readonly tipPixels?: DabTipPixels;
+  readonly texturePixels?: DabTipPixels;
+  readonly maskingTipPixels?: DabTipPixels;
+  readonly maskingDabs?: Float32Array;
+  readonly maskingCount?: number;
+  readonly strokeSeed?: number;
   readonly resolveStamp?: (pipeFrame: number) => CanvasImageSource | null;
   readonly rebuildVersion?: number;
 }
@@ -78,11 +95,15 @@ export function buildPendingLayerOps(
     const op = ops[i];
     if (op.kind === 'dab') {
       const erase = op.preset.paint.op === 'erase';
+      const isCopy = !erase && op.preset.paint.blendOp === 'copy';
       const wash = op.preset.paint.mode === 'wash';
-      if (!wash && !erase) {
+      const hasMasking = Boolean(op.preset.maskingBrush && op.maskingDabs && (op.maskingCount ?? 0) > 0);
+      const blendOp = erase ? 'destination-out' : (op.preset.paint.blendOp ?? 'source-over');
+      if ((!wash && !erase) || isCopy) {
         out.push({
           key: `d${op.id}:${op.count}`,
           mode: 'direct',
+          blendOp: !isCopy && blendOp !== 'source-over' ? blendOp : undefined,
           paint: (ctx: Canvas2DLike) => {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
             renderDabsToCanvas2D(
@@ -94,6 +115,12 @@ export function buildPendingLayerOps(
               op.color,
               {
                 tipPixels: op.tipPixels,
+                texturePixels: op.texturePixels,
+                maskingTipPixels: op.maskingTipPixels,
+                maskingDabs: op.maskingDabs,
+                maskingCount: op.maskingCount,
+                washOpacityOverride: op.opacity,
+                strokeSeed: op.strokeSeed,
                 resolveStamp: op.resolveStamp,
                 maskMode: 'none',
                 offsetX,
@@ -108,7 +135,8 @@ export function buildPendingLayerOps(
           key: `dm${op.id}:${op.count}`,
           mode: 'masked',
           erase,
-          alpha: wash ? (op.opacity ?? op.preset.paint.opacity) : 1,
+          blendOp: !erase && blendOp !== 'source-over' ? blendOp : undefined,
+          alpha: wash && !hasDynamicWashOpacity(op.preset) && !hasMasking ? (op.opacity ?? op.preset.paint.opacity) : 1,
           paint: (ctx: Canvas2DLike) => {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
             renderDabsToCanvas2D(
@@ -120,6 +148,12 @@ export function buildPendingLayerOps(
               op.color,
               {
                 tipPixels: op.tipPixels,
+                texturePixels: op.texturePixels,
+                maskingTipPixels: op.maskingTipPixels,
+                maskingDabs: op.maskingDabs,
+                maskingCount: op.maskingCount,
+                washOpacityOverride: op.opacity,
+                strokeSeed: op.strokeSeed,
                 resolveStamp: op.resolveStamp,
                 maskMode: wash ? 'wash-scratch' : 'erase-mask',
                 offsetX,
@@ -166,6 +200,20 @@ export function buildPendingLayerOps(
   return out;
 }
 
+function unionLiveBounds(
+  a: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null,
+  b: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null,
+): { x: number; y: number; width: number; height: number } | null {
+  if (!a && !b) return null;
+  if (!a) return b ? { x: b.x, y: b.y, width: b.width, height: b.height } : null;
+  if (!b) return { x: a.x, y: a.y, width: a.width, height: a.height };
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const right = Math.max(a.x + a.width, b.x + b.width);
+  const bottom = Math.max(a.y + a.height, b.y + b.height);
+  return { x, y, width: right - x, height: bottom - y };
+}
+
 /**
  * Builds an incremental `LiveIncremental` descriptor for an active `dab` stroke
  * so `FrameComposer` only stamps newly arrived `Δdabs` each frame.
@@ -176,21 +224,57 @@ export function buildLiveDabIncremental(
 ): LiveIncremental {
   const { logicalScale, offsetX, offsetY } = viewportTransform(viewport);
   const erase = input.preset.paint.op === 'erase';
+  const isCopy = !erase && input.preset.paint.blendOp === 'copy';
   const wash = input.preset.paint.mode === 'wash';
+  const hasMaskingStream = Boolean(input.preset.maskingBrush && input.maskingDabs && (input.maskingCount ?? 0) > 0);
+  const useMaskedBuffer = (wash || erase || hasMaskingStream) && !isCopy;
+  const blendOp = !erase && !isCopy && input.preset.paint.blendOp && input.preset.paint.blendOp !== 'source-over'
+    ? input.preset.paint.blendOp
+    : undefined;
+  // Wash+copy and masked+copy strokes draw directly onto #live; resetting rebuildVersion
+  // whenever counts grow makes FrameComposer reseed from base and recompute [0..count) once.
+  const needsFullResetPerGrowth = isCopy && (wash || hasMaskingStream);
+  const rebuildVersion = needsFullResetPerGrowth
+    ? (((input.rebuildVersion ?? 0) * 1000003) ^ Math.imul(input.count, 65537) ^ (input.maskingCount ?? 0)) >>> 0
+    : (input.rebuildVersion ?? 0);
+  const maskMode = !useMaskedBuffer
+    ? 'none'
+    : (hasMaskingStream ? 'stroke-scratch' : (wash ? 'wash-scratch' : 'erase-mask'));
   return {
     count: input.count,
-    rebuildVersion: input.rebuildVersion ?? 0,
-    masked: wash || erase,
+    secondaryCount: hasMaskingStream ? (input.maskingCount ?? 0) : undefined,
+    rebuildVersion,
+    masked: useMaskedBuffer,
     erase,
-    alpha: wash ? (input.opacity ?? input.preset.paint.opacity) : 1,
-    dirtyRect: (fromIndex: number, toIndex: number) =>
-      dabRangeBounds(input.dabs, fromIndex, toIndex, input.preset.tip, {
+    blendOp,
+    alpha: useMaskedBuffer && wash && !hasDynamicWashOpacity(input.preset) && !hasMaskingStream
+      ? (input.opacity ?? input.preset.paint.opacity)
+      : 1,
+    dirtyRect: (fromIndex: number, toIndex: number, fromSecondaryIndex?: number, toSecondaryIndex?: number) => {
+      const primaryBounds = dabRangeBounds(input.dabs, fromIndex, toIndex, input.preset.tip, {
         offsetX,
         offsetY,
         scale: logicalScale,
         margin: 2,
-      }),
-    paintRange: (ctx: Canvas2DLike, fromIndex: number, toIndex: number) => {
+      });
+      const maskBounds = hasMaskingStream && input.maskingDabs
+        ? dabRangeBounds(
+            input.maskingDabs,
+            fromSecondaryIndex ?? 0,
+            toSecondaryIndex ?? (input.maskingCount ?? 0),
+            (input.preset.maskingBrush!.preset as RasterBrushPresetBodyV1).tip,
+            { offsetX, offsetY, scale: logicalScale, margin: 2 },
+          )
+        : null;
+      return unionLiveBounds(primaryBounds, maskBounds);
+    },
+    paintRange: (
+      ctx: Canvas2DLike,
+      fromIndex: number,
+      toIndex: number,
+      fromSecondaryIndex?: number,
+      toSecondaryIndex?: number,
+    ) => {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       renderDabsToCanvas2D(
         ctx as unknown as DabCanvasTarget,
@@ -201,13 +285,21 @@ export function buildLiveDabIncremental(
         input.color,
         {
           tipPixels: input.tipPixels,
+          texturePixels: input.texturePixels,
+          maskingTipPixels: input.maskingTipPixels,
+          maskingDabs: input.maskingDabs,
+          maskingCount: toSecondaryIndex ?? input.maskingCount,
+          fromMaskingIndex: fromSecondaryIndex ?? 0,
+          washOpacityOverride: input.opacity,
+          strokeSeed: input.strokeSeed,
           resolveStamp: input.resolveStamp,
-          maskMode: wash ? 'wash-scratch' : erase ? 'erase-mask' : 'none',
+          maskMode,
           offsetX,
           offsetY,
           scale: logicalScale,
         },
       );
     },
+    dispose: hasMaskingStream ? (ctx: Canvas2DLike) => releaseMaskedLiveScratch(ctx) : undefined,
   };
 }

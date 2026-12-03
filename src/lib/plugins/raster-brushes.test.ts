@@ -131,7 +131,7 @@ describe('Declarative Plugin.rasterBrushes (Seam 3, Tasks 2.1 & 2.2)', () => {
     expect(contractSrc).not.toContain('rasterEngines');
   });
 
-  it('rejects invalid rasterBrushes (unknown engine, wash + dynamics.opacity) to failures & Alt+L log while keeping valid parts', () => {
+  it('accepts valid wash + dynamics.opacity and rejects invalid rasterBrushes (unknown engine, invalid size) to failures & Alt+L log', () => {
     const log = createErrorLog();
     const warnings: unknown[][] = [];
     const fakeConsole = {
@@ -147,7 +147,7 @@ describe('Declarative Plugin.rasterBrushes (Seam 3, Tasks 2.1 & 2.2)', () => {
       const validPreset = makeProceduralPreset('good', 'Good Brush');
       const unknownEngine = { ...makeProceduralPreset('bad-eng', 'Bad'), engine: 'watercolor' } as unknown as RasterBrushPresetBodyV1;
       const washWithOpacity: RasterBrushPresetBodyV1 = {
-        ...makeProceduralPreset('bad-wash', 'Bad Wash'),
+        ...makeProceduralPreset('good-wash', 'Wash Dyn Opacity'),
         paint: { mode: 'wash', op: 'normal', opacity: 0.6, flow: 0.5 },
         dynamics: {
           opacity: {
@@ -157,23 +157,28 @@ describe('Declarative Plugin.rasterBrushes (Seam 3, Tasks 2.1 & 2.2)', () => {
           },
         },
       };
+      const badSizePreset = {
+        ...makeProceduralPreset('bad-size', 'Bad Size'),
+        size: { default: 0, min: 10, max: 5 },
+      } as unknown as RasterBrushPresetBodyV1;
 
       const plugin: Plugin = {
         id: 'studio.mixed',
         api: 1,
         rasterBrushes: {
           good: { label: 'Хорошая кисть', preset: validPreset },
+          goodWash: { label: 'Wash с opacity', preset: washWithOpacity },
           badEng: { label: 'Чужой движок', preset: unknownEngine },
-          badWash: { label: 'Wash с opacity', preset: washWithOpacity },
+          badSize: { label: 'Битый размер', preset: badSizePreset },
         } as Record<string, PluginRasterBrush>,
       };
 
       const pluginRegistry = new PluginRegistry();
       expect(pluginRegistry.register(plugin)).toBeNull();
-      expect(pluginRegistry.rasterBrushes().map((b) => b.originId)).toEqual(['good']);
+      expect(pluginRegistry.rasterBrushes().map((b) => b.originId)).toEqual(['good', 'goodWash']);
       expect(pluginRegistry.failures.filter((f) => f.id === 'studio.mixed')).toHaveLength(2);
       expect(log.lines.some((line) => line.includes('studio.mixed') && line.includes('badEng'))).toBe(true);
-      expect(log.lines.some((line) => line.includes('studio.mixed') && line.includes('badWash'))).toBe(true);
+      expect(log.lines.some((line) => line.includes('studio.mixed') && line.includes('badSize'))).toBe(true);
     } finally {
       console.warn = origWarn;
     }

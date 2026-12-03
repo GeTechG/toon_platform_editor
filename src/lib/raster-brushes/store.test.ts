@@ -226,6 +226,63 @@ describe('toonop-brushes IndexedDB store', () => {
     expect(await readBrushAsset(hashB)).toBeUndefined();
     expect(lockCalls.some((c) => c.name === 'toonop:brushes-storage')).toBe(true);
   });
+
+  it('retains compound texture and maskingBrush assets during garbage collection until preset is removed', async () => {
+    const stores: Stores = new Map();
+    setIndexedDB(fakeIndexedDB(stores, 1));
+
+    const tipBytes = new Uint8Array([1, 2, 3]);
+    const texBytes = new Uint8Array([4, 5, 6]);
+    const maskBytes = new Uint8Array([7, 8, 9]);
+    const tipHash = await hashBrushAssetBytes(tipBytes);
+    const texHash = await hashBrushAssetBytes(texBytes);
+    const maskHash = await hashBrushAssetBytes(maskBytes);
+
+    const compoundPreset: RasterBrushPresetBodyV1 = {
+      ...makeBitmapPreset('compound-keep', tipHash),
+      texture: {
+        assetHash: texHash,
+        mode: 'multiply',
+        scale: 1,
+        brightness: 0,
+        contrast: 1,
+        neutralPoint: 0.5,
+        invert: false,
+        cutoffPolicy: 0,
+        cutoffLeft: 0,
+        cutoffRight: 255,
+        offsetX: 0,
+        offsetY: 0,
+        randomOffsetX: false,
+        randomOffsetY: false,
+      },
+      maskingBrush: {
+        compositeOp: 'multiply',
+        useMasterSize: true,
+        masterSizeCoeff: 1,
+        preset: makeBitmapPreset('mask-sub', maskHash),
+      },
+    };
+
+    await saveBrushPreset(compoundPreset, {
+      source: 'user',
+      assets: new Map([
+        [tipHash, { bytes: tipBytes, mime: 'image/webp' }],
+        [texHash, { bytes: texBytes, mime: 'image/webp' }],
+        [maskHash, { bytes: maskBytes, mime: 'image/webp' }],
+      ]),
+    });
+
+    const gc1 = await collectUnusedBrushAssets();
+    expect(gc1).toEqual({ collected: true, deleted: 0 });
+    expect(await readBrushAsset(tipHash)).toBeDefined();
+    expect(await readBrushAsset(texHash)).toBeDefined();
+    expect(await readBrushAsset(maskHash)).toBeDefined();
+
+    await deleteBrushPreset('compound-keep');
+    const gc2 = await collectUnusedBrushAssets();
+    expect(gc2).toEqual({ collected: true, deleted: 3 });
+  });
 });
 
 describe('TipBitmapCache', () => {

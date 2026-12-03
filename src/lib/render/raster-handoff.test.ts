@@ -446,6 +446,15 @@ describe('raster handoff edge cases (F3, F4, F5, F6)', () => {
     // Low-tier op cap (16 ops) still applies across all job kinds
     expect(admitsPendingRasterJob(15, 1024, geomBytes, 2).ok).toBe(true);
     expect(admitsPendingRasterJob(16, 1024, geomBytes, 2).ok).toBe(false);
+
+    // Largest 1024x1024 texture (4 MiB) + compound tip + dabs MUST be admitted on an empty queue at 2 GiB (F2)
+    const maxTex = { width: 1024, height: 1024, rgba: new Uint8ClampedArray(1024 * 1024 * 4) };
+    const compoundTip = { width: 512, height: 512, rgba: new Uint8ClampedArray(512 * 512 * 4) };
+    expect(
+      admitsPendingRasterQueueJob([], {
+        dab: { dabs: new Float32Array(72), tipPixels: compoundTip, texturePixels: maxTex },
+      }, 2).ok,
+    ).toBe(true);
   });
 
   it('rejects a stale whole-canvas fill at final synchronous revalidation when a reference layer changes during encode/storage (F4)', async () => {

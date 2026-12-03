@@ -9,6 +9,8 @@ export const BRUSH_IMPORT_LIMITS = {
   maxUncompressedBytes: 64 * 1024 * 1024,
   minImageDimension: 1,
   maxImageDimension: 2048,
+  maxGihFrames: 64,
+  maxGihTotalRgbaBytes: 16 * 1024 * 1024,
 } as const;
 
 export type BrushImportErrorCode =

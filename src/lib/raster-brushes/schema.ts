@@ -6,7 +6,7 @@ export const RASTER_BRUSH_ENGINE_VERSION = 1 as const;
 
 export const MAX_RASTER_BRUSH_SIZE_LOGICAL = 1024;
 export const MIN_RASTER_BRUSH_SIZE_LOGICAL = 1;
-export const MAX_PIPE_FRAME_COUNT = 32;
+export const MAX_PIPE_FRAME_COUNT = 64;
 export const MIN_CURVE_POINTS = 2;
 export const MAX_CURVE_POINTS = 16;
 export const MAX_BINDINGS_PER_CHANNEL = 8;
@@ -14,21 +14,86 @@ export const MAX_BINDINGS_PER_CHANNEL = 8;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 export type ProceduralTipShape = 'circle' | 'ellipse' | 'square';
+export type ProceduralTipFalloff = 'smoothstep' | 'default' | 'gauss' | 'soft';
+export type CurveInterpolation = 'linear' | 'cubic';
+export type DynamicsStrengthMode = 'blend' | 'scale';
 export type TipColorMode = 'alpha' | 'rgba';
-export type PipeSelector = 'constant' | 'incremental' | 'random' | 'pressure' | 'velocity' | 'angular';
+export type PipeSelector = 'constant' | 'incremental' | 'random' | 'pressure' | 'velocity' | 'angular' | 'tiltX' | 'tiltY';
 export type RotationMode = 'fixed' | 'follow' | 'random';
 export type StabilizerMode = 'none' | 'ema';
 export type DabPaintMode = 'build-up' | 'wash';
 export type DabPaintOp = 'normal' | 'erase';
-export type MultiplicativeCombine = 'multiply' | 'min' | 'max' | 'average';
+export type BrushPaintBlendOp =
+  | 'source-over'
+  | 'destination-out'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'hard-light'
+  | 'soft-light'
+  | 'difference'
+  | 'exclusion'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity'
+  | 'lighter'
+  | 'copy';
+export type TextureBlendMode =
+  | 'multiply'
+  | 'subtract'
+  | 'lightness'
+  | 'darken'
+  | 'overlay'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'linear-dodge'
+  | 'linear-burn'
+  | 'hard-mix'
+  | 'hard-mix-softer'
+  | 'height'
+  | 'linear-height'
+  | 'height-ps'
+  | 'linear-height-ps';
+export type MaskingCompositeOp =
+  | 'multiply'
+  | 'subtract'
+  | 'darken'
+  | 'overlay'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'linear-dodge'
+  | 'linear-burn'
+  | 'hard-mix'
+  | 'hard-mix-softer';
+export type MultiplicativeCombine = 'multiply' | 'min' | 'max' | 'average' | 'add' | 'difference';
 export type AdditiveCombine = 'min' | 'max' | 'average';
-export type DynamicsSensor = 'pressure' | 'velocity' | 'tiltMagnitude' | 'tiltAngle' | 'twist' | 'random' | 'distance';
+export type DynamicsSensor =
+  | 'pressure'
+  | 'velocity'
+  | 'tiltMagnitude'
+  | 'tiltAngle'
+  | 'twist'
+  | 'random'
+  | 'distance'
+  | 'randomStroke'
+  | 'fade'
+  | 'time'
+  | 'tiltX'
+  | 'tiltY';
 
-export type CurvePoint = readonly [number, number];
+export type CurvePoint = readonly [number, number] | readonly [number, number, boolean];
 
 export interface DynamicsBinding {
   readonly sensor: DynamicsSensor;
   readonly curve: readonly CurvePoint[];
+  readonly length?: number;
+  readonly periodic?: boolean;
+  readonly additiveMode?: boolean;
 }
 
 export interface MultiplicativeDynamicsChannel {
@@ -50,16 +115,46 @@ export interface RasterBrushDynamicsV1 {
   readonly spacing?: MultiplicativeDynamicsChannel;
   readonly angle?: AdditiveDynamicsChannel;
   readonly scatter?: AdditiveDynamicsChannel;
+  readonly sharpness?: MultiplicativeDynamicsChannel;
+  readonly ratio?: MultiplicativeDynamicsChannel;
+  readonly softness?: MultiplicativeDynamicsChannel;
+  readonly mirror?: MultiplicativeDynamicsChannel;
+  readonly rotation?: MultiplicativeDynamicsChannel;
+  readonly textureStrength?: MultiplicativeDynamicsChannel;
+  readonly rate?: MultiplicativeDynamicsChannel;
+  readonly hue?: MultiplicativeDynamicsChannel;
+  readonly saturation?: MultiplicativeDynamicsChannel;
+  readonly value?: MultiplicativeDynamicsChannel;
+  readonly darken?: MultiplicativeDynamicsChannel;
+}
+
+export interface PipeAxisV1 {
+  readonly rank: number;
+  readonly select: PipeSelector;
 }
 
 export interface ProceduralBrushTipV1 {
   readonly kind: 'procedural';
   readonly shape: ProceduralTipShape;
   readonly hardness: number;
+  readonly falloff?: ProceduralTipFalloff;
+  readonly fadeX?: number;
+  readonly fadeY?: number;
+  readonly spikes?: number;
+  readonly softnessCurve?: readonly CurvePoint[];
+  readonly density?: number;
+  readonly randomness?: number;
   readonly aspect: number;
   readonly angleDeg: number;
   readonly anchor: readonly [number, number];
   readonly antiAlias: boolean;
+  readonly mirrorX?: boolean;
+  readonly mirrorY?: boolean;
+  readonly lightnessMap?: boolean;
+  readonly lightnessStrength?: number;
+  readonly brightness?: number;
+  readonly contrast?: number;
+  readonly colorAsMask?: boolean;
 }
 
 export interface BitmapBrushTipV1 {
@@ -70,6 +165,13 @@ export interface BitmapBrushTipV1 {
   readonly angleDeg: number;
   readonly anchor: readonly [number, number];
   readonly antiAlias: boolean;
+  readonly mirrorX?: boolean;
+  readonly mirrorY?: boolean;
+  readonly lightnessMap?: boolean;
+  readonly lightnessStrength?: number;
+  readonly brightness?: number;
+  readonly contrast?: number;
+  readonly colorAsMask?: boolean;
 }
 
 export interface PipeBrushTipV1 {
@@ -77,11 +179,19 @@ export interface PipeBrushTipV1 {
   readonly assetHash: string;
   readonly frameCount: number;
   readonly select: PipeSelector;
+  readonly axes?: readonly PipeAxisV1[];
   readonly colorMode: TipColorMode;
   readonly aspect?: number;
   readonly angleDeg: number;
   readonly anchor: readonly [number, number];
   readonly antiAlias: boolean;
+  readonly mirrorX?: boolean;
+  readonly mirrorY?: boolean;
+  readonly lightnessMap?: boolean;
+  readonly lightnessStrength?: number;
+  readonly brightness?: number;
+  readonly contrast?: number;
+  readonly colorAsMask?: boolean;
 }
 
 export type RasterBrushTipV1 = ProceduralBrushTipV1 | BitmapBrushTipV1 | PipeBrushTipV1;
@@ -92,6 +202,55 @@ export interface RasterBrushSizeV1 {
   readonly max: number;
 }
 
+export interface RasterBrushAutoSpacingV1 {
+  readonly enabled: boolean;
+  readonly coeff: number;
+  readonly isotropic?: boolean;
+}
+
+export interface RasterBrushDrawingAngleV1 {
+  readonly offsetDeg?: number;
+  readonly locked?: boolean;
+  readonly fanCorners?: boolean;
+  readonly fanCornersStepDeg?: number;
+}
+
+export interface RasterBrushSharpnessV1 {
+  readonly softness: number;
+  readonly alignOutline: boolean;
+  readonly threshold?: number;
+}
+
+export interface RasterBrushAirbrushV1 {
+  readonly rateHz: number;
+  readonly ignoreSpacing?: boolean;
+}
+
+export interface RasterBrushTextureV1 {
+  readonly assetHash: string;
+  readonly mode: TextureBlendMode;
+  readonly scale: number;
+  readonly brightness: number;
+  readonly contrast: number;
+  readonly neutralPoint: number;
+  readonly invert: boolean;
+  readonly cutoffPolicy: 0 | 1 | 2;
+  readonly cutoffLeft: number;
+  readonly cutoffRight: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly randomOffsetX: boolean;
+  readonly randomOffsetY: boolean;
+  readonly softTexturing?: boolean;
+}
+
+export interface RasterBrushMaskingV1 {
+  readonly compositeOp: MaskingCompositeOp;
+  readonly useMasterSize: boolean;
+  readonly masterSizeCoeff: number;
+  readonly preset: Omit<RasterBrushPresetBodyV1, 'maskingBrush' | 'sharpness' | 'texture'>;
+}
+
 export interface RasterBrushStrokeV1 {
   readonly spacing: number;
   readonly scatterRadius: number;
@@ -99,6 +258,11 @@ export interface RasterBrushStrokeV1 {
   readonly rotationJitterDeg: number;
   readonly stabilizer: StabilizerMode;
   readonly stabilizerStrength?: number;
+  readonly autoSpacing?: RasterBrushAutoSpacingV1;
+  readonly scatterAxisX?: boolean;
+  readonly scatterAxisY?: boolean;
+  readonly drawingAngle?: RasterBrushDrawingAngleV1;
+  readonly airbrush?: RasterBrushAirbrushV1;
 }
 
 export interface RasterBrushPaintV1 {
@@ -106,6 +270,7 @@ export interface RasterBrushPaintV1 {
   readonly op: DabPaintOp;
   readonly opacity: number;
   readonly flow: number;
+  readonly blendOp?: BrushPaintBlendOp;
 }
 
 export interface RasterBrushPresetBodyV1 {
@@ -119,6 +284,12 @@ export interface RasterBrushPresetBodyV1 {
   readonly stroke: RasterBrushStrokeV1;
   readonly paint: RasterBrushPaintV1;
   readonly dynamics?: RasterBrushDynamicsV1;
+  readonly sharpness?: RasterBrushSharpnessV1;
+  readonly texture?: RasterBrushTextureV1;
+  readonly maskingBrush?: RasterBrushMaskingV1;
+  readonly curveInterpolation?: CurveInterpolation;
+  readonly strengthMode?: DynamicsStrengthMode;
+  readonly velocityNormPxPerMs?: number;
 }
 
 export type RasterBrushSource = 'builtin' | 'import' | 'catalog' | 'plugin' | 'user' | 'pack';
@@ -148,15 +319,45 @@ export type ValidationResult<T> =
   | { readonly ok: false; readonly issues: readonly ValidationIssue[] };
 
 const PROCEDURAL_SHAPES = new Set<string>(['circle', 'ellipse', 'square']);
+const PROCEDURAL_FALLOFFS = new Set<string>(['smoothstep', 'default', 'gauss', 'soft']);
+const CURVE_INTERPOLATIONS = new Set<string>(['linear', 'cubic']);
+const STRENGTH_MODES = new Set<string>(['blend', 'scale']);
 const TIP_COLOR_MODES = new Set<string>(['alpha', 'rgba']);
-const PIPE_SELECTORS = new Set<string>(['constant', 'incremental', 'random', 'pressure', 'velocity', 'angular']);
+const PIPE_SELECTORS = new Set<string>(['constant', 'incremental', 'random', 'pressure', 'velocity', 'angular', 'tiltX', 'tiltY']);
 const ROTATION_MODES = new Set<string>(['fixed', 'follow', 'random']);
 const STABILIZER_MODES = new Set<string>(['none', 'ema']);
 const PAINT_MODES = new Set<string>(['build-up', 'wash']);
 const PAINT_OPS = new Set<string>(['normal', 'erase']);
-const MULT_COMBINES = new Set<string>(['multiply', 'min', 'max', 'average']);
+const PAINT_BLEND_OPS = new Set<string>([
+  'source-over', 'destination-out', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+  'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion',
+  'hue', 'saturation', 'color', 'luminosity', 'lighter', 'copy',
+]);
+const TEXTURE_BLEND_MODES = new Set<string>([
+  'multiply', 'subtract', 'lightness', 'darken', 'overlay', 'color-dodge', 'color-burn',
+  'linear-dodge', 'linear-burn', 'hard-mix', 'hard-mix-softer', 'height', 'linear-height',
+  'height-ps', 'linear-height-ps',
+]);
+const MASKING_COMPOSITE_OPS = new Set<string>([
+  'multiply', 'subtract', 'darken', 'overlay', 'color-dodge', 'color-burn',
+  'linear-dodge', 'linear-burn', 'hard-mix', 'hard-mix-softer',
+]);
+const MULT_COMBINES = new Set<string>(['multiply', 'min', 'max', 'average', 'add', 'difference']);
 const ADD_COMBINES = new Set<string>(['min', 'max', 'average']);
-const SENSORS = new Set<string>(['pressure', 'velocity', 'tiltMagnitude', 'tiltAngle', 'twist', 'random', 'distance']);
+const SENSORS = new Set<string>([
+  'pressure',
+  'velocity',
+  'tiltMagnitude',
+  'tiltAngle',
+  'twist',
+  'random',
+  'distance',
+  'randomStroke',
+  'fade',
+  'time',
+  'tiltX',
+  'tiltY',
+]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -203,13 +404,17 @@ function validateCurve(
   let prevX = -Infinity;
   for (let i = 0; i < raw.length; i++) {
     const pt = raw[i];
-    if (!Array.isArray(pt) || pt.length !== 2) {
-      issues.push({ path: `${path}[${i}]`, message: 'curve point must be [x, y]' });
+    if (!Array.isArray(pt) || (pt.length !== 2 && pt.length !== 3)) {
+      issues.push({ path: `${path}[${i}]`, message: 'curve point must be [x, y] or [x, y, isCorner]' });
       return null;
     }
-    const [x, y] = pt;
+    const [x, y, corner] = pt;
     if (!isFiniteInRange(x, 0, 1) || !isFiniteInRange(y, yMin, yMax)) {
       issues.push({ path: `${path}[${i}]`, message: `curve point out of range x∈[0,1], y∈[${yMin},${yMax}]` });
+      return null;
+    }
+    if (pt.length === 3 && typeof corner !== 'boolean') {
+      issues.push({ path: `${path}[${i}][2]`, message: 'curve point corner flag must be boolean' });
       return null;
     }
     if (x < prevX) {
@@ -217,9 +422,34 @@ function validateCurve(
       return null;
     }
     prevX = x;
-    out.push([normZero(x), normZero(y)]);
+    out.push(pt.length === 3 ? [normZero(x), normZero(y), corner] : [normZero(x), normZero(y)]);
   }
   return out;
+}
+
+function validateOptionalNumInRange(
+  raw: unknown,
+  path: string,
+  min: number,
+  max: number,
+  issues: ValidationIssue[],
+  minExclusive = false,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || (minExclusive ? raw <= min : raw < min) || raw > max) {
+    issues.push({ path, message: `${path} must be in ${minExclusive ? '(' : '['}${min}, ${max}]` });
+    return undefined;
+  }
+  return normZero(raw);
+}
+
+function validateOptionalBool(raw: unknown, path: string, issues: ValidationIssue[]): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'boolean') {
+    issues.push({ path, message: `${path} must be boolean` });
+    return undefined;
+  }
+  return raw;
 }
 
 function validateChannel(
@@ -239,7 +469,7 @@ function validateChannel(
       path: `${path}.combine`,
       message: additive
         ? 'additive dynamics channel forbids multiply; allowed: min, max, average'
-        : 'combine must be multiply, min, max, or average',
+        : 'combine must be multiply, min, max, average, add, or difference',
     });
   }
   if (!isFiniteInRange(raw.strength, 0, 1)) {
@@ -261,8 +491,22 @@ function validateChannel(
       issues.push({ path: `${bPath}.sensor`, message: `unknown sensor: ${String(b.sensor)}` });
     }
     const curve = validateCurve(b.curve, `${bPath}.curve`, yMin, 1, issues);
-    if (typeof b.sensor === 'string' && SENSORS.has(b.sensor) && curve) {
-      bindings.push({ sensor: b.sensor as DynamicsSensor, curve });
+    const length = validateOptionalNumInRange(b.length, `${bPath}.length`, 0, 100000, issues, true);
+    const periodic = validateOptionalBool(b.periodic, `${bPath}.periodic`, issues);
+    const additiveMode = validateOptionalBool(b.additiveMode, `${bPath}.additiveMode`, issues);
+    if (
+      typeof b.sensor === 'string' && SENSORS.has(b.sensor) && curve
+      && (b.length === undefined || length !== undefined)
+      && (b.periodic === undefined || periodic !== undefined)
+      && (b.additiveMode === undefined || additiveMode !== undefined)
+    ) {
+      bindings.push({
+        sensor: b.sensor as DynamicsSensor,
+        curve,
+        ...(length !== undefined ? { length } : {}),
+        ...(periodic !== undefined ? { periodic } : {}),
+        ...(additiveMode !== undefined ? { additiveMode } : {}),
+      });
     }
   }
   if (
@@ -281,9 +525,19 @@ function validateChannel(
 }
 
 export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<RasterBrushPresetBodyV1> {
+  return validatePresetBodyInternal(raw, 0);
+}
+
+function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResult<RasterBrushPresetBodyV1> {
   const issues: ValidationIssue[] = [];
   if (!isRecord(raw)) {
     return { ok: false, issues: [{ path: '', message: 'preset must be an object' }] };
+  }
+  if (depth > 0 && (raw.maskingBrush !== undefined || raw.sharpness !== undefined || raw.texture !== undefined)) {
+    issues.push({
+      path: 'maskingBrush.preset',
+      message: 'nested maskingBrush, sharpness, and texture are forbidden inside maskingBrush.preset',
+    });
   }
 
   if (raw.schema !== RASTER_BRUSH_SCHEMA_VERSION) {
@@ -334,6 +588,30 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
     if (typeof raw.tip.antiAlias !== 'boolean') {
       issues.push({ path: 'tip.antiAlias', message: 'tip.antiAlias must be boolean' });
     }
+    const mirrorX = validateOptionalBool(raw.tip.mirrorX, 'tip.mirrorX', issues);
+    const mirrorY = validateOptionalBool(raw.tip.mirrorY, 'tip.mirrorY', issues);
+    const lightnessMap = validateOptionalBool(raw.tip.lightnessMap, 'tip.lightnessMap', issues);
+    const lightnessStrength = validateOptionalNumInRange(raw.tip.lightnessStrength, 'tip.lightnessStrength', 0, 1, issues);
+    const brightness = validateOptionalNumInRange(raw.tip.brightness, 'tip.brightness', -1, 1, issues);
+    const contrast = validateOptionalNumInRange(raw.tip.contrast, 'tip.contrast', -1, 1, issues);
+    const colorAsMask = validateOptionalBool(raw.tip.colorAsMask, 'tip.colorAsMask', issues);
+    const tipExtra = {
+      ...(mirrorX !== undefined ? { mirrorX } : {}),
+      ...(mirrorY !== undefined ? { mirrorY } : {}),
+      ...(lightnessMap !== undefined ? { lightnessMap } : {}),
+      ...(lightnessStrength !== undefined ? { lightnessStrength } : {}),
+      ...(brightness !== undefined ? { brightness } : {}),
+      ...(contrast !== undefined ? { contrast } : {}),
+      ...(colorAsMask !== undefined ? { colorAsMask } : {}),
+    };
+    const tipExtraOk =
+      (raw.tip.mirrorX === undefined || mirrorX !== undefined)
+      && (raw.tip.mirrorY === undefined || mirrorY !== undefined)
+      && (raw.tip.lightnessMap === undefined || lightnessMap !== undefined)
+      && (raw.tip.lightnessStrength === undefined || lightnessStrength !== undefined)
+      && (raw.tip.brightness === undefined || brightness !== undefined)
+      && (raw.tip.contrast === undefined || contrast !== undefined)
+      && (raw.tip.colorAsMask === undefined || colorAsMask !== undefined);
     if (kind === 'procedural') {
       if (typeof raw.tip.shape !== 'string' || !PROCEDURAL_SHAPES.has(raw.tip.shape)) {
         issues.push({ path: 'tip.shape', message: 'tip.shape must be circle, ellipse, or square' });
@@ -344,22 +622,56 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
       if (!isFiniteInRange(raw.tip.aspect, 0.05, 1)) {
         issues.push({ path: 'tip.aspect', message: 'tip.aspect must be in [0.05, 1]' });
       }
+      let falloffOk = true;
+      if (raw.tip.falloff !== undefined && (typeof raw.tip.falloff !== 'string' || !PROCEDURAL_FALLOFFS.has(raw.tip.falloff))) {
+        issues.push({ path: 'tip.falloff', message: 'tip.falloff must be smoothstep, default, gauss, or soft' });
+        falloffOk = false;
+      }
+      const fadeX = validateOptionalNumInRange(raw.tip.fadeX, 'tip.fadeX', 0, 1, issues);
+      const fadeY = validateOptionalNumInRange(raw.tip.fadeY, 'tip.fadeY', 0, 1, issues);
+      let spikesOk = true;
+      if (raw.tip.spikes !== undefined && (typeof raw.tip.spikes !== 'number' || !Number.isInteger(raw.tip.spikes) || raw.tip.spikes < 2 || raw.tip.spikes > 20)) {
+        issues.push({ path: 'tip.spikes', message: 'tip.spikes must be an integer in [2, 20]' });
+        spikesOk = false;
+      }
+      const softnessCurve = raw.tip.softnessCurve !== undefined
+        ? validateCurve(raw.tip.softnessCurve, 'tip.softnessCurve', 0, 1, issues)
+        : undefined;
+      const density = validateOptionalNumInRange(raw.tip.density, 'tip.density', 0.01, 1, issues);
+      const randomness = validateOptionalNumInRange(raw.tip.randomness, 'tip.randomness', 0, 1, issues);
+
       if (
         anchor
+        && tipExtraOk
         && isFiniteInRange(raw.tip.angleDeg, 0, 360, true)
         && typeof raw.tip.antiAlias === 'boolean'
         && typeof raw.tip.shape === 'string' && PROCEDURAL_SHAPES.has(raw.tip.shape)
         && isFiniteInRange(raw.tip.hardness, 0, 1)
         && isFiniteInRange(raw.tip.aspect, 0.05, 1)
+        && falloffOk
+        && (raw.tip.fadeX === undefined || fadeX !== undefined)
+        && (raw.tip.fadeY === undefined || fadeY !== undefined)
+        && spikesOk
+        && (raw.tip.softnessCurve === undefined || softnessCurve !== null)
+        && (raw.tip.density === undefined || density !== undefined)
+        && (raw.tip.randomness === undefined || randomness !== undefined)
       ) {
         tip = {
           kind: 'procedural',
           shape: raw.tip.shape as ProceduralTipShape,
           hardness: normZero(raw.tip.hardness),
+          ...(raw.tip.falloff !== undefined ? { falloff: raw.tip.falloff as ProceduralTipFalloff } : {}),
+          ...(fadeX !== undefined ? { fadeX } : {}),
+          ...(fadeY !== undefined ? { fadeY } : {}),
+          ...(raw.tip.spikes !== undefined ? { spikes: raw.tip.spikes as number } : {}),
+          ...(softnessCurve ? { softnessCurve } : {}),
+          ...(density !== undefined ? { density } : {}),
+          ...(randomness !== undefined ? { randomness } : {}),
           aspect: normZero(raw.tip.aspect),
           angleDeg: normZero(raw.tip.angleDeg),
           anchor,
           antiAlias: raw.tip.antiAlias,
+          ...tipExtra,
         };
       }
     } else if (kind === 'bitmap') {
@@ -374,6 +686,7 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
       }
       if (
         anchor
+        && tipExtraOk
         && isFiniteInRange(raw.tip.angleDeg, 0, 360, true)
         && typeof raw.tip.antiAlias === 'boolean'
         && typeof raw.tip.assetHash === 'string' && SHA256_RE.test(raw.tip.assetHash)
@@ -388,6 +701,7 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
           angleDeg: normZero(raw.tip.angleDeg),
           anchor,
           antiAlias: raw.tip.antiAlias,
+          ...tipExtra,
         };
       }
     } else if (kind === 'pipe') {
@@ -412,8 +726,29 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
       if (hasAspect && !isFiniteInRange(raw.tip.aspect, 0.05, 1)) {
         issues.push({ path: 'tip.aspect', message: 'tip.aspect must be in [0.05, 1]' });
       }
+      let axes: PipeAxisV1[] | undefined;
+      let axesOk = true;
+      if (raw.tip.axes !== undefined) {
+        if (!Array.isArray(raw.tip.axes) || raw.tip.axes.length === 0 || raw.tip.axes.length > 4) {
+          issues.push({ path: 'tip.axes', message: 'tip.axes must have 1..4 entries' });
+          axesOk = false;
+        } else {
+          axes = [];
+          for (let ai = 0; ai < raw.tip.axes.length; ai++) {
+            const ax = raw.tip.axes[ai];
+            if (!isRecord(ax) || typeof ax.rank !== 'number' || !Number.isInteger(ax.rank) || ax.rank < 1 || ax.rank > MAX_PIPE_FRAME_COUNT || typeof ax.select !== 'string' || !PIPE_SELECTORS.has(ax.select)) {
+              issues.push({ path: `tip.axes[${ai}]`, message: 'invalid pipe axis rank or select' });
+              axesOk = false;
+            } else {
+              axes.push({ rank: ax.rank, select: ax.select as PipeSelector });
+            }
+          }
+        }
+      }
       if (
         anchor
+        && tipExtraOk
+        && axesOk
         && isFiniteInRange(raw.tip.angleDeg, 0, 360, true)
         && typeof raw.tip.antiAlias === 'boolean'
         && typeof raw.tip.assetHash === 'string' && SHA256_RE.test(raw.tip.assetHash)
@@ -428,11 +763,13 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
           assetHash: raw.tip.assetHash,
           frameCount: raw.tip.frameCount,
           select: raw.tip.select as PipeSelector,
+          ...(axes ? { axes } : {}),
           colorMode: raw.tip.colorMode as TipColorMode,
           ...(hasAspect ? { aspect: normZero(raw.tip.aspect as number) } : {}),
           angleDeg: normZero(raw.tip.angleDeg),
           anchor,
           antiAlias: raw.tip.antiAlias,
+          ...tipExtra,
         };
       }
     } else {
@@ -464,6 +801,73 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
     if (hasStabStrength && !isFiniteInRange(raw.stroke.stabilizerStrength, 0, 1)) {
       issues.push({ path: 'stroke.stabilizerStrength', message: 'stroke.stabilizerStrength must be in [0, 1]' });
     }
+    const scatterAxisX = validateOptionalBool(raw.stroke.scatterAxisX, 'stroke.scatterAxisX', issues);
+    const scatterAxisY = validateOptionalBool(raw.stroke.scatterAxisY, 'stroke.scatterAxisY', issues);
+
+    let autoSpacing: RasterBrushAutoSpacingV1 | undefined;
+    let autoSpacingOk = true;
+    if (raw.stroke.autoSpacing !== undefined) {
+      if (!isRecord(raw.stroke.autoSpacing)) {
+        issues.push({ path: 'stroke.autoSpacing', message: 'stroke.autoSpacing must be an object' });
+        autoSpacingOk = false;
+      } else {
+        const enabled = validateOptionalBool(raw.stroke.autoSpacing.enabled, 'stroke.autoSpacing.enabled', issues);
+        const coeff = validateOptionalNumInRange(raw.stroke.autoSpacing.coeff, 'stroke.autoSpacing.coeff', 0.01, 10, issues);
+        const isotropic = validateOptionalBool(raw.stroke.autoSpacing.isotropic, 'stroke.autoSpacing.isotropic', issues);
+        if (enabled === undefined || coeff === undefined || (raw.stroke.autoSpacing.isotropic !== undefined && isotropic === undefined)) {
+          autoSpacingOk = false;
+        } else {
+          autoSpacing = { enabled, coeff, ...(isotropic !== undefined ? { isotropic } : {}) };
+        }
+      }
+    }
+
+    let drawingAngle: RasterBrushDrawingAngleV1 | undefined;
+    let drawingAngleOk = true;
+    if (raw.stroke.drawingAngle !== undefined) {
+      if (!isRecord(raw.stroke.drawingAngle)) {
+        issues.push({ path: 'stroke.drawingAngle', message: 'stroke.drawingAngle must be an object' });
+        drawingAngleOk = false;
+      } else {
+        const offsetDeg = validateOptionalNumInRange(raw.stroke.drawingAngle.offsetDeg, 'stroke.drawingAngle.offsetDeg', -360, 360, issues);
+        const locked = validateOptionalBool(raw.stroke.drawingAngle.locked, 'stroke.drawingAngle.locked', issues);
+        const fanCorners = validateOptionalBool(raw.stroke.drawingAngle.fanCorners, 'stroke.drawingAngle.fanCorners', issues);
+        const fanCornersStepDeg = validateOptionalNumInRange(raw.stroke.drawingAngle.fanCornersStepDeg, 'stroke.drawingAngle.fanCornersStepDeg', 1, 180, issues);
+        if (
+          (raw.stroke.drawingAngle.offsetDeg !== undefined && offsetDeg === undefined)
+          || (raw.stroke.drawingAngle.locked !== undefined && locked === undefined)
+          || (raw.stroke.drawingAngle.fanCorners !== undefined && fanCorners === undefined)
+          || (raw.stroke.drawingAngle.fanCornersStepDeg !== undefined && fanCornersStepDeg === undefined)
+        ) {
+          drawingAngleOk = false;
+        } else {
+          drawingAngle = {
+            ...(offsetDeg !== undefined ? { offsetDeg } : {}),
+            ...(locked !== undefined ? { locked } : {}),
+            ...(fanCorners !== undefined ? { fanCorners } : {}),
+            ...(fanCornersStepDeg !== undefined ? { fanCornersStepDeg } : {}),
+          };
+        }
+      }
+    }
+
+    let airbrush: RasterBrushAirbrushV1 | undefined;
+    let airbrushOk = true;
+    if (raw.stroke.airbrush !== undefined) {
+      if (!isRecord(raw.stroke.airbrush)) {
+        issues.push({ path: 'stroke.airbrush', message: 'stroke.airbrush must be an object' });
+        airbrushOk = false;
+      } else {
+        const rateHz = validateOptionalNumInRange(raw.stroke.airbrush.rateHz, 'stroke.airbrush.rateHz', 0.1, 100, issues);
+        const ignoreSpacing = validateOptionalBool(raw.stroke.airbrush.ignoreSpacing, 'stroke.airbrush.ignoreSpacing', issues);
+        if (rateHz === undefined || (raw.stroke.airbrush.ignoreSpacing !== undefined && ignoreSpacing === undefined)) {
+          airbrushOk = false;
+        } else {
+          airbrush = { rateHz, ...(ignoreSpacing !== undefined ? { ignoreSpacing } : {}) };
+        }
+      }
+    }
+
     if (
       isFiniteInRange(raw.stroke.spacing, 0.02, 5.0)
       && isFiniteInRange(raw.stroke.scatterRadius, 0, 10)
@@ -471,6 +875,11 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
       && isFiniteInRange(raw.stroke.rotationJitterDeg, 0, 360)
       && typeof raw.stroke.stabilizer === 'string' && STABILIZER_MODES.has(raw.stroke.stabilizer)
       && (!hasStabStrength || isFiniteInRange(raw.stroke.stabilizerStrength, 0, 1))
+      && autoSpacingOk
+      && drawingAngleOk
+      && airbrushOk
+      && (raw.stroke.scatterAxisX === undefined || scatterAxisX !== undefined)
+      && (raw.stroke.scatterAxisY === undefined || scatterAxisY !== undefined)
     ) {
       stroke = {
         spacing: normZero(raw.stroke.spacing),
@@ -479,6 +888,11 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
         rotationJitterDeg: normZero(raw.stroke.rotationJitterDeg),
         stabilizer: raw.stroke.stabilizer as StabilizerMode,
         ...(hasStabStrength ? { stabilizerStrength: normZero(raw.stroke.stabilizerStrength as number) } : {}),
+        ...(autoSpacing ? { autoSpacing } : {}),
+        ...(scatterAxisX !== undefined ? { scatterAxisX } : {}),
+        ...(scatterAxisY !== undefined ? { scatterAxisY } : {}),
+        ...(drawingAngle ? { drawingAngle } : {}),
+        ...(airbrush ? { airbrush } : {}),
       };
     }
   }
@@ -500,17 +914,23 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
     if (!isFiniteInRange(raw.paint.flow, 0.01, 1)) {
       issues.push({ path: 'paint.flow', message: 'paint.flow must be in [0.01, 1]' });
     }
+    const blendOpOk = raw.paint.blendOp === undefined || (typeof raw.paint.blendOp === 'string' && PAINT_BLEND_OPS.has(raw.paint.blendOp));
+    if (!blendOpOk) {
+      issues.push({ path: 'paint.blendOp', message: `unsupported paint.blendOp: ${String(raw.paint.blendOp)}` });
+    }
     if (
       typeof raw.paint.mode === 'string' && PAINT_MODES.has(raw.paint.mode)
       && typeof raw.paint.op === 'string' && PAINT_OPS.has(raw.paint.op)
       && isFiniteInRange(raw.paint.opacity, 0.01, 1)
       && isFiniteInRange(raw.paint.flow, 0.01, 1)
+      && blendOpOk
     ) {
       paint = {
         mode: raw.paint.mode as DabPaintMode,
         op: raw.paint.op as DabPaintOp,
         opacity: normZero(raw.paint.opacity),
         flow: normZero(raw.paint.flow),
+        ...(raw.paint.blendOp !== undefined ? { blendOp: raw.paint.blendOp as BrushPaintBlendOp } : {}),
       };
     }
   }
@@ -521,33 +941,29 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
     if (!isRecord(raw.dynamics)) {
       issues.push({ path: 'dynamics', message: 'dynamics must be an object' });
     } else {
-      const parsed: {
-        size?: MultiplicativeDynamicsChannel;
-        opacity?: MultiplicativeDynamicsChannel;
-        flow?: MultiplicativeDynamicsChannel;
-        spacing?: MultiplicativeDynamicsChannel;
-        angle?: AdditiveDynamicsChannel;
-        scatter?: AdditiveDynamicsChannel;
-      } = {};
-      if (raw.dynamics.size !== undefined) {
-        const ch = validateChannel(raw.dynamics.size, 'dynamics.size', false, 0, issues);
-        if (ch) parsed.size = ch as MultiplicativeDynamicsChannel;
-      }
-      if (raw.dynamics.opacity !== undefined) {
-        if (paint?.mode === 'wash' || (isRecord(raw.paint) && raw.paint.mode === 'wash')) {
-          issues.push({ path: 'dynamics.opacity', message: 'dynamics.opacity is forbidden when paint.mode is wash' });
-        } else {
-          const ch = validateChannel(raw.dynamics.opacity, 'dynamics.opacity', false, 0, issues);
-          if (ch) parsed.opacity = ch as MultiplicativeDynamicsChannel;
+      const parsed: Record<string, MultiplicativeDynamicsChannel | AdditiveDynamicsChannel> = {};
+      const multKeys: readonly [keyof RasterBrushDynamicsV1, number][] = [
+        ['size', 0],
+        ['opacity', 0],
+        ['flow', 0],
+        ['spacing', 0],
+        ['sharpness', 0],
+        ['ratio', 0],
+        ['softness', 0],
+        ['mirror', 0],
+        ['rotation', 0],
+        ['textureStrength', 0],
+        ['rate', 0],
+        ['hue', 0],
+        ['saturation', 0],
+        ['value', 0],
+        ['darken', 0],
+      ];
+      for (const [key, yMin] of multKeys) {
+        if (raw.dynamics[key] !== undefined) {
+          const ch = validateChannel(raw.dynamics[key], `dynamics.${key}`, false, yMin, issues);
+          if (ch) parsed[key] = ch as MultiplicativeDynamicsChannel;
         }
-      }
-      if (raw.dynamics.flow !== undefined) {
-        const ch = validateChannel(raw.dynamics.flow, 'dynamics.flow', false, 0, issues);
-        if (ch) parsed.flow = ch as MultiplicativeDynamicsChannel;
-      }
-      if (raw.dynamics.spacing !== undefined) {
-        const ch = validateChannel(raw.dynamics.spacing, 'dynamics.spacing', false, 0, issues);
-        if (ch) parsed.spacing = ch as MultiplicativeDynamicsChannel;
       }
       if (raw.dynamics.angle !== undefined) {
         const ch = validateChannel(raw.dynamics.angle, 'dynamics.angle', true, -1, issues);
@@ -558,10 +974,118 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
         if (ch) parsed.scatter = ch as AdditiveDynamicsChannel;
       }
       if (Object.keys(parsed).length > 0) {
-        dynamics = parsed;
+        dynamics = parsed as RasterBrushDynamicsV1;
       }
     }
   }
+
+  let sharpness: RasterBrushSharpnessV1 | undefined;
+  if (raw.sharpness !== undefined) {
+    if (!isRecord(raw.sharpness)) {
+      issues.push({ path: 'sharpness', message: 'sharpness must be an object' });
+    } else {
+      const softness = validateOptionalNumInRange(raw.sharpness.softness, 'sharpness.softness', 0, 100, issues);
+      const alignOutline = validateOptionalBool(raw.sharpness.alignOutline, 'sharpness.alignOutline', issues);
+      const threshold = validateOptionalNumInRange(raw.sharpness.threshold, 'sharpness.threshold', 0, 1, issues);
+      if (
+        softness !== undefined
+        && alignOutline !== undefined
+        && (raw.sharpness.threshold === undefined || threshold !== undefined)
+      ) {
+        sharpness = { softness, alignOutline, ...(threshold !== undefined ? { threshold } : {}) };
+      }
+    }
+  }
+
+  let texture: RasterBrushTextureV1 | undefined;
+  if (raw.texture !== undefined && depth === 0) {
+    if (!isRecord(raw.texture)) {
+      issues.push({ path: 'texture', message: 'texture must be an object' });
+    } else {
+      const t = raw.texture;
+      const hashOk = typeof t.assetHash === 'string' && SHA256_RE.test(t.assetHash);
+      if (!hashOk) issues.push({ path: 'texture.assetHash', message: 'texture.assetHash must be a 64-char SHA-256 hex string' });
+      const modeOk = typeof t.mode === 'string' && TEXTURE_BLEND_MODES.has(t.mode);
+      if (!modeOk) issues.push({ path: 'texture.mode', message: `unsupported texture.mode: ${String(t.mode)}` });
+      const scale = validateOptionalNumInRange(t.scale, 'texture.scale', 0.01, 20, issues);
+      const brightness = validateOptionalNumInRange(t.brightness, 'texture.brightness', -1, 1, issues);
+      const contrast = validateOptionalNumInRange(t.contrast, 'texture.contrast', 0, 5, issues);
+      const neutralPoint = validateOptionalNumInRange(t.neutralPoint, 'texture.neutralPoint', 0, 1, issues);
+      const invert = validateOptionalBool(t.invert, 'texture.invert', issues);
+      const cutoffPolicyOk = t.cutoffPolicy === 0 || t.cutoffPolicy === 1 || t.cutoffPolicy === 2;
+      if (!cutoffPolicyOk) issues.push({ path: 'texture.cutoffPolicy', message: 'texture.cutoffPolicy must be 0, 1, or 2' });
+      const cutoffLeft = validateOptionalNumInRange(t.cutoffLeft, 'texture.cutoffLeft', 0, 255, issues);
+      const cutoffRight = validateOptionalNumInRange(t.cutoffRight, 'texture.cutoffRight', 0, 255, issues);
+      const offsetX = validateOptionalNumInRange(t.offsetX, 'texture.offsetX', -10000, 10000, issues);
+      const offsetY = validateOptionalNumInRange(t.offsetY, 'texture.offsetY', -10000, 10000, issues);
+      const randomOffsetX = validateOptionalBool(t.randomOffsetX, 'texture.randomOffsetX', issues);
+      const randomOffsetY = validateOptionalBool(t.randomOffsetY, 'texture.randomOffsetY', issues);
+      const softTexturing = validateOptionalBool(t.softTexturing, 'texture.softTexturing', issues);
+      if (
+        hashOk && modeOk && scale !== undefined && brightness !== undefined && contrast !== undefined
+        && neutralPoint !== undefined && invert !== undefined && cutoffPolicyOk
+        && cutoffLeft !== undefined && cutoffRight !== undefined && offsetX !== undefined && offsetY !== undefined
+        && randomOffsetX !== undefined && randomOffsetY !== undefined
+        && (t.softTexturing === undefined || softTexturing !== undefined)
+      ) {
+        texture = {
+          assetHash: t.assetHash as string,
+          mode: t.mode as TextureBlendMode,
+          scale,
+          brightness,
+          contrast,
+          neutralPoint,
+          invert,
+          cutoffPolicy: t.cutoffPolicy as 0 | 1 | 2,
+          cutoffLeft,
+          cutoffRight,
+          offsetX,
+          offsetY,
+          randomOffsetX,
+          randomOffsetY,
+          ...(softTexturing !== undefined ? { softTexturing } : {}),
+        };
+      }
+    }
+  }
+
+  let maskingBrush: RasterBrushMaskingV1 | undefined;
+  if (raw.maskingBrush !== undefined && depth === 0) {
+    if (!isRecord(raw.maskingBrush)) {
+      issues.push({ path: 'maskingBrush', message: 'maskingBrush must be an object' });
+    } else {
+      const m = raw.maskingBrush;
+      const compOk = typeof m.compositeOp === 'string' && MASKING_COMPOSITE_OPS.has(m.compositeOp);
+      if (!compOk) issues.push({ path: 'maskingBrush.compositeOp', message: `unsupported maskingBrush.compositeOp: ${String(m.compositeOp)}` });
+      const useMasterSize = validateOptionalBool(m.useMasterSize, 'maskingBrush.useMasterSize', issues);
+      const masterSizeCoeff = validateOptionalNumInRange(m.masterSizeCoeff, 'maskingBrush.masterSizeCoeff', 0.01, 10, issues);
+      const innerRes = validatePresetBodyInternal(m.preset, depth + 1);
+      if (!innerRes.ok) {
+        for (const iss of innerRes.issues) {
+          issues.push({
+            path: iss.path ? `maskingBrush.preset.${iss.path}` : 'maskingBrush.preset',
+            message: iss.message,
+          });
+        }
+      }
+      if (compOk && useMasterSize !== undefined && masterSizeCoeff !== undefined && innerRes.ok) {
+        maskingBrush = {
+          compositeOp: m.compositeOp as MaskingCompositeOp,
+          useMasterSize,
+          masterSizeCoeff,
+          preset: innerRes.value,
+        };
+      }
+    }
+  }
+
+  if (raw.curveInterpolation !== undefined && (typeof raw.curveInterpolation !== 'string' || !CURVE_INTERPOLATIONS.has(raw.curveInterpolation))) {
+    issues.push({ path: 'curveInterpolation', message: 'curveInterpolation must be linear or cubic' });
+  }
+  if (raw.strengthMode !== undefined && (typeof raw.strengthMode !== 'string' || !STRENGTH_MODES.has(raw.strengthMode))) {
+    issues.push({ path: 'strengthMode', message: 'strengthMode must be blend or scale' });
+  }
+  const velocityNormPxPerMs = validateOptionalNumInRange(raw.velocityNormPxPerMs, 'velocityNormPxPerMs', 0.1, 200, issues);
 
   if (issues.length > 0 || !size || !tip || !stroke || !paint) {
     return { ok: false, issues };
@@ -578,6 +1102,12 @@ export function validateRasterBrushPresetBodyV1(raw: unknown): ValidationResult<
     stroke,
     paint,
     ...(dynamics ? { dynamics } : {}),
+    ...(sharpness ? { sharpness } : {}),
+    ...(texture ? { texture } : {}),
+    ...(maskingBrush ? { maskingBrush } : {}),
+    ...(raw.curveInterpolation !== undefined ? { curveInterpolation: raw.curveInterpolation as CurveInterpolation } : {}),
+    ...(raw.strengthMode !== undefined ? { strengthMode: raw.strengthMode as DynamicsStrengthMode } : {}),
+    ...(velocityNormPxPerMs !== undefined ? { velocityNormPxPerMs } : {}),
   };
   return { ok: true, value };
 }
@@ -632,10 +1162,18 @@ export function namespacedBrushId(
 
 /** Returns the unique SHA-256 asset hashes directly referenced by a preset body, sorted. */
 export function referencedAssetHashes(body: RasterBrushPresetBodyV1): string[] {
+  const hashes = new Set<string>();
   if (body.tip.kind === 'bitmap' || body.tip.kind === 'pipe') {
-    return [body.tip.assetHash];
+    hashes.add(body.tip.assetHash);
   }
-  return [];
+  if (body.texture?.assetHash) {
+    hashes.add(body.texture.assetHash);
+  }
+  const maskTip = body.maskingBrush?.preset.tip;
+  if (maskTip && (maskTip.kind === 'bitmap' || maskTip.kind === 'pipe')) {
+    hashes.add(maskTip.assetHash);
+  }
+  return [...hashes].sort();
 }
 
 /**

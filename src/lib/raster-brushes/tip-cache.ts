@@ -17,6 +17,8 @@ export interface DecodedTipImage extends RawDecodedTip {
 export interface TipDecodeOptions {
   /** Number of horizontal frames in a 1D pipe strip (defaults to 1 for plain bitmap tips). */
   readonly frameCount?: number;
+  /** Optional override for cache maxDimension (e.g., 1024 for tileable textures). */
+  readonly maxDimension?: number;
 }
 
 export type TipBytesDecoder = (bytes: Uint8Array, mime?: string) => Promise<RawDecodedTip>;
@@ -190,6 +192,7 @@ export class TipBitmapCache {
 
   put(key: string, raw: RawDecodedTip, options: TipDecodeOptions = {}): DecodedTipImage {
     const frameCount = options.frameCount ?? 1;
+    const effectiveMaxDim = options.maxDimension ?? this.maxDimension;
     let { width, height, rgba } = raw;
     const naturalWidth = width;
     const naturalHeight = height;
@@ -203,12 +206,12 @@ export class TipBitmapCache {
       let dstFrameW = srcFrameW;
       let dstFrameH = height;
 
-      // Cap strip total width/height under maxDimension while keeping exact integer per-frame width
-      const maxFrameWByStrip = Math.max(1, Math.floor(this.maxDimension / frameCount));
+      // Cap strip total width/height under effectiveMaxDim while keeping exact integer per-frame width
+      const maxFrameWByStrip = Math.max(1, Math.floor(effectiveMaxDim / frameCount));
       const scaleDim = Math.min(
         1,
         maxFrameWByStrip / dstFrameW,
-        this.maxDimension / dstFrameH,
+        effectiveMaxDim / dstFrameH,
       );
       if (scaleDim < 1) {
         dstFrameW = Math.max(1, Math.floor(dstFrameW * scaleDim));
@@ -230,8 +233,8 @@ export class TipBitmapCache {
       }
     } else {
       const maxSide = Math.max(width, height);
-      if (maxSide > this.maxDimension) {
-        const scale = this.maxDimension / maxSide;
+      if (maxSide > effectiveMaxDim) {
+        const scale = effectiveMaxDim / maxSide;
         const dstW = Math.max(1, Math.round(width * scale));
         const dstH = Math.max(1, Math.round(height * scale));
         rgba = downsampleRgba(rgba, width, height, dstW, dstH);
