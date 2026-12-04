@@ -5,13 +5,13 @@ import { rasterSheetSize } from '../format/studio-document';
 import type { RasterCel, ToolDescriptor, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
 import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operations';
-import { blurCanvasDabs, blurDabSampleBounds } from '../raster-brushes/blur';
+import { blurDabSampleBounds, hasBlurColorDabs } from '../raster-brushes/blur';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
 import type { PinnedRasterStroke } from '../raster-brushes/pinning';
 import { dabStreamBounds, hasDynamicWashOpacity, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
 import type { DabPaintOp, RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
-import { encodeRasterPixels } from './raster-encode';
+import { encodeRasterPixels, prepareBlurPixelsOffThread } from './raster-encode';
 
 export class RasterMemoryLimitError extends Error {
   constructor(
@@ -335,6 +335,12 @@ export async function paintRasterPixels(
   height: number,
   previous: RasterCel | undefined,
 ): Promise<RasterPaint> {
+  return encodeRasterArea(pixels, { x: 0, y: 0, width, height }, previous);
+}
+
+async function encodeRasterArea(
+  pixels: Uint8ClampedArray, { x, y, width, height }: Rect, previous: RasterCel | undefined,
+): Promise<RasterPaint> {
   const crop = alphaBounds({ data: pixels, width, height });
   if (!crop) return { changed: previous !== undefined };
   const cropped = cropRgba(pixels, width, height, crop);
@@ -343,9 +349,24 @@ export async function paintRasterPixels(
     : ({ data: cropped, width: crop.width, height: crop.height } as ImageData);
   const bytes = await encodeRasterPixels(imageData);
   const hash = await hashRasterBytes(bytes.buffer);
-  const cel = { hash, x: crop.x, y: crop.y, width: crop.width, height: crop.height };
+  const cel = { hash, x: x + crop.x, y: y + crop.y, width: crop.width, height: crop.height };
   if (sameRasterCel(cel, previous)) return { changed: false };
   return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
+}
+
+async function paintBlurRasterDabs(
+  area: Rect, previous: RasterCel | undefined, payload: DabStrokeCommitPayload,
+  readAsset: (hash: string) => Promise<Blob | undefined>,
+): Promise<RasterPaint> {
+  let source;
+  if (previous) {
+    const blob = await readAsset(previous.hash);
+    if (!blob) throw new Error('Raster drawing is unavailable');
+    source = { rect: previous, blob };
+  }
+  const { dabs, count, preset, color } = payload;
+  const pixels = await prepareBlurPixelsOffThread({ area, source, dabs, count, preset, color });
+  return pixels ? encodeRasterArea(pixels, area, previous) : { changed: false };
 }
 
 export function rasterDabArea(
@@ -355,10 +376,11 @@ export function rasterDabArea(
   count: number,
   op: DabPaintOp,
   tip?: RasterBrushPresetBodyV1['tip'],
+  blurDepositsColor = false,
 ): Rect | null {
   const area = op === 'blur' ? blurDabSampleBounds(sheet, dabs, count) : dabStreamBounds(dabs, count, sheet, tip);
   if (!area) return null;
-  if (op !== 'normal') {
+  if (op === 'erase' || (op === 'blur' && !blurDepositsColor)) {
     if (!previous || previous.x + previous.width <= area.x || previous.y + previous.height <= area.y ||
         area.x + area.width <= previous.x || area.y + area.height <= previous.y) return null;
     if (op === 'erase') return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
@@ -383,13 +405,20 @@ export async function paintRasterDabs(
   const { op } = payload.preset.paint;
   const erase = op === 'erase';
   const wash = payload.preset.paint.mode === 'wash';
-  const area = rasterDabArea(rasterSheetSize(doc), previous, payload.dabs, payload.count, op, payload.preset.tip);
+  const sheet = rasterSheetSize(doc);
+  const depositsColor = op === 'blur' && hasBlurColorDabs(sheet, payload.dabs, payload.count,
+    payload.preset.paint.blurColor ?? 0, Boolean(payload.preset.dynamics?.blurColor));
+  const area = rasterDabArea(
+    sheet, previous, payload.dabs, payload.count, op, payload.preset.tip, depositsColor,
+  );
   if (!area) return { changed: false };
 
   const admitted = admitsWorkRect(area.width, area.height, deviceMemory);
   if (!admitted.ok) {
     throw new RasterMemoryLimitError('work-rect', admitted.bytes, admitted.limitBytes);
   }
+
+  if (op === 'blur') return paintBlurRasterDabs(area, previous, payload, readAsset);
 
   const canvas = typeof OffscreenCanvas !== 'undefined'
     ? new OffscreenCanvas(area.width, area.height)
@@ -410,10 +439,7 @@ export async function paintRasterDabs(
       }
     }
     const hasMasking = Boolean(payload.preset.maskingBrush && payload.maskingDabs && (payload.maskingCount ?? 0) > 0);
-    if (op === 'blur') {
-      const changed = blurCanvasDabs(ctx, payload.dabs, 0, payload.count, { offsetX: -area.x, offsetY: -area.y });
-      if (!changed) return { changed: false };
-    } else if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
+    if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
       renderDabsToCanvas2D(
         ctx as unknown as DabCanvasTarget,
         payload.dabs,

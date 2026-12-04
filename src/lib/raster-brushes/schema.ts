@@ -2,7 +2,7 @@ import { sha256Hex } from '../format/hash';
 
 export const RASTER_BRUSH_SCHEMA_VERSION = 1 as const;
 export const RASTER_BRUSH_ENGINE = 'dab' as const;
-export const RASTER_BRUSH_ENGINE_VERSION = 1 as const;
+export const RASTER_BRUSH_ENGINE_VERSION = 2 as const;
 
 export const MAX_RASTER_BRUSH_SIZE_LOGICAL = 1024;
 export const MIN_RASTER_BRUSH_SIZE_LOGICAL = 1;
@@ -91,6 +91,8 @@ export type CurvePoint = readonly [number, number] | readonly [number, number, b
 export interface DynamicsBinding {
   readonly sensor: DynamicsSensor;
   readonly curve: readonly CurvePoint[];
+  /** Multiplies the normalized curve result in the size channel. */
+  readonly outputScale?: number;
   readonly length?: number;
   readonly periodic?: boolean;
   readonly additiveMode?: boolean;
@@ -112,6 +114,7 @@ export interface RasterBrushDynamicsV1 {
   readonly size?: MultiplicativeDynamicsChannel;
   readonly opacity?: MultiplicativeDynamicsChannel;
   readonly flow?: MultiplicativeDynamicsChannel;
+  readonly blurColor?: MultiplicativeDynamicsChannel;
   readonly spacing?: MultiplicativeDynamicsChannel;
   readonly angle?: AdditiveDynamicsChannel;
   readonly scatter?: AdditiveDynamicsChannel;
@@ -229,6 +232,8 @@ export interface RasterBrushAirbrushV1 {
 export interface RasterBrushTextureV1 {
   readonly assetHash: string;
   readonly mode: TextureBlendMode;
+  /** Base texture strength in [0, 1], multiplied by textureStrength dynamics. */
+  readonly strength?: number;
   readonly scale: number;
   readonly brightness: number;
   readonly contrast: number;
@@ -253,9 +258,13 @@ export interface RasterBrushMaskingV1 {
 
 export interface RasterBrushStrokeV1 {
   readonly spacing: number;
+  /** Lower bound in logical pixels for the distance between dabs. */
+  readonly minSpacingPx?: number;
   readonly scatterRadius: number;
   readonly rotationMode: RotationMode;
   readonly rotationJitterDeg: number;
+  readonly penTiltRotation?: boolean;
+  readonly penTwistRotation?: boolean;
   readonly stabilizer: StabilizerMode;
   readonly stabilizerStrength?: number;
   readonly autoSpacing?: RasterBrushAutoSpacingV1;
@@ -267,7 +276,11 @@ export interface RasterBrushStrokeV1 {
 
 export interface RasterBrushPaintV1 {
   readonly mode: DabPaintMode;
+  /** Keep the dab with the highest coverage at each pixel of the wash buffer. */
+  readonly washAccumulation?: 'max';
   readonly op: DabPaintOp;
+  /** Amount of the selected paint color deposited over each blur dab. */
+  readonly blurColor?: number;
   readonly opacity: number;
   readonly flow: number;
   readonly blendOp?: BrushPaintBlendOp;
@@ -277,7 +290,7 @@ export interface RasterBrushPresetBodyV1 {
   readonly schema: typeof RASTER_BRUSH_SCHEMA_VERSION;
   readonly id: string;
   readonly engine: typeof RASTER_BRUSH_ENGINE;
-  readonly engineVersion: typeof RASTER_BRUSH_ENGINE_VERSION;
+  readonly engineVersion: 1 | typeof RASTER_BRUSH_ENGINE_VERSION;
   readonly name: string;
   readonly size: RasterBrushSizeV1;
   readonly tip: RasterBrushTipV1;
@@ -458,6 +471,7 @@ function validateChannel(
   additive: boolean,
   yMin: number,
   issues: ValidationIssue[],
+  allowOutputScale = false,
 ): MultiplicativeDynamicsChannel | AdditiveDynamicsChannel | null {
   if (!isRecord(raw)) {
     issues.push({ path, message: 'dynamics channel must be an object' });
@@ -494,6 +508,10 @@ function validateChannel(
     const length = validateOptionalNumInRange(b.length, `${bPath}.length`, 0, 100000, issues, true);
     const periodic = validateOptionalBool(b.periodic, `${bPath}.periodic`, issues);
     const additiveMode = validateOptionalBool(b.additiveMode, `${bPath}.additiveMode`, issues);
+    const outputScale = validateOptionalNumInRange(b.outputScale, `${bPath}.outputScale`, 1, 8, issues);
+    if (outputScale !== undefined && (!allowOutputScale || additiveMode)) {
+      issues.push({ path: `${bPath}.outputScale`, message: 'outputScale requires a multiplicative size binding' });
+    }
     if (
       typeof b.sensor === 'string' && SENSORS.has(b.sensor) && curve
       && (b.length === undefined || length !== undefined)
@@ -503,6 +521,7 @@ function validateChannel(
       bindings.push({
         sensor: b.sensor as DynamicsSensor,
         curve,
+        ...(outputScale !== undefined ? { outputScale } : {}),
         ...(length !== undefined ? { length } : {}),
         ...(periodic !== undefined ? { periodic } : {}),
         ...(additiveMode !== undefined ? { additiveMode } : {}),
@@ -549,8 +568,8 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
   if (raw.engine !== RASTER_BRUSH_ENGINE) {
     issues.push({ path: 'engine', message: `unsupported engine: ${String(raw.engine)} (only 'dab' is allowed in v1)` });
   }
-  if (raw.engineVersion !== RASTER_BRUSH_ENGINE_VERSION) {
-    issues.push({ path: 'engineVersion', message: `engineVersion must be ${RASTER_BRUSH_ENGINE_VERSION}` });
+  if (raw.engineVersion !== 1 && raw.engineVersion !== RASTER_BRUSH_ENGINE_VERSION) {
+    issues.push({ path: 'engineVersion', message: `engineVersion must be 1 or ${RASTER_BRUSH_ENGINE_VERSION}` });
   }
   if (typeof raw.name !== 'string' || raw.name.trim().length === 0 || raw.name.length > 128) {
     issues.push({ path: 'name', message: 'name must be a non-empty string (≤ 128 chars)' });
@@ -785,6 +804,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     if (!isFiniteInRange(raw.stroke.spacing, 0.02, 5.0)) {
       issues.push({ path: 'stroke.spacing', message: 'stroke.spacing must be in [0.02, 5.0]' });
     }
+    const minSpacingPx = validateOptionalNumInRange(raw.stroke.minSpacingPx, 'stroke.minSpacingPx', 0.25, MAX_RASTER_BRUSH_SIZE_LOGICAL, issues);
     if (!isFiniteInRange(raw.stroke.scatterRadius, 0, 10)) {
       issues.push({ path: 'stroke.scatterRadius', message: 'stroke.scatterRadius must be in [0, 10]' });
     }
@@ -803,6 +823,8 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     }
     const scatterAxisX = validateOptionalBool(raw.stroke.scatterAxisX, 'stroke.scatterAxisX', issues);
     const scatterAxisY = validateOptionalBool(raw.stroke.scatterAxisY, 'stroke.scatterAxisY', issues);
+    const penTiltRotation = validateOptionalBool(raw.stroke.penTiltRotation, 'stroke.penTiltRotation', issues);
+    const penTwistRotation = validateOptionalBool(raw.stroke.penTwistRotation, 'stroke.penTwistRotation', issues);
 
     let autoSpacing: RasterBrushAutoSpacingV1 | undefined;
     let autoSpacingOk = true;
@@ -883,9 +905,12 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     ) {
       stroke = {
         spacing: normZero(raw.stroke.spacing),
+        ...(minSpacingPx !== undefined ? { minSpacingPx } : {}),
         scatterRadius: normZero(raw.stroke.scatterRadius),
         rotationMode: raw.stroke.rotationMode as RotationMode,
         rotationJitterDeg: normZero(raw.stroke.rotationJitterDeg),
+        ...(penTiltRotation !== undefined ? { penTiltRotation } : {}),
+        ...(penTwistRotation !== undefined ? { penTwistRotation } : {}),
         stabilizer: raw.stroke.stabilizer as StabilizerMode,
         ...(hasStabStrength ? { stabilizerStrength: normZero(raw.stroke.stabilizerStrength as number) } : {}),
         ...(autoSpacing ? { autoSpacing } : {}),
@@ -918,6 +943,13 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     if (!blendOpOk) {
       issues.push({ path: 'paint.blendOp', message: `unsupported paint.blendOp: ${String(raw.paint.blendOp)}` });
     }
+    if (raw.paint.washAccumulation !== undefined && (raw.paint.mode !== 'wash' || raw.paint.washAccumulation !== 'max')) {
+      issues.push({ path: 'paint.washAccumulation', message: 'washAccumulation must be max in wash mode' });
+    }
+    const blurColor = validateOptionalNumInRange(raw.paint.blurColor, 'paint.blurColor', 0, 1, issues);
+    if (blurColor !== undefined && raw.paint.op !== 'blur') {
+      issues.push({ path: 'paint.blurColor', message: 'blurColor requires the blur operation' });
+    }
     if (
       typeof raw.paint.mode === 'string' && PAINT_MODES.has(raw.paint.mode)
       && typeof raw.paint.op === 'string' && PAINT_OPS.has(raw.paint.op)
@@ -930,6 +962,8 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
         op: raw.paint.op as DabPaintOp,
         opacity: normZero(raw.paint.opacity),
         flow: normZero(raw.paint.flow),
+        ...(raw.paint.washAccumulation === 'max' ? { washAccumulation: 'max' } : {}),
+        ...(blurColor !== undefined ? { blurColor } : {}),
         ...(raw.paint.blendOp !== undefined ? { blendOp: raw.paint.blendOp as BrushPaintBlendOp } : {}),
       };
     }
@@ -946,6 +980,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
         ['size', 0],
         ['opacity', 0],
         ['flow', 0],
+        ['blurColor', 0],
         ['spacing', 0],
         ['sharpness', 0],
         ['ratio', 0],
@@ -961,7 +996,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
       ];
       for (const [key, yMin] of multKeys) {
         if (raw.dynamics[key] !== undefined) {
-          const ch = validateChannel(raw.dynamics[key], `dynamics.${key}`, false, yMin, issues);
+          const ch = validateChannel(raw.dynamics[key], `dynamics.${key}`, false, yMin, issues, key === 'size');
           if (ch) parsed[key] = ch as MultiplicativeDynamicsChannel;
         }
       }
@@ -1008,6 +1043,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
       const modeOk = typeof t.mode === 'string' && TEXTURE_BLEND_MODES.has(t.mode);
       if (!modeOk) issues.push({ path: 'texture.mode', message: `unsupported texture.mode: ${String(t.mode)}` });
       const scale = validateOptionalNumInRange(t.scale, 'texture.scale', 0.01, 20, issues);
+      const strength = validateOptionalNumInRange(t.strength, 'texture.strength', 0, 1, issues);
       const brightness = validateOptionalNumInRange(t.brightness, 'texture.brightness', -1, 1, issues);
       const contrast = validateOptionalNumInRange(t.contrast, 'texture.contrast', 0, 5, issues);
       const neutralPoint = validateOptionalNumInRange(t.neutralPoint, 'texture.neutralPoint', 0, 1, issues);
@@ -1031,6 +1067,7 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
         texture = {
           assetHash: t.assetHash as string,
           mode: t.mode as TextureBlendMode,
+          ...(strength !== undefined ? { strength } : {}),
           scale,
           brightness,
           contrast,
@@ -1100,20 +1137,30 @@ function validatePresetBodyInternal(raw: unknown, depth: number): ValidationResu
     if (depth > 0 || sharpness || texture || maskingBrush) {
       issues.push({ path: 'paint.op', message: 'blur does not support sharpness, texture, or masking' });
     }
-    if (dynamics && Object.keys(dynamics).some((key) => !['size', 'opacity', 'flow', 'spacing', 'scatter', 'rate'].includes(key))) {
-      issues.push({ path: 'dynamics', message: 'blur supports size, opacity, flow, spacing, scatter, and rate dynamics' });
+    if (dynamics && Object.keys(dynamics).some((key) => !['size', 'opacity', 'flow', 'blurColor', 'spacing', 'scatter', 'rate'].includes(key))) {
+      issues.push({ path: 'dynamics', message: 'blur supports size, opacity, flow, blurColor, spacing, scatter, and rate dynamics' });
     }
+  }
+  if (dynamics?.blurColor && (paint?.op !== 'blur' || paint.blurColor === undefined)) {
+    issues.push({ path: 'dynamics.blurColor', message: 'blurColor dynamics require paint.blurColor' });
   }
 
   if (issues.length > 0 || !size || !tip || !stroke || !paint) {
     return { ok: false, issues };
   }
 
+  // Older editors reject engine 2 instead of dropping these rendering parameters.
+  const needsEngine2 = raw.engineVersion === RASTER_BRUSH_ENGINE_VERSION
+    || stroke.minSpacingPx !== undefined || stroke.penTiltRotation || stroke.penTwistRotation
+    || paint.washAccumulation !== undefined || paint.blurColor !== undefined
+    || texture?.strength !== undefined || dynamics?.blurColor !== undefined
+    || dynamics?.size?.bindings.some((binding) => binding.outputScale !== undefined)
+    || maskingBrush?.preset.engineVersion === RASTER_BRUSH_ENGINE_VERSION;
   const value: RasterBrushPresetBodyV1 = {
     schema: RASTER_BRUSH_SCHEMA_VERSION,
     id: raw.id as string,
     engine: RASTER_BRUSH_ENGINE,
-    engineVersion: RASTER_BRUSH_ENGINE_VERSION,
+    engineVersion: needsEngine2 ? RASTER_BRUSH_ENGINE_VERSION : 1,
     name: raw.name as string,
     size,
     tip,

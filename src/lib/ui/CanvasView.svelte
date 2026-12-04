@@ -16,7 +16,8 @@
   import { readRasterFillBuffers } from '../render/raster-paint';
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
-  import { docSampleToDabSample, StrokeInterpolator } from '../raster-brushes/interpolator';
+  import { canPreviewBlur } from '../raster-brushes/blur-readback';
+  import { DAB_SIZE, DAB_STRIDE, docSampleToDabSample, StrokeInterpolator } from '../raster-brushes/interpolator';
   import { createPinnedRasterStroke, type PinnedRasterStroke } from '../raster-brushes/pinning';
   import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
   import {
@@ -837,12 +838,14 @@
    * measure. A pixel is a pixel: the width the slider shows is the width that
    * lands, and only the view (fit and zoom) stands between them.
    */
-  const cursorDiameter = $derived(magnet ? diameterOf(editor.brushSizeLogical * 2) : diameterOf(editor.brushSizeLogical));
+  let blurDabSize = $state<number | null>(null);
+  const cursorSize = $derived(blurDabSize ?? editor.brushSizeLogical);
+  const cursorDiameter = $derived(diameterOf(cursorSize * (magnet ? 2 : 1)));
   function diameterOf(size: number): number {
     return Math.max(1, (size * sheetWidth * editor.view.zoom) / (editor.doc.width / FIXED_POINT_SCALE));
   }
   /** Ring, cross, or the cross alone for a brush too thin to draw a circle for. */
-  const cursorParts = $derived(cursorShape(editor.brushSizeLogical * (magnet ? 2 : 1), cursorDiameter, editor.ux.crossCursor && editor.settings.crossCursor, !!toolSpec(editor.brushTool)?.stroke?.grid));
+  const cursorParts = $derived(cursorShape(cursorSize * (magnet ? 2 : 1), cursorDiameter, editor.ux.crossCursor && editor.settings.crossCursor, !!toolSpec(editor.brushTool)?.stroke?.grid));
   /**
    * The lasso, the bucket and the turn of a transform aim at a point: the
    * system's crosshair was a hair on some desktops and none on others, so
@@ -926,9 +929,16 @@
     rebuildVersion: number;
     airbrushTimer?: ReturnType<typeof setInterval>;
   } | null = null;
+  function updateBlurDabSize(session: NonNullable<typeof activeDabSession>): void {
+    const { interpolator, preset } = session;
+    if (preset.paint.op === 'blur' && interpolator.count > 0) {
+      blurDabSize = interpolator.dabs()[(interpolator.count - 1) * DAB_STRIDE + DAB_SIZE];
+    }
+  }
   function clearActiveDabSession(): void {
     const prev = activeDabSession;
     activeDabSession = null;
+    blurDabSize = null;
     if (prev?.airbrushTimer) {
       clearInterval(prev.airbrushTimer);
     }
@@ -3013,6 +3023,12 @@
     if (!editor.mayEdit()) {
       return;
     }
+    const dabEntry = editor.activeDabEntry;
+    const dabPreset = dabEntry ? editor.activeDabPreset : null;
+    if (dabPreset?.paint.op === 'blur' && !canPreviewBlur()) {
+      showHint(t('canvas.blur_readback_blocked'));
+      return;
+    }
     strokeLayer = editor.doc.layers[editor.activeLayer];
     strokeCell = markActive();
     // The eraser end (5) is the eraser itself, not a second button's colour.
@@ -3021,8 +3037,6 @@
       rulerLock = { pointerId: e.pointerId, lay: alongRuler(shownRuler, toDocUnits(e)) };
     }
     (captureStageEl ?? canvasEl).setPointerCapture(e.pointerId);
-    const dabEntry = editor.activeDabEntry;
-    const dabPreset = dabEntry ? editor.activeDabPreset : null;
     if (dabEntry && dabPreset && strokeLayer && strokeCell) {
       const tipState = editor.resolveDabTipPixels(dabPreset);
       if (tipState.status === 'missing' || tipState.status === 'loading') {
@@ -3046,6 +3060,7 @@
         seed,
         pressureEnabled: editor.settings.penPressure,
         viewScale,
+        viewAngle: editor.view.angle,
       });
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
@@ -3076,6 +3091,7 @@
           const prevMaskingCount = session.interpolator.maskingCount;
           const tickRes = session.interpolator.tick(performance.now());
           if (tickRes.rebuilt) session.rebuildVersion += 1;
+          updateBlurDabSize(session);
           if (
             tickRes.toIndex > tickRes.fromIndex
             || session.interpolator.maskingCount > prevMaskingCount
@@ -3086,6 +3102,7 @@
         }, tickMs);
       }
       activeDabSession = session;
+      updateBlurDabSize(session);
       gesturePointerId = e.pointerId;
       scheduleDraw();
       return;
@@ -3265,6 +3282,7 @@
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
       const res = activeDabSession.interpolator.pushBatch(batch);
       if (res.rebuilt) activeDabSession.rebuildVersion += 1;
+      updateBlurDabSize(activeDabSession);
       scheduleDraw();
       return;
     }
@@ -3527,6 +3545,7 @@
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
       const current = activeDabSession;
       activeDabSession = null;
+      blurDabSize = null;
       if (current.airbrushTimer) {
         clearInterval(current.airbrushTimer);
       }

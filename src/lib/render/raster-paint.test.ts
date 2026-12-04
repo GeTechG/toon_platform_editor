@@ -3,18 +3,33 @@ import { FIXED_POINT_SCALE } from '../format/constants';
 import { SQUARE_STAMP, type RasterCel } from '../format/types';
 import { createDocument, addLayer, addStroke, moveLayer, replaceRasterCel } from '../model/operations';
 import { resolveCell } from '../model/cells';
+import { DAB_FLOW, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from '../raster-brushes/interpolator';
 import { resolveQueuedRasterFill, runRasterFillOffThread } from '../tools/raster-fill-runner';
 import {
   alphaBounds,
   cropRgba,
   isRasterEraserTool,
   isRasterStrokeTool,
+  rasterDabArea,
   rasterStrokeArea,
   readRasterFillBuffers,
 } from './raster-paint';
 
 const sheet = { width: 200, height: 100 };
 const px = (n: number) => n * FIXED_POINT_SCALE;
+
+test('reserves commit space for a blur dab that deposits paint on an empty cel', () => {
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = 10;
+  dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 8;
+  dabs[DAB_OPACITY] = 1;
+  dabs[DAB_FLOW] = 1;
+  expect(rasterDabArea(sheet, undefined, dabs, 1, 'blur')).toBeNull();
+  expect(rasterDabArea(sheet, undefined, dabs, 1, 'blur', undefined, true)).toEqual({
+    x: 5, y: 5, width: 10, height: 10,
+  });
+});
 
 describe('raster stroke tool classification', () => {
   test('accepts every rasterizable stroke primitive including feather, stamp, contour, and contour-eraser', () => {

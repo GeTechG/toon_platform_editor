@@ -93,8 +93,21 @@ describe('validateRasterBrushPresetBodyV1', () => {
 
   it('rejects unknown engines, wrong engineVersion, and wrong schema version', () => {
     expect(validateRasterBrushPresetBodyV1({ ...makeProceduralPreset(), engine: 'smudge' }).ok).toBe(false);
-    expect(validateRasterBrushPresetBodyV1({ ...makeProceduralPreset(), engineVersion: 2 }).ok).toBe(false);
+    expect(validateRasterBrushPresetBodyV1({ ...makeProceduralPreset(), engineVersion: 3 }).ok).toBe(false);
     expect(validateRasterBrushPresetBodyV1({ ...makeProceduralPreset(), schema: 2 }).ok).toBe(false);
+  });
+
+  it('keeps original brushes on engine 1 and marks paint-and-blur semantics as engine 2', () => {
+    const original = makeProceduralPreset();
+    const normal = validateRasterBrushPresetBodyV1(original);
+    if (!normal.ok) throw new Error(JSON.stringify(normal.issues));
+    expect(normal.value.engineVersion).toBe(1);
+    const upgraded = validateRasterBrushPresetBodyV1({ ...original,
+      paint: { ...original.paint, mode: 'build-up', op: 'blur', blurColor: 0.34 },
+    });
+    if (!upgraded.ok) throw new Error(JSON.stringify(upgraded.issues));
+    expect(upgraded.value.engineVersion).toBe(2);
+    expect(validateRasterBrushPresetBodyV1(upgraded.value)).toEqual(upgraded);
   });
 
   it('rejects layer blend modes in paint.mode or paint.op', () => {

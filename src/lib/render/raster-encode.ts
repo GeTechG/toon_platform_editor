@@ -1,7 +1,10 @@
 import { webpStill } from '../export/webp';
+import { prepareBlurPixels, type BlurPixelJob } from './raster-blur-pixels';
 
-type Request = { resolve: (bytes: Uint8Array<ArrayBuffer>) => void; reject: (error: Error) => void };
-type Reply = { id: number; bytes?: Uint8Array<ArrayBuffer> };
+type Request = { receive: (reply: Reply) => void; reject: (error: Error) => void };
+type Reply = { id: number; bytes?: Uint8Array<ArrayBuffer>; blurPixels?: ArrayBuffer | null; error?: string };
+
+class RasterWorkerUnavailableError extends Error {}
 
 export interface EncodeRasterOptions {
   /** Override for main-thread encoding when worker is unavailable before transfer. */
@@ -32,13 +35,12 @@ function encoder(): Worker | null {
     created.onmessage = ({ data }: MessageEvent<Reply>) => {
       const request = requests.get(data.id);
       requests.delete(data.id);
-      if (data.bytes) request?.resolve(data.bytes);
-      else request?.reject(new Error('Lossless WebP encoding failed'));
+      request?.receive(data);
     };
     created.onerror = () => {
       created.terminate();
       worker = null;
-      for (const request of requests.values()) request.reject(new Error('Raster encoder is unavailable'));
+      for (const request of requests.values()) request.reject(new RasterWorkerUnavailableError('Raster encoder is unavailable'));
       requests.clear();
     };
     worker = created;
@@ -72,7 +74,13 @@ export async function encodeRasterPixels(
     let transferred = false;
     try {
       return await new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
-        requests.set(id, { resolve, reject });
+        requests.set(id, {
+          receive: ({ bytes }) => {
+            if (bytes) resolve(bytes);
+            else reject(new Error('Lossless WebP encoding failed'));
+          },
+          reject,
+        });
         encode.postMessage(
           { id, buffer: transferBuffer, width: pixels.width, height: pixels.height },
           [transferBuffer],
@@ -93,4 +101,29 @@ export async function encodeRasterPixels(
     return options.mainThreadEncode(pixels);
   }
   return new Uint8Array(await webpStill(null, () => pixels, 1));
+}
+
+export async function prepareBlurPixelsOffThread(job: BlurPixelJob): Promise<Uint8ClampedArray<ArrayBuffer> | null> {
+  const background = encoder();
+  if (!background) return prepareBlurPixels(job);
+  const id = ++sequence;
+  let sent = false;
+  try {
+    return await new Promise<Uint8ClampedArray<ArrayBuffer> | null>((resolve, reject) => {
+      requests.set(id, {
+        receive: ({ blurPixels, error }) => {
+          if (blurPixels === undefined) reject(new Error(error ?? 'Raster blur failed'));
+          else resolve(blurPixels === null ? null : new Uint8ClampedArray(blurPixels));
+        },
+        reject,
+      });
+      // The pending preview still uses these dabs while the commit writes the cel.
+      background.postMessage({ id, kind: 'blur', job });
+      sent = true;
+    });
+  } catch (error) {
+    requests.delete(id);
+    if (sent && !(error instanceof RasterWorkerUnavailableError)) throw error;
+    return prepareBlurPixels(job);
+  }
 }

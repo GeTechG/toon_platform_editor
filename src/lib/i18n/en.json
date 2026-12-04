@@ -670,6 +670,7 @@
     "raster_paste": "Paste raster drawings into raster layers. Use Replace to paste over another drawing.",
     "hold_picked": "Outline color: {{color}}",
     "hold_empty": "Nothing here — no color picked",
+    "blur_readback_blocked": "Blur is unavailable because the browser blocked canvas readback",
     "nothing_to_transform": "Nothing to transform in this frame — draw something first",
     "nothing_in_loop": "The loop is empty — circle what you want to move",
     "transform_locked": "First apply the transform (Enter) or cancel it (Esc)",

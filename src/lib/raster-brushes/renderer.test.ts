@@ -40,7 +40,7 @@ import {
   preprocessKritaTextureMask,
   resolveTextureStrokeOffset,
 } from './texture';
-import type { RasterBrushPresetBodyV1, RasterBrushTextureV1 } from './schema';
+import { validateRasterBrushPresetBodyV1, type RasterBrushPresetBodyV1, type RasterBrushTextureV1 } from './schema';
 
 it('blurs existing cel pixels locally without applying the selected paint color', () => {
   const width = 24;
@@ -59,6 +59,205 @@ it('blurs existing cel pixels locally without applying the selected paint color'
   expect(pixel(12, 8)).toEqual([240, 40, 0, 85]);
   expect(pixel(1, 8)).toEqual([240, 40, 0, 255]);
   expect(pixel(12, 0)).toEqual([0, 0, 0, 0]);
+});
+
+it('deposits paint over the blurred result and matches live and queued rendering', () => {
+  const width = 24;
+  const height = 16;
+  const base = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width / 2; x++) base.set([240, 0, 0, 255], (y * width + x) * 4);
+  }
+  const dabs = makeDabBuffer([{ x: 12, y: 8, size: 12, opacity: 1, flow: 1 }]);
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 1, blurColor: 0.5 } });
+  const rendered = base.slice();
+  renderDabsToRgba(rendered, width, height, dabs, 0, 1, preset, '#0000ff');
+  expect(pixelAt(rendered, width, 12, 8)).toEqual([60, 0, 191, 170]);
+  expect(pixelAt(rendered, width, 15, 8)).toEqual([0, 0, 255, 128]);
+
+  const input = { preset, dabs, count: 1, color: '#0000ff' };
+  const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
+  const pixels = base.slice();
+  const ctx = {
+    canvas: { width, height },
+    setTransform() {},
+    getImageData(x: number, y: number, w: number, h: number) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        const start = ((y + row) * width + x) * 4;
+        data.set(pixels.subarray(start, start + w * 4), row * w * 4);
+      }
+      return { width: w, height: h, data };
+    },
+    putImageData({ width: w, height: h, data }: ImageData, x: number, y: number) {
+      for (let row = 0; row < h; row++) {
+        pixels.set(data.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  } as unknown as Canvas2DLike;
+  buildLiveDabIncremental(input, viewport).paintRange(ctx, 0, 1);
+  expect(pixels).toEqual(rendered);
+  pixels.set(base);
+  buildPendingLayerOps([{ kind: 'dab', id: 1, ...input }], viewport)[0].paint(ctx);
+  expect(pixels).toEqual(rendered);
+});
+
+it('uses independent pen pressure for paint deposition and keeps the mouse at full paint', () => {
+  const parsed = validateRasterBrushPresetBodyV1(makePreset({
+    paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 1, blurColor: 0.5 },
+    dynamics: {
+      blurColor: { combine: 'multiply', strength: 1, bindings: [
+        { sensor: 'pressure', curve: [[0, 0], [0.57, 0], [1, 1]] },
+      ] },
+    },
+  }));
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
+  const width = 20;
+  const height = 20;
+  const base = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width / 2; x++) base.set([240, 0, 0, 255], (y * width + x) * 4);
+  }
+  const stamp = (pointerType: string, pressure: number) => {
+    const stream = new StrokeInterpolator(parsed.value, { size: 12 });
+    stream.push({ x: 10, y: 10, timeStamp: 0, pointerType, pressure });
+    const pixels = base.slice();
+    renderDabsToRgba(pixels, width, height, stream.dabs(), 0, stream.count, parsed.value, '#0000ff');
+    return pixelAt(pixels, width, 10, 10);
+  };
+  expect(stamp('pen', 0.4)).toEqual([240, 0, 0, 85]);
+  expect(stamp('pen', 1)).toEqual([60, 0, 191, 170]);
+  expect(stamp('mouse', 0.5)).toEqual([60, 0, 191, 170]);
+});
+
+it('accumulates very light overlapping paint-and-blur dabs before rounding to 8-bit pixels', () => {
+  const width = 16;
+  const height = 16;
+  const count = 64;
+  const dab = { x: 8, y: 8, size: 100, opacity: 0.05, flow: 0.05 };
+  const dabs = makeDabBuffer(Array.from({ length: count }, () => dab));
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 0.05, flow: 0.05, blurColor: 0.34 } });
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  renderDabsToRgba(pixels, width, height, dabs, 0, count, preset, '#ff0000');
+
+  expect(pixelAt(pixels, width, 8, 8)).toEqual([255, 0, 0, 14]);
+
+  const livePixels = new Uint8ClampedArray(pixels.length);
+  const ctx = {
+    canvas: { width, height },
+    setTransform() {},
+    getImageData: () => ({ width, height, data: livePixels.slice() }),
+    putImageData: (image: ImageData, x: number, y: number) => {
+      for (let row = 0; row < image.height; row++) {
+        const from = row * image.width * 4;
+        livePixels.set(image.data.subarray(from, from + image.width * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  } as unknown as Canvas2DLike;
+  const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
+  for (let from = 0; from < count; from += 8) {
+    const to = from + 8;
+    buildLiveDabIncremental({ preset, dabs, count: to, color: '#ff0000' }, viewport).paintRange(ctx, from, to);
+  }
+  expect(livePixels).toEqual(pixels);
+
+  livePixels.fill(0);
+  buildPendingLayerOps([{ kind: 'dab', id: 1, preset, dabs, count, color: '#ff0000' }], viewport)[0].paint(ctx);
+  expect(livePixels).toEqual(pixels);
+});
+
+it('accumulates light paint-and-blur deposits for a full-size dab with its sampling halo', () => {
+  const side = 1100;
+  const center = 550;
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 0.05, flow: 0.05, blurColor: 0.34 } });
+  const sample = { x: center, y: center, size: 1024, opacity: 0.05, flow: 0.05, hardness: 1 };
+  const dabs = makeDabBuffer(Array.from({ length: 4 }, () => sample));
+  const pixels = new Uint8ClampedArray(side * side * 4);
+  renderDabsToRgba(pixels, side, side, dabs, 0, 4, preset, '#0000ff');
+  expect(pixels[(center * side + center) * 4 + 3]).toBe(1);
+});
+
+it('leaves the canvas untouched in the blur sampling halo and between separate dabs', () => {
+  const width = 64;
+  const height = 24;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const protectedPixels = [[5, 5], [32, 12]] as const;
+  for (const [x, y] of protectedPixels) pixels.set([213, 25, 151, 59], (y * width + x) * 4);
+  const ctx = {
+    canvas: { width, height },
+    setTransform() {},
+    getImageData(x: number, y: number, w: number, h: number) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        const from = ((y + row) * width + x) * 4;
+        data.set(pixels.subarray(from, from + w * 4), row * w * 4);
+      }
+      for (const [px, py] of protectedPixels) {
+        if (px >= x && px < x + w && py >= y && py < y + h) {
+          data[((py - y) * w + px - x) * 4] = 80;
+        }
+      }
+      return { width: w, height: h, data };
+    },
+    putImageData(img: ImageData, x: number, y: number) {
+      for (let row = 0; row < img.height; row++) {
+        pixels.set(img.data.subarray(row * img.width * 4, (row + 1) * img.width * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  } as unknown as Canvas2DLike;
+  const stamp = { y: 12, size: 12, opacity: 1, flow: 1 };
+  const dabs = makeDabBuffer([{ x: 12, ...stamp }, { x: 52, ...stamp }]);
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 1, blurColor: 0.34 } });
+  const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
+  buildPendingLayerOps([{ kind: 'dab', id: 1, preset, dabs, count: 2, color: '#0000ff' }], viewport)[0].paint(ctx);
+
+  expect(pixelAt(pixels, width, 12, 12)[3]).toBeGreaterThan(0);
+  expect(pixelAt(pixels, width, 52, 12)[3]).toBeGreaterThan(0);
+  for (const [x, y] of protectedPixels) expect(pixelAt(pixels, width, x, y)).toEqual([213, 25, 151, 59]);
+});
+
+it('keeps a single-color pressure wash consistent when Canvas readback perturbs a live pixel', () => {
+  const width = 16;
+  const height = 16;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const noisy = (7 * width + 7) * 4;
+  const ctx = {
+    canvas: { width, height },
+    setTransform() {},
+    getImageData(x: number, y: number, w: number, h: number) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        const from = ((y + row) * width + x) * 4;
+        data.set(pixels.subarray(from, from + w * 4), row * w * 4);
+      }
+      if (pixels[noisy + 3] > 0 && x <= 7 && x + w > 7 && y <= 7 && y + h > 7) {
+        data[((7 - y) * w + 7 - x) * 4 + 2] = 12;
+      }
+      return { width: w, height: h, data };
+    },
+    putImageData(img: ImageData, x: number, y: number) {
+      for (let row = 0; row < img.height; row++) {
+        pixels.set(img.data.subarray(row * img.width * 4, (row + 1) * img.width * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  } as unknown as Canvas2DLike;
+  const preset = makePreset({
+    paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 0.7 },
+    dynamics: { opacity: { combine: 'multiply', strength: 1, bindings: [
+      { sensor: 'pressure', curve: [[0, 0], [1, 1]] },
+    ] } },
+  });
+  const dabs = makeDabBuffer([
+    { x: 7.5, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
+    { x: 8, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
+  ]);
+  const preview = buildLiveDabIncremental({ preset, dabs, count: 2, color: '#0026ff' }, {
+    scale: 1 / FIXED_POINT_SCALE, dpr: 1,
+  });
+  preview.paintRange(ctx, 0, 1);
+  expect(pixels[noisy + 3]).toBeGreaterThan(0);
+  preview.paintRange(ctx, 1, 2);
+  expect([...pixels.subarray(noisy, noisy + 3)]).toEqual([0, 38, 255]);
 });
 
 it('keeps a 2px blur visible in live and queued previews at half resolution', () => {
@@ -175,6 +374,45 @@ function pixelAt(buf: Uint8ClampedArray, width: number, x: number, y: number): [
 }
 
 describe('Canvas 2D dab renderer pixel math', () => {
+  it('keeps only the strongest overlapping dab in a maximum-coverage wash', () => {
+    const dabs = makeDabBuffer([0.4, 0.7, 0.6].map((flow) => ({
+      x: 4.5, y: 4.5, size: 8, opacity: 0.5, flow,
+    })));
+    const preset = makePreset({
+      paint: { mode: 'wash', op: 'normal', flow: 1, opacity: 0.5, washAccumulation: 'max' },
+    });
+    const pixels = new Uint8ClampedArray(9 * 9 * 4);
+    renderDabsToRgba(pixels, 9, 9, dabs, 0, 3, preset, '#132231');
+    expect(pixelAt(pixels, 9, 4, 4)[3]).toBe(89);
+
+    const scratch = new Uint8ClampedArray(9 * 9 * 4);
+    const ctx = {
+      canvas: { width: 9, height: 9 },
+      getImageData: () => ({ data: scratch.slice() }),
+      putImageData: (image: ImageData) => { scratch.set(image.data); },
+    } as unknown as DabCanvasTarget;
+    renderDabsToCanvas2D(ctx, dabs, 0, 1, preset, '#132231', { maskMode: 'wash-scratch' });
+    renderDabsToCanvas2D(ctx, dabs, 1, 3, preset, '#132231', { maskMode: 'wash-scratch' });
+    expect(pixelAt(scratch, 9, 4, 4)[3]).toBe(178);
+  });
+
+  it('scales paper texture coverage by the strength declared in the stored preset', () => {
+    const dabs = makeDabBuffer([{ x: 4.5, y: 4.5, size: 8, opacity: 1, flow: 1 }]);
+    const texturePixels = { width: 1, height: 1, rgba: new Uint8ClampedArray([0, 0, 0, 255]) };
+    const texture = {
+      assetHash: 'a'.repeat(64), mode: 'multiply', scale: 1,
+      brightness: 0, contrast: 1, neutralPoint: 0.5, invert: false,
+      cutoffPolicy: 0, cutoffLeft: 0, cutoffRight: 255,
+      offsetX: 0, offsetY: 0, randomOffsetX: false, randomOffsetY: false,
+    } as const;
+    for (const [strength, expectedAlpha] of [[0, 255], [0.25, 191], [1, 0]]) {
+      const preset = makePreset({ texture: { ...texture, strength } });
+      const pixels = new Uint8ClampedArray(9 * 9 * 4);
+      renderDabsToRgba(pixels, 9, 9, dabs, 0, 1, preset, '#132231', undefined, undefined, { texturePixels });
+      expect(pixelAt(pixels, 9, 4, 4)[3]).toBe(expectedAlpha);
+    }
+  });
+
   it('uses per-dab dabOpacity in build-up mode for both alpha and rgba tips', () => {
     const w = 16;
     const h = 16;

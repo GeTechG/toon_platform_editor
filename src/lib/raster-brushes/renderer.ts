@@ -1,5 +1,5 @@
 import type { Rect } from '../render/raster-paint';
-import { blurCanvasDabs, blurRgbaDabs } from './blur';
+import { blurCanvasDabs, blurRgbaDabs, type BlurColorDeposit } from './blur';
 import { rasterMemoryBudgets } from './memory-tier';
 import {
   DAB_ANGLE,
@@ -87,12 +87,18 @@ export interface DabCanvasTarget {
   translate(x: number, y: number): void;
   rotate(angle: number): void;
   scale(x: number, y: number): void;
+  clip?(path: Path2D): void;
   drawImage(
     image: CanvasImageSource,
     dx: number,
     dy: number,
     dw: number,
     dh: number,
+  ): void;
+  drawImage(
+    image: CanvasImageSource,
+    sx: number, sy: number, sw: number, sh: number,
+    dx: number, dy: number, dw: number, dh: number,
   ): void;
   getImageData?(sx: number, sy: number, sw: number, sh: number): ImageData;
   putImageData?(imagedata: ImageData, dx: number, dy: number): void;
@@ -137,6 +143,8 @@ export interface Canvas2DDabRenderOptions {
   readonly offsetY?: number;
   /** Uniform logical-to-canvas scale factor (defaults to 1). */
   readonly scale?: number;
+  /** Keep fractional blur pixels for the following live range on this context. */
+  readonly retainBlurWork?: boolean;
 }
 
 export function parseHexColor(color: string): readonly [number, number, number] {
@@ -968,10 +976,11 @@ function stampDabsIntoRgba(
   const invScale = scale > 0 ? 1 / scale : 1;
   const minHeight = minDabHeightPx(preset);
   const washOpScale = transform?.washOpacityScale ?? 1;
+  const maxCoverage = mode !== 'build-up' && preset.paint.washAccumulation === 'max';
   let avgOpacity = transform?.initialAvgOpacity ?? -1;
 
   const texCfg = preset.texture;
-  const texMask = texCfg && transform?.texturePixels
+  const texMask = texCfg && texCfg.strength !== 0 && transform?.texturePixels
     ? preprocessKritaTextureMask(transform.texturePixels, texCfg)
     : null;
   const [texOffX, texOffY] = texCfg && texMask
@@ -985,6 +994,10 @@ function stampDabsIntoRgba(
     const size = dabs[o + DAB_SIZE] * scale;
     const dabOpacity = clamp01(dabs[o + DAB_OPACITY] * washOpScale);
     const dabFlow = dabs[o + DAB_FLOW];
+    const texDynamics = dabs[o + DAB_TEX_STRENGTH] > 0 || preset.dynamics?.textureStrength
+      ? dabs[o + DAB_TEX_STRENGTH]
+      : 1;
+    const texStrength = (texCfg?.strength ?? 1) * texDynamics;
     const angle = dabs[o + DAB_ANGLE];
     const pipeFrame = Math.round(dabs[o + DAB_PIPE_FRAME]);
     const hardness = dabs[o + DAB_HARDNESS];
@@ -1132,10 +1145,7 @@ function stampDabsIntoRgba(
           tipAlpha = applySharpnessThreshold(tipAlpha, sharpThreshold, sharpSoftness);
         }
 
-        if (texCfg && texMask && tipAlpha > 0) {
-          const texStrength = dabs[o + DAB_TEX_STRENGTH] > 0 || preset.dynamics?.textureStrength
-            ? dabs[o + DAB_TEX_STRENGTH]
-            : 1;
+        if (texCfg && texMask && tipAlpha > 0 && (texCfg.strength === undefined || texStrength > 0)) {
           const sheetX = Math.floor(px * invScale - offsetX) + texOffX;
           const sheetY = Math.floor(py * invScale - offsetY) + texOffY;
           const tx = ((sheetX % texMask.width) + texMask.width) % texMask.width;
@@ -1152,6 +1162,16 @@ function stampDabsIntoRgba(
         }
 
         const idx = (py * width + px) * 4;
+        if (maxCoverage) {
+          const coverage = Math.round(255 * clamp01(tipAlpha * alphaScale));
+          if (coverage > dst[idx + 3]) {
+            dst[idx] = sr * 255;
+            dst[idx + 1] = sg * 255;
+            dst[idx + 2] = sb * 255;
+            dst[idx + 3] = coverage;
+          }
+          continue;
+        }
         if (mode === 'wash-alpha-darken') {
           compositeAlphaDarken(dst, idx, sr, sg, sb, tipAlpha, dabOpacity, dabFlow, avgOpacity);
           continue;
@@ -1298,6 +1318,18 @@ function renderWashStrokePass(
   }
 }
 
+function blurColorDeposit(preset: RasterBrushPresetBodyV1, color: string): BlurColorDeposit | undefined {
+  const amount = preset.paint.blurColor ?? 0;
+  return amount > 0 ? { rgb: parseHexColor(color), amount, dynamic: Boolean(preset.dynamics?.blurColor) } : undefined;
+}
+
+export function renderBlurDabsToRgba(
+  target: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, fromIndex: number, toIndex: number,
+  preset: RasterBrushPresetBodyV1, color: string, options?: Canvas2DDabRenderOptions,
+): boolean {
+  return blurRgbaDabs(target, width, height, dabs, fromIndex, toIndex, blurColorDeposit(preset, color), options);
+}
+
 /**
  * Pixel-exact software RGBA dab renderer implementing the canonical equations
  * for `build-up`, `wash`, `normal` (`paint.blendOp` / `source-over`),
@@ -1317,7 +1349,7 @@ export function renderDabsToRgba(
   extra?: DabRenderExtraAssets,
 ): void {
   if (preset.paint.op === 'blur') {
-    blurRgbaDabs(target, width, height, dabs, fromIndex, toIndex);
+    renderBlurDabsToRgba(target, width, height, dabs, fromIndex, toIndex, preset, color);
     return;
   }
   const fgRgb = parseHexColor(color);
@@ -2348,6 +2380,18 @@ function renderMaskedLiveIncremental(
   return true;
 }
 
+export function renderBlurDabsToCanvas2D(
+  ctx: DabCanvasTarget,
+  dabs: Float32Array,
+  fromIndex: number,
+  toIndex: number,
+  preset: RasterBrushPresetBodyV1,
+  color: string,
+  options: Canvas2DDabRenderOptions = {},
+): boolean {
+  return blurCanvasDabs(ctx, dabs, fromIndex, toIndex, options, blurColorDeposit(preset, color), options.retainBlurWork);
+}
+
 /**
  * Incremental Canvas 2D dab renderer for live stroke preview, pending queue
  * replay, and raster cel baking.
@@ -2362,7 +2406,7 @@ export function renderDabsToCanvas2D(
   options: Canvas2DDabRenderOptions = {},
 ): void {
   if (preset.paint.op === 'blur') {
-    blurCanvasDabs(ctx, dabs, fromIndex, toIndex, options);
+    renderBlurDabsToCanvas2D(ctx, dabs, fromIndex, toIndex, preset, color, options);
     return;
   }
   const fromMaskingIndex = options.fromMaskingIndex ?? 0;
@@ -2379,6 +2423,7 @@ export function renderDabsToCanvas2D(
   const needsPixelTex = Boolean(preset.texture && options.texturePixels);
   const needsPixelMasking = Boolean(preset.maskingBrush && options.maskingDabs && maskingCount > 0);
   const needsPixelDynWash = (maskMode === 'wash-scratch' || maskMode === 'stroke-scratch') && hasDynamicWashOpacity(preset);
+  const needsPixelMaxWash = maskMode === 'wash-scratch' && preset.paint.washAccumulation === 'max';
   const needsPixelColor = Boolean(
     preset.dynamics?.hue
     || preset.dynamics?.saturation
@@ -2392,7 +2437,7 @@ export function renderDabsToCanvas2D(
     || preset.tip.contrast,
   );
   const needsPixelCopy = maskMode === 'none' && preset.paint.op !== 'erase' && preset.paint.blendOp === 'copy';
-  const needsFullPixelRange = needsPixelDynWash || needsPixelTex || needsPixelMasking || needsPixelColor || needsPixelTipAdj || needsPixelCopy;
+  const needsFullPixelRange = needsPixelDynWash || needsPixelMaxWash || needsPixelTex || needsPixelMasking || needsPixelColor || needsPixelTipAdj || needsPixelCopy;
   const canReadPixels = !options.resolveStamp && typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function';
 
   if (
@@ -2530,6 +2575,16 @@ export function renderDabsToCanvas2D(
       stampErase,
       rectTransform,
     );
+    if (maskMode === 'wash-scratch' && preset.tip.kind === 'procedural' && !preset.texture && !needsPixelColor) {
+      // This scratch layer carries only a single pigment. Canvas readback can corrupt
+      // translucent RGB, so reconstruct the color from the brush and keep only alpha.
+      for (let i = 0; i < img.data.length; i += 4) {
+        if (img.data[i + 3] === 0) continue;
+        img.data[i] = fgRgb[0];
+        img.data[i + 1] = fgRgb[1];
+        img.data[i + 2] = fgRgb[2];
+      }
+    }
     ctx.putImageData(img, x0, y0);
   }
 

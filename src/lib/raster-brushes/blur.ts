@@ -1,8 +1,51 @@
 import type { Rect } from '../render/raster-paint';
-import { DAB_FLOW, DAB_HARDNESS, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from './interpolator';
+import { readBlurPixels } from './blur-readback';
+import { DAB_BLUR_COLOR_FACTOR, DAB_FLOW, DAB_HARDNESS, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from './interpolator';
 import type { Canvas2DDabRenderOptions, DabCanvasTarget } from './renderer';
+import { MAX_RASTER_BRUSH_SIZE_LOGICAL } from './schema';
 
 const MAX_BLUR_KERNEL_RADIUS = 32;
+const BLUR_WORK_PX = 1024 * 1024;
+const BLUR_WORK_ALIGNMENT = 64;
+
+type BlurPixels = Uint8ClampedArray | Float32Array;
+type DirtyRows = Map<number, { left: number; right: number }[]>;
+
+interface BlurArea {
+  readonly rect: Rect;
+  readonly data: BlurPixels;
+}
+
+interface PremultipliedBlurArea extends BlurArea {
+  readonly data: Float32Array;
+}
+
+interface BlurSurface {
+  readonly width: number;
+  readonly height: number;
+  readonly clipWrites?: boolean;
+  read(rect: Rect): Uint8ClampedArray | undefined;
+  write(rect: Rect, data: Uint8ClampedArray, dirtyRows?: DirtyRows): void;
+}
+
+interface BlurStrokeBuffer {
+  area?: PremultipliedBlurArea;
+  dirty?: Rect;
+  dirtyRows?: DirtyRows;
+  sample?: Float32Array;
+  columns?: Float64Array;
+}
+
+const liveBlurBuffers = new WeakMap<object, { work: BlurStrokeBuffer; nextIndex: number }>();
+
+export function releaseLiveBlurBuffer(ctx: object): void {
+  liveBlurBuffers.delete(ctx);
+  if (blurPatchContext) {
+    blurPatchContext.canvas.width = 0;
+    blurPatchContext.canvas.height = 0;
+    blurPatchContext = null;
+  }
+}
 
 interface BlurDab {
   readonly x: number;
@@ -11,6 +54,7 @@ interface BlurDab {
   readonly kernelRadius: number;
   readonly hardness: number;
   readonly strength: number;
+  readonly colorAmount: number;
   readonly left: number;
   readonly top: number;
   readonly right: number;
@@ -19,20 +63,38 @@ interface BlurDab {
 
 type BlurTransform = Pick<Canvas2DDabRenderOptions, 'offsetX' | 'offsetY' | 'scale'>;
 
+export interface BlurColorDeposit {
+  readonly rgb: readonly [number, number, number];
+  readonly amount: number;
+  readonly dynamic: boolean;
+}
+
+function nearestPixelDistance(center: number, radius: number, extent: number): number {
+  const pixel = Math.max(0, Math.min(extent - 1, Math.floor(center)));
+  if (radius >= 1) return pixel + 0.5 - center;
+  const start = Math.max(pixel, center - radius);
+  const end = Math.min(pixel + 1, center + radius);
+  return start < end ? (start + end) * 0.5 - center : Infinity;
+}
+
 function* blurDabs(
   width: number, height: number, dabs: Float32Array, from: number, to: number,
   transform: BlurTransform,
+  deposit?: BlurColorDeposit,
 ): Generator<BlurDab> {
   const { scale = 1, offsetX = 0, offsetY = 0 } = transform;
   for (let i = from; i < to; i++) {
     const o = i * DAB_STRIDE;
     const strength = dabs[o + DAB_OPACITY] * dabs[o + DAB_FLOW];
-    const size = dabs[o + DAB_SIZE];
+    const size = Math.min(dabs[o + DAB_SIZE], MAX_RASTER_BRUSH_SIZE_LOGICAL);
     const diameter = size * scale;
     if (!(strength > 0 && diameter > 0)) continue;
     const x = (dabs[o + DAB_X] + offsetX) * scale;
     const y = (dabs[o + DAB_Y] + offsetY) * scale;
     const brushRadius = diameter / 2;
+    const dx = nearestPixelDistance(x, brushRadius, width);
+    const dy = nearestPixelDistance(y, brushRadius, height);
+    if (dx * dx + dy * dy >= brushRadius * brushRadius) continue;
     const logicalKernelRadius = Math.min(MAX_BLUR_KERNEL_RADIUS, Math.max(1, Math.floor(size / 8)));
     const kernelRadius = Math.max(1, Math.round(logicalKernelRadius * scale));
     const extent = brushRadius + kernelRadius;
@@ -41,7 +103,9 @@ function* blurDabs(
     const right = Math.min(width, Math.ceil(x + extent));
     const bottom = Math.min(height, Math.ceil(y + extent));
     if (left >= right || top >= bottom) continue;
-    yield { x, y, brushRadius, kernelRadius, hardness: dabs[o + DAB_HARDNESS], strength, left, top, right, bottom };
+    const colorFactor = deposit?.dynamic ? Math.max(0, Math.min(1, dabs[o + DAB_BLUR_COLOR_FACTOR])) : 1;
+    const colorAmount = (deposit?.amount ?? 0) * colorFactor;
+    yield { x, y, brushRadius, kernelRadius, hardness: dabs[o + DAB_HARDNESS], strength, colorAmount, left, top, right, bottom };
   }
 }
 
@@ -58,21 +122,53 @@ export function blurDabSampleBounds(
   return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
 }
 
-function addRow(columns: Float64Array, source: Uint8ClampedArray, row: number, sign: number): void {
-  const offset = row * columns.length;
-  for (let col = 0; col < columns.length; col += 4) {
-    const i = offset + col;
-    const alpha = source[i + 3];
-    columns[col] += sign * source[i] * alpha;
-    columns[col + 1] += sign * source[i + 1] * alpha;
-    columns[col + 2] += sign * source[i + 2] * alpha;
-    columns[col + 3] += sign * alpha;
+export function hasBlurColorDabs(
+  { width, height }: Pick<Rect, 'width' | 'height'>, dabs: Float32Array, count: number,
+  amount: number, dynamic: boolean,
+): boolean {
+  if (!(amount > 0)) return false;
+  for (const dab of blurDabs(width, height, dabs, 0, count, {}, { rgb: [0, 0, 0], amount, dynamic })) {
+    if (dab.colorAmount > 0) return true;
+  }
+  return false;
+}
+
+function copyBlurArea(source: BlurArea, target: BlurArea, rect: Rect): void {
+  for (let y = rect.y; y < rect.y + rect.height; y++) {
+    const from = ((y - source.rect.y) * source.rect.width + rect.x - source.rect.x) * 4;
+    const to = ((y - target.rect.y) * target.rect.width + rect.x - target.rect.x) * 4;
+    target.data.set(source.data.subarray(from, from + rect.width * 4), to);
   }
 }
 
+function addRow(columns: Float64Array, source: Float32Array, row: number, sign: number): void {
+  const offset = row * columns.length;
+  for (let col = 0; col < columns.length; col++) columns[col] += sign * source[offset + col];
+}
+
+function recordDirtySpan(rows: DirtyRows, y: number, left: number, right: number): void {
+  const spans = rows.get(y);
+  if (!spans) {
+    rows.set(y, [{ left, right }]);
+    return;
+  }
+  let first = 0;
+  while (first < spans.length && spans[first].right < left) first++;
+  let end = first;
+  while (end < spans.length && spans[end].left <= right) {
+    left = Math.min(left, spans[end].left);
+    right = Math.max(right, spans[end].right);
+    end++;
+  }
+  if (end === first + 1) {
+    spans[first].left = left;
+    spans[first].right = right;
+  } else spans.splice(first, end - first, { left, right });
+}
+
 /** Box-filter a snapshot in premultiplied RGBA and mix it through a soft circular dab. */
-function blurRegion(pixels: Uint8ClampedArray, dab: BlurDab): boolean {
-  const { left, top, brushRadius, kernelRadius, hardness, strength } = dab;
+function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColorDeposit | undefined, work: BlurStrokeBuffer): boolean {
+  const { left, top, brushRadius, kernelRadius, hardness, strength, colorAmount } = dab;
   const cx = dab.x - left;
   const cy = dab.y - top;
   const width = dab.right - left;
@@ -84,15 +180,27 @@ function blurRegion(pixels: Uint8ClampedArray, dab: BlurDab): boolean {
   const subpixel = brushRadius < 1;
   const radiusSquared = brushRadius * brushRadius;
   const hardRadiusSquared = radiusSquared * hardness * hardness;
-  const source = pixels.slice();
-  const columns = new Float64Array(width * 4);
-  const sum = new Float64Array(4);
+  const rect = { x: left, y: top, width, height };
+  const length = width * height * 4;
+  if (!work.sample || work.sample.length < length) work.sample = new Float32Array(length);
+  const source = work.sample;
+  copyBlurArea(area, { rect, data: source }, rect);
+  const dirtyRows = work.dirtyRows;
+  const { data: pixels } = area;
+  if (!work.columns || work.columns.length < width * 4) work.columns = new Float64Array(width * 4);
+  const columns = work.columns.subarray(0, width * 4);
+  columns.fill(0);
+  const tintR = (deposit?.rgb[0] ?? 0) * 255;
+  const tintG = (deposit?.rgb[1] ?? 0) * 255;
+  const tintB = (deposit?.rgb[2] ?? 0) * 255;
   for (let y = Math.max(0, firstY - kernelRadius); y < Math.min(height, firstY + kernelRadius); y++) {
     addRow(columns, source, y, 1);
   }
 
   let changed = false;
   for (let y = firstY; y < lastY; y++) {
+    let dirtyLeft = lastX;
+    let dirtyRight = firstX;
     const enteringY = y + kernelRadius;
     const leavingY = y - kernelRadius - 1;
     if (enteringY < height) addRow(columns, source, enteringY, 1);
@@ -104,17 +212,35 @@ function blurRegion(pixels: Uint8ClampedArray, dab: BlurDab): boolean {
     const sampleBottom = subpixel ? Math.min(y + 1, cy + brushRadius) : y + 1;
     const dy = (sampleTop + sampleBottom) * 0.5 - cy;
     const dySquared = dy * dy;
-    sum.fill(0);
-    for (let x = Math.max(0, firstX - kernelRadius); x < Math.min(width, firstX + kernelRadius); x++) {
-      for (let c = 0; c < 4; c++) sum[c] += columns[x * 4 + c];
+    if (dySquared >= radiusSquared) continue;
+    const rowRadius = Math.sqrt(radiusSquared - dySquared);
+    const start = subpixel ? firstX : Math.max(firstX, Math.ceil(cx - rowRadius - 0.5));
+    const end = subpixel ? lastX : Math.min(lastX, Math.floor(cx + rowRadius - 0.5) + 1);
+    let red = 0, green = 0, blue = 0, opacity = 0;
+    for (let x = Math.max(0, start - kernelRadius); x < Math.min(width, start + kernelRadius); x++) {
+      const col = x * 4;
+      red += columns[col];
+      green += columns[col + 1];
+      blue += columns[col + 2];
+      opacity += columns[col + 3];
     }
 
-    for (let x = firstX; x < lastX; x++) {
+    for (let x = start; x < end; x++) {
       const enteringX = x + kernelRadius;
       const leavingX = x - kernelRadius - 1;
-      for (let c = 0; c < 4; c++) {
-        if (enteringX < width) sum[c] += columns[enteringX * 4 + c];
-        if (leavingX >= 0) sum[c] -= columns[leavingX * 4 + c];
+      if (enteringX < width) {
+        const col = enteringX * 4;
+        red += columns[col];
+        green += columns[col + 1];
+        blue += columns[col + 2];
+        opacity += columns[col + 3];
+      }
+      if (x > start && leavingX >= 0) {
+        const col = leavingX * 4;
+        red -= columns[col];
+        green -= columns[col + 1];
+        blue -= columns[col + 2];
+        opacity -= columns[col + 3];
       }
       const sampleLeft = subpixel ? Math.max(x, cx - brushRadius) : x;
       const sampleRight = subpixel ? Math.min(x + 1, cx + brushRadius) : x + 1;
@@ -128,49 +254,242 @@ function blurRegion(pixels: Uint8ClampedArray, dab: BlurDab): boolean {
       const cols = Math.min(width, enteringX + 1) - Math.max(0, leavingX + 1);
       const kernelWeight = mix / (rows * cols);
       const i = (y * width + x) * 4;
-      const retainedAlpha = source[i + 3] * (1 - mix);
-      const alpha = retainedAlpha + sum[3] * kernelWeight;
-      pixels[i + 3] = alpha;
-      for (let c = 0; c < 3; c++) {
-        pixels[i + c] = pixels[i + 3] > 0 ? (source[i + c] * retainedAlpha + sum[c] * kernelWeight) / alpha : 0;
-        if (pixels[i + c] !== source[i + c]) changed = true;
+      const dst = ((y + top - area.rect.y) * area.rect.width + x + left - area.rect.x) * 4;
+      const retained = 1 - mix;
+      const retainedAlpha = source[i + 3] * retained;
+      const paintAlpha = mix * colorAmount;
+      const retainedBlur = 1 - paintAlpha;
+      const alpha = (retainedAlpha + opacity * kernelWeight) * retainedBlur + paintAlpha * 255;
+      pixels[dst + 3] = alpha;
+      const carry = retained * retainedBlur;
+      const sample = kernelWeight * retainedBlur;
+      pixels[dst] = source[i] * carry + red * sample + tintR * paintAlpha;
+      pixels[dst + 1] = source[i + 1] * carry + green * sample + tintG * paintAlpha;
+      pixels[dst + 2] = source[i + 2] * carry + blue * sample + tintB * paintAlpha;
+      if (pixels[dst + 3] !== source[i + 3] || pixels[dst] !== source[i]
+        || pixels[dst + 1] !== source[i + 1] || pixels[dst + 2] !== source[i + 2]) {
+        changed = true;
+        if (dirtyRows) {
+          dirtyLeft = Math.min(dirtyLeft, x);
+          dirtyRight = x + 1;
+        }
       }
-      if (pixels[i + 3] !== source[i + 3]) changed = true;
+    }
+    if (dirtyRows && dirtyLeft < dirtyRight) {
+      recordDirtySpan(dirtyRows, y + top, dirtyLeft + left, dirtyRight + left);
     }
   }
   return changed;
 }
 
+function mergeBlurRects(a: Rect, b: Rect): Rect {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  return {
+    x, y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
+  };
+}
+
+function expandBlurRect(rect: Rect, surface: BlurSurface): Rect {
+  const x = Math.floor(rect.x / BLUR_WORK_ALIGNMENT) * BLUR_WORK_ALIGNMENT;
+  const y = Math.floor(rect.y / BLUR_WORK_ALIGNMENT) * BLUR_WORK_ALIGNMENT;
+  const right = Math.min(surface.width, Math.ceil((rect.x + rect.width) / BLUR_WORK_ALIGNMENT) * BLUR_WORK_ALIGNMENT);
+  const bottom = Math.min(surface.height, Math.ceil((rect.y + rect.height) / BLUR_WORK_ALIGNMENT) * BLUR_WORK_ALIGNMENT);
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+function loadPremultipliedArea(surface: BlurSurface, rect: Rect, previous?: PremultipliedBlurArea): PremultipliedBlurArea | undefined {
+  const area = { rect, data: new Float32Array(rect.width * rect.height * 4) };
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  const old = previous?.rect;
+  const x = old ? Math.max(old.x, rect.x) : right;
+  const y = old ? Math.max(old.y, rect.y) : bottom;
+  const overlapRight = old ? Math.min(old.x + old.width, right) : right;
+  const overlapBottom = old ? Math.min(old.y + old.height, bottom) : bottom;
+  let strips: Rect[] = [rect];
+  if (previous && overlapRight > x && overlapBottom > y) {
+    const height = overlapBottom - y;
+    copyBlurArea(previous, area, { x, y, width: overlapRight - x, height });
+    strips = [
+      { x: rect.x, y: rect.y, width: rect.width, height: y - rect.y },
+      { x: rect.x, y: overlapBottom, width: rect.width, height: bottom - overlapBottom },
+      { x: rect.x, y, width: x - rect.x, height },
+      { x: overlapRight, y, width: right - overlapRight, height },
+    ];
+  }
+  for (const strip of strips) {
+    if (strip.width === 0 || strip.height === 0) continue;
+    const bytes = surface.read(strip);
+    if (!bytes) return undefined;
+    for (let row = 0; row < strip.height; row++) {
+      let src = row * strip.width * 4;
+      let dst = ((strip.y - rect.y + row) * rect.width + strip.x - rect.x) * 4;
+      for (let col = 0; col < strip.width; col++, src += 4, dst += 4) {
+        const alpha = bytes[src + 3];
+        area.data[dst] = bytes[src] * alpha;
+        area.data[dst + 1] = bytes[src + 1] * alpha;
+        area.data[dst + 2] = bytes[src + 2] * alpha;
+        area.data[dst + 3] = alpha;
+      }
+    }
+  }
+  return area;
+}
+
+function flushBlurBuffer(surface: BlurSurface, work: BlurStrokeBuffer): void {
+  if (!work.area || !work.dirty) return;
+  const rect = work.dirty;
+  const data = new Uint8ClampedArray(rect.width * rect.height * 4);
+  const area = work.area;
+  for (let row = 0; row < rect.height; row++) {
+    let src = ((rect.y - area.rect.y + row) * area.rect.width + rect.x - area.rect.x) * 4;
+    let dst = row * rect.width * 4;
+    for (let col = 0; col < rect.width; col++, src += 4, dst += 4) {
+      const alpha = area.data[src + 3];
+      data[dst + 3] = alpha;
+      if (!data[dst + 3]) continue;
+      const inverse = 1 / alpha;
+      data[dst] = area.data[src] * inverse;
+      data[dst + 1] = area.data[src + 1] * inverse;
+      data[dst + 2] = area.data[src + 2] * inverse;
+    }
+  }
+  surface.write(rect, data, work.dirtyRows);
+  work.dirty = undefined;
+  work.dirtyRows?.clear();
+}
+
+/** Keep fractional colors between nearby dabs, including across live paint ranges. */
+function paintBlurDabs(
+  surface: BlurSurface, dabs: Iterable<BlurDab>, deposit: BlurColorDeposit | undefined, work: BlurStrokeBuffer,
+): boolean {
+  if (surface.clipWrites) work.dirtyRows ??= new Map();
+  let changed = false;
+  for (const dab of dabs) {
+    const rect = { x: dab.left, y: dab.top, width: dab.right - dab.left, height: dab.bottom - dab.top };
+    const old = work.area;
+    const merged = old ? mergeBlurRects(old.rect, rect) : rect;
+    if (!old || merged.width !== old.rect.width || merged.height !== old.rect.height) {
+      // The window can grow to cover a single complete dab, including its read halo.
+      // Evict between windows without rounding the pixels carried into the next one.
+      const budget = Math.max(BLUR_WORK_PX, rect.width * rect.height);
+      const keep = old && merged.width * merged.height <= budget;
+      if (!keep) {
+        flushBlurBuffer(surface, work);
+        work.area = undefined;
+      }
+      const required = keep ? merged : rect;
+      const expanded = expandBlurRect(required, surface);
+      const next = expanded.width * expanded.height <= budget ? expanded : required;
+      const loaded = loadPremultipliedArea(surface, next, old);
+      if (!loaded) break;
+      work.area = loaded;
+    }
+
+    if (work.area && blurRegion(work.area, dab, deposit, work)) {
+      work.dirty = work.dirty ? mergeBlurRects(work.dirty, rect) : rect;
+      changed = true;
+    }
+  }
+  flushBlurBuffer(surface, work);
+  return changed;
+}
+
+function* dirtySpans(rows: DirtyRows): Generator<Rect> {
+  for (const [y, intervals] of rows) {
+    for (const { left, right } of intervals) {
+      yield { x: left, y, width: right - left, height: 1 };
+    }
+  }
+}
+
+let blurPatchContext: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
+
+function blurPatch(width: number, height: number) {
+  if (!blurPatchContext) {
+    const canvas = typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(width, height)
+      : document.createElement('canvas');
+    blurPatchContext = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+  }
+  if (!blurPatchContext) return null;
+  const { canvas } = blurPatchContext;
+  if (canvas.width < width || canvas.height < height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  return blurPatchContext;
+}
+
+function writeBlurCanvasPatch(ctx: DabCanvasTarget, rect: Rect, data: Uint8ClampedArray, rows: DirtyRows): void {
+  if (ctx.clip && typeof Path2D !== 'undefined' && typeof ImageData !== 'undefined') {
+    const patch = blurPatch(rect.width, rect.height);
+    if (patch) {
+      patch.putImageData(new ImageData(data as Uint8ClampedArray<ArrayBuffer>, rect.width, rect.height), 0, 0);
+      const clip = new Path2D();
+      for (const span of dirtySpans(rows)) clip.rect(span.x, span.y, span.width, 1);
+      ctx.save();
+      try {
+        ctx.clip(clip);
+        ctx.globalCompositeOperation = 'copy';
+        ctx.globalAlpha = 1;
+        ctx.drawImage(patch.canvas, 0, 0, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
+      } finally {
+        ctx.restore();
+        if (patch.canvas.width * patch.canvas.height > BLUR_WORK_PX) {
+          patch.canvas.width = 0;
+          patch.canvas.height = 0;
+        }
+      }
+      return;
+    }
+  }
+  for (const span of dirtySpans(rows)) {
+    const offset = ((span.y - rect.y) * rect.width + span.x - rect.x) * 4;
+    const row = data.slice(offset, offset + span.width * 4);
+    const image = typeof ImageData === 'undefined'
+      ? ({ width: span.width, height: 1, data: row } as ImageData)
+      : new ImageData(row, span.width, 1);
+    ctx.putImageData?.(image, span.x, span.y);
+  }
+}
+
 export function blurCanvasDabs(
   ctx: DabCanvasTarget, dabs: Float32Array, from: number, to: number, transform: BlurTransform,
+  deposit?: BlurColorDeposit, retainWork = false,
 ): boolean {
   const { canvas } = ctx;
   if (!canvas || !ctx.getImageData || !ctx.putImageData) return false;
-  let changed = false;
-  for (const dab of blurDabs(canvas.width, canvas.height, dabs, from, to, transform)) {
-    const pixels = ctx.getImageData(dab.left, dab.top, dab.right - dab.left, dab.bottom - dab.top);
-    if (!blurRegion(pixels.data, dab)) continue;
-    ctx.putImageData(pixels, dab.left, dab.top);
-    changed = true;
-  }
+  const retained = retainWork && from > 0 ? liveBlurBuffers.get(ctx) : undefined;
+  const work = retained?.nextIndex === from ? retained.work : {};
+  const surface: BlurSurface = {
+    width: canvas.width,
+    height: canvas.height,
+    clipWrites: true,
+    read: ({ x, y, width, height }) => readBlurPixels(ctx, x, y, width, height)?.data,
+    write: (rect, data, rows) => { if (rows) writeBlurCanvasPatch(ctx, rect, data, rows); },
+  };
+  const changed = paintBlurDabs(surface, blurDabs(canvas.width, canvas.height, dabs, from, to, transform, deposit), deposit, work);
+  if (retainWork) liveBlurBuffers.set(ctx, { work, nextIndex: to });
   return changed;
 }
 
 export function blurRgbaDabs(
   target: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, from: number, to: number,
-): void {
-  for (const dab of blurDabs(width, height, dabs, from, to, {})) {
-    const rowBytes = (dab.right - dab.left) * 4;
-    const pixels = new Uint8ClampedArray(rowBytes * (dab.bottom - dab.top));
-    let offset = 0;
-    for (let y = dab.top; y < dab.bottom; y++, offset += rowBytes) {
-      const i = (y * width + dab.left) * 4;
-      pixels.set(target.subarray(i, i + rowBytes), offset);
-    }
-    if (!blurRegion(pixels, dab)) continue;
-    offset = 0;
-    for (let y = dab.top; y < dab.bottom; y++, offset += rowBytes) {
-      target.set(pixels.subarray(offset, offset + rowBytes), (y * width + dab.left) * 4);
-    }
-  }
+  deposit?: BlurColorDeposit, transform: BlurTransform = {},
+): boolean {
+  const area = { rect: { x: 0, y: 0, width, height }, data: target };
+  const surface: BlurSurface = {
+    width, height,
+    read: (rect) => {
+      const data = new Uint8ClampedArray(rect.width * rect.height * 4);
+      copyBlurArea(area, { rect, data }, rect);
+      return data;
+    },
+    write: (rect, data) => copyBlurArea({ rect, data }, area, rect),
+  };
+  return paintBlurDabs(surface, blurDabs(width, height, dabs, from, to, transform, deposit), deposit, {});
 }

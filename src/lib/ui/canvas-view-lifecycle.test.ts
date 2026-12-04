@@ -244,10 +244,17 @@ describe('the cursor over the canvas', () => {
   });
 
   it('measures the ring by the width the stroke really lands at', () => {
-    // A pixel is a pixel: the ring is the slider's own number through the
-    // view (fit × zoom), with nothing about the document's size in between.
-    expect(source).toContain('diameterOf(editor.brushSizeLogical)');
+    expect(source).toContain('blurDabSize ?? editor.brushSizeLogical');
+    expect(source).toContain('diameterOf(cursorSize * (magnet ? 2 : 1))');
     expect(source).toContain('(size * sheetWidth * editor.view.zoom)');
+    expect(source).toContain('blurDabSize = interpolator.dabs()[(interpolator.count - 1) * DAB_STRIDE + DAB_SIZE]');
+  });
+
+  it('explains denied blur readback before starting a raster stroke', () => {
+    const denied = source.indexOf("dabPreset?.paint.op === 'blur' && !canPreviewBlur()");
+    expect(denied).toBeGreaterThan(0);
+    expect(source.slice(denied, source.indexOf('const pinned = createPinnedRasterStroke', denied)))
+      .toContain("showHint(t('canvas.blur_readback_blocked'));\n      return;");
   });
 
   it('squares the cursor and lays a difference grid under the pixel tool', async () => {

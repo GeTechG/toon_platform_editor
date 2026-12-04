@@ -1,5 +1,6 @@
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { ResolvedStroke } from '../model/operations';
+import { releaseLiveBlurBuffer } from '../raster-brushes/blur';
 import {
   dabRangeBounds,
   hasDynamicWashOpacity,
@@ -224,6 +225,7 @@ export function buildLiveDabIncremental(
 ): LiveIncremental {
   const { logicalScale, offsetX, offsetY } = viewportTransform(viewport);
   const erase = input.preset.paint.op === 'erase';
+  const blur = input.preset.paint.op === 'blur';
   const isCopy = !erase && input.preset.paint.blendOp === 'copy';
   const wash = input.preset.paint.mode === 'wash';
   const hasMaskingStream = Boolean(input.preset.maskingBrush && input.maskingDabs && (input.maskingCount ?? 0) > 0);
@@ -294,12 +296,13 @@ export function buildLiveDabIncremental(
           strokeSeed: input.strokeSeed,
           resolveStamp: input.resolveStamp,
           maskMode,
+          retainBlurWork: blur,
           offsetX,
           offsetY,
           scale: logicalScale,
         },
       );
     },
-    dispose: hasMaskingStream ? (ctx: Canvas2DLike) => releaseMaskedLiveScratch(ctx) : undefined,
+    dispose: blur ? releaseLiveBlurBuffer : (hasMaskingStream ? releaseMaskedLiveScratch : undefined),
   };
 }

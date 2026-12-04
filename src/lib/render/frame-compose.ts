@@ -270,7 +270,7 @@ export class FrameComposer {
   #liveDabPainted = 0;
   #liveDabSecondaryPainted = 0;
   #liveDabRebuild = 0;
-  #liveDabDispose: ((target: Canvas2DLike) => void) | undefined;
+  #liveDabDispose: (() => void) | undefined;
   /** The whole frame, when it is blitted at an alpha below one. */
   #composite: ComposeBuffer | undefined;
   /** The ghosts flattened at their alphas, over the layers below when the stack takes them in. */
@@ -335,9 +335,7 @@ export class FrameComposer {
    * starts from nothing, as a new one would.
    */
   #releaseLiveDabScratch(): void {
-    if (this.#liveMask && this.#liveDabDispose) {
-      this.#liveDabDispose(this.#liveMask.ctx);
-    }
+    this.#liveDabDispose?.();
     this.#liveDabDispose = undefined;
   }
 
@@ -774,6 +772,7 @@ export class FrameComposer {
           this.#liveDabSecondaryPainted = 0;
           this.#liveDabRebuild = rebuildVersion;
         }
+        this.#liveDabDispose = inc.dispose && (() => inc.dispose?.(ctx));
         if (inc.count > this.#liveDabPainted || secCount > this.#liveDabSecondaryPainted) {
           inc.paintRange(ctx, this.#liveDabPainted, inc.count, this.#liveDabSecondaryPainted, secCount);
           this.#liveDabPainted = inc.count;
@@ -786,7 +785,7 @@ export class FrameComposer {
       mask.size(width, height);
       if (needsReset) {
         this.#releaseLiveDabScratch();
-        this.#liveDabDispose = inc.dispose;
+        this.#liveDabDispose = inc.dispose && (() => inc.dispose?.(mask.ctx));
         mask.clear();
         this.#liveSeed = seed;
         this.#liveDabPainted = 0;
@@ -810,7 +809,7 @@ export class FrameComposer {
         }
         return buffer;
       }
-      this.#liveDabDispose = inc.dispose;
+      this.#liveDabDispose = inc.dispose && (() => inc.dispose?.(mask.ctx));
 
       if (inc.count <= this.#liveDabPainted && secCount <= this.#liveDabSecondaryPainted) {
         return buffer;

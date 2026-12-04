@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import decodeWebp from '@jsquash/webp/decode';
+import { FIXED_POINT_SCALE } from '../format/constants';
+import { BUILTIN_DAB_PRESETS } from '../raster-brushes/builtins';
+import { encodeLosslessWebp } from '../raster-brushes/import/webp-codec';
 import { createDocument } from '../model/operations';
 import {
   admitsBucketSheet,
@@ -31,6 +35,112 @@ function fakeImageData(w: number, h: number): ImageData {
     colorSpace: 'srgb',
   } as unknown as ImageData;
 }
+
+it('keeps an off-stroke translucent pixel byte-for-byte when saving a blur stroke', async () => {
+  const width = 48;
+  const height = 24;
+  const original = new Uint8ClampedArray(width * height * 4);
+  const remote = [237, 21, 183, 37];
+  original.set(remote, (10 * width + 46) * 4);
+  original.set([248, 69, 31, 255], (10 * width + 10) * 4);
+  const bytes = await encodeLosslessWebp(width, height, original);
+  const asset = new Blob([new Uint8Array(bytes)], { type: 'image/webp' });
+  const previous = { x: 0, y: 0, width, height, hash: 'a'.repeat(64) };
+  const preset = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = 10;
+  dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 12;
+  dabs[DAB_OPACITY] = 1;
+  dabs[DAB_FLOW] = 1;
+  dabs[DAB_HARDNESS] = 1;
+  const result = await paintRasterDabs(
+    { width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE },
+    previous, { preset, dabs, count: 1, color: '#0000ff' }, undefined, async () => asset,
+  );
+  if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
+  const decoded = await decodeWebp(await result.blob.arrayBuffer());
+  const offset = ((10 - result.cel.y) * decoded.width + 46 - result.cel.x) * 4;
+  expect([...decoded.data.subarray(offset, offset + 4)]).toEqual(remote);
+});
+
+it('prepares a blur commit in the raster worker without transferring the live dab buffer', async () => {
+  let sent: { kind: string; job: { dabs: Float32Array } } | undefined;
+  let transferList: Transferable[] | undefined;
+  class MockWorker {
+    onmessage: ((e: MessageEvent) => void) | null = null;
+    postMessage(msg: { id: number; kind: string; job: { dabs: Float32Array } }, transfer?: Transferable[]) {
+      sent = msg;
+      transferList = transfer;
+      queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, blurPixels: null } } as MessageEvent));
+    }
+    terminate() {}
+  }
+  globalThis.Worker = MockWorker as unknown as typeof Worker;
+  const builtin = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const preset = { ...builtin, paint: { ...builtin.paint, blurColor: 1 } };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 12;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const doc = { width: 48 * FIXED_POINT_SCALE, height: 24 * FIXED_POINT_SCALE };
+
+  const result = await paintRasterDabs(doc, undefined, { preset, dabs, count: 1, color: '#0000ff' });
+
+  expect(sent?.kind).toBe('blur');
+  expect(sent?.job.dabs).toBe(dabs);
+  expect(transferList).toBeUndefined();
+  expect(result).toEqual({ changed: false });
+});
+
+it('commits the first blur stroke when the raster worker fails to start asynchronously', async () => {
+  class StartupFailingWorker {
+    onerror: ((event: Event) => void) | null = null;
+    postMessage() { queueMicrotask(() => this.onerror?.(new Event('error'))); }
+    terminate() {}
+  }
+  globalThis.Worker = StartupFailingWorker as unknown as typeof Worker;
+  const builtin = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const preset = { ...builtin, paint: { ...builtin.paint, blurColor: 1 } };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 8;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const doc = { width: 32 * FIXED_POINT_SCALE, height: 32 * FIXED_POINT_SCALE };
+  const result = await paintRasterDabs(doc, undefined, { preset, dabs, count: 1, color: '#0000ff' });
+  if (!result.changed) throw new Error('Expected the stroke to be committed');
+  expect(result.blob?.size).toBeGreaterThan(0);
+});
+
+it('skips a pressure-gated blur dab on blank space before admitting raster memory', async () => {
+  const builtin = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const preset: RasterBrushPresetBodyV1 = {
+    ...builtin, paint: { ...builtin.paint, blurColor: 1 },
+    dynamics: { blurColor: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0], [1, 1]] }] } },
+  };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 3800;
+  dabs[DAB_SIZE] = 12;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const doc = { width: 4096 * FIXED_POINT_SCALE, height: 4096 * FIXED_POINT_SCALE };
+  const previous = { x: 0, y: 0, width: 2, height: 2, hash: 'a'.repeat(64) };
+  await expect(paintRasterDabs(doc, previous, { preset, dabs, count: 1, color: '#0000ff' }, 2,
+    async () => { throw new Error('Blank touch must not read the cel'); })).resolves.toEqual({ changed: false });
+});
+
+it('skips a blur dab whose sampling halo is the only part touching the sheet', async () => {
+  const builtin = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const preset = { ...builtin, paint: { ...builtin.paint, blurColor: 1 } };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = 4102;
+  dabs[DAB_Y] = 3800;
+  dabs[DAB_SIZE] = 12;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const doc = { width: 4096 * FIXED_POINT_SCALE, height: 4096 * FIXED_POINT_SCALE };
+  const previous = { x: 0, y: 0, width: 2, height: 2, hash: 'a'.repeat(64) };
+  await expect(paintRasterDabs(doc, previous, { preset, dabs, count: 1, color: '#0000ff' }, 2,
+    async () => { throw new Error('Off-sheet stroke must not read the cel'); })).resolves.toEqual({ changed: false });
+});
 
 describe('zero-copy transfer in encodeRasterPixels', () => {
   it('transfers pixel ArrayBuffer via transfer list to the encoder worker', async () => {

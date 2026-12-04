@@ -1,5 +1,5 @@
-import { StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
-import { parseHexColor, renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
+import { DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y, StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
+import { parseHexColor, renderBlurDabsToRgba, renderDabsToRgba, type DabTipPixels } from '../raster-brushes/renderer';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import type { ResolvedExtraAssets } from '../raster-brushes/tip-resolver';
 
@@ -111,6 +111,8 @@ export function dabPreviewResolvedKey(
       opacity: preset.paint.opacity,
       flow: preset.paint.flow,
       blendOp: preset.paint.blendOp ?? null,
+      washAccumulation: preset.paint.washAccumulation ?? null,
+      blurColor: preset.paint.blurColor ?? null,
     },
     stroke: preset.stroke,
     tip: preset.tip,
@@ -154,6 +156,26 @@ function buildPreviewSamples(width: number, height: number, blur: boolean): DabI
   return samples;
 }
 
+/** Fit the actual scattered blur footprints inside a one-pixel thumbnail margin. */
+function fitBlurPreview(dabs: Float32Array, width: number, height: number) {
+  if (dabs.length === 0 || width <= 2 || height <= 2) return {};
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (let i = 0; i < dabs.length; i += DAB_STRIDE) {
+    const radius = dabs[i + DAB_SIZE] * 0.5;
+    const x = dabs[i + DAB_X], y = dabs[i + DAB_Y];
+    left = Math.min(left, x - radius);
+    top = Math.min(top, y - radius);
+    right = Math.max(right, x + radius);
+    bottom = Math.max(bottom, y + radius);
+  }
+  const scale = Math.min(1, (width - 2) / (right - left), (height - 2) / (bottom - top));
+  const offset = (start: number, end: number, extent: number): number => {
+    const centered = (1 / scale - 1) * extent * 0.5;
+    return Math.max(1 / scale - start, Math.min(centered, (extent - 1) / scale - end));
+  };
+  return { scale, offsetX: offset(left, right, width), offsetY: offset(top, bottom, height) };
+}
+
 /**
  * Renders a representative stroke into an RGBA buffer using the
  * real `StrokeInterpolator` and `renderDabsToRgba` engine. Erase-op presets
@@ -173,9 +195,11 @@ export function renderDabStrokePreviewRgba(
 
   const blur = previewPreset.paint.op === 'blur';
   const normalizedSize = normalizedPreviewDiameter(previewPreset.size.default, height);
-  const previewSize = blur ? normalizedSize * 2 : normalizedSize;
+  const sizeCurveScale = Math.max(1, ...(previewPreset.dynamics?.size?.bindings.map((binding) => binding.outputScale ?? 1) ?? []));
+  const targetDiameter = normalizedSize * (blur ? 2 : 1);
   const interpolator = new StrokeInterpolator(previewPreset, {
-    size: previewSize,
+    size: targetDiameter / sizeCurveScale,
+    maxDabSize: sizeCurveScale > 1 ? targetDiameter : undefined,
     opacity: previewPreset.paint.opacity,
     flow: previewPreset.paint.flow,
     seed: 1337,
@@ -204,6 +228,10 @@ export function renderDabStrokePreviewRgba(
         rgba[i + 3] = 255;
       }
     }
+    const dabs = interpolator.dabs();
+    renderBlurDabsToRgba(rgba, width, height, dabs, 0, interpolator.count, previewPreset, color,
+      fitBlurPreview(dabs, width, height));
+    return rgba;
   }
   if (interpolator.count > 0) {
     renderDabsToRgba(

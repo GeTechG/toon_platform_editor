@@ -81,6 +81,45 @@ describe('raster-brush-preview', () => {
     expect(hugeStats.nonZero).toBeLessThan(width * height * 0.75);
   });
 
+  it('fits the preview of a paint-and-blur brush with a tilt-expanded tip', () => {
+    const width = 180;
+    const height = 40;
+    const preset: RasterBrushPresetBodyV1 = {
+      ...BUILTIN_DAB_PRESETS[1],
+      paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 0.8, blurColor: 0.34 },
+      dynamics: { size: { combine: 'multiply', strength: 1, bindings: [
+        { sensor: 'tiltMagnitude', curve: [[0, 1], [1, 1 / 3]], outputScale: 3 },
+      ] } },
+      size: { default: 60, min: 1, max: 512 },
+    };
+    const rgba = renderDabStrokePreviewRgba(preset, width, height, '#142133');
+    expect(countPaintedPixels(rgba).nonZero).toBeGreaterThan(150);
+    expect(rgba.slice(0, width * 4).every((value) => value === 0)).toBe(true);
+  });
+
+  it('keeps the paint-and-blur preview inside the thumbnail when size factors compound', () => {
+    const base = BUILTIN_DAB_PRESETS[1];
+    const preset: RasterBrushPresetBodyV1 = {
+      ...base,
+      size: { default: 60, min: 1, max: 512 },
+      paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 0.8, blurColor: 0.34 },
+      dynamics: { size: { combine: 'multiply', strength: 1, bindings: [
+        { sensor: 'tiltMagnitude', curve: [[0, 1], [1, 1]], outputScale: 8 },
+        { sensor: 'pressure', curve: [[0, 1], [1, 1]], outputScale: 8 },
+      ] } },
+    };
+    for (const [width, height, scatterRadius] of [[180, 40, 0], [440, 68, 0.4]]) {
+      const rgba = renderDabStrokePreviewRgba({ ...preset, stroke: { ...base.stroke, scatterRadius } }, width, height, '#142133');
+      expect(countPaintedPixels(rgba).nonZero).toBeGreaterThan(150);
+      expect(rgba.slice(0, width * 4).every((value) => value === 0)).toBe(true);
+      expect(rgba.slice(-width * 4).every((value) => value === 0)).toBe(true);
+      for (let y = 0; y < height; y++) {
+        expect(rgba[(y * width) * 4 + 3]).toBe(0);
+        expect(rgba[(y * width + width - 1) * 4 + 3]).toBe(0);
+      }
+    }
+  });
+
   it('builds deterministic cache keys and bounds LRU cache at 64 entries', () => {
     const base = BUILTIN_DAB_PRESETS[0];
     const k1 = dabPreviewCacheKey(base, 'ink');

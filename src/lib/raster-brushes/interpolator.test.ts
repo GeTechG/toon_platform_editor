@@ -15,7 +15,7 @@ import {
   StrokeInterpolator,
   type DabInputSample,
 } from './interpolator';
-import type { RasterBrushPresetBodyV1 } from './schema';
+import { validateRasterBrushPresetBodyV1, type RasterBrushPresetBodyV1 } from './schema';
 
 function basePreset(overrides: Partial<RasterBrushPresetBodyV1> = {}): RasterBrushPresetBodyV1 {
   return {
@@ -52,6 +52,56 @@ function basePreset(overrides: Partial<RasterBrushPresetBodyV1> = {}): RasterBru
 }
 
 describe('StrokeInterpolator', () => {
+  it('keeps a rotated sheet tip aligned with a physical pen tilted right', () => {
+    const base = basePreset();
+    const preset = basePreset({ stroke: { ...base.stroke, penTiltRotation: true } });
+    const pen = new StrokeInterpolator(preset, { viewAngle: 90 });
+    pen.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'pen', tiltX: 30, tiltY: 0 });
+    expect(pen.dabs()[DAB_ANGLE]).toBeCloseTo(-Math.PI / 2);
+  });
+
+  it('retains a size curve that triples diameter with a pen while the mouse uses the base size', () => {
+    const parsed = validateRasterBrushPresetBodyV1(basePreset({
+      dynamics: { size: { combine: 'multiply', strength: 1, bindings: [
+        { sensor: 'tiltMagnitude', curve: [[0, 1], [1, 1 / 3]], outputScale: 3 },
+      ] } },
+    }));
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
+    const pen = new StrokeInterpolator(parsed.value, { size: 20 });
+    pen.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'pen', tiltX: 0, tiltY: 0 });
+    expect(pen.dabs()[DAB_SIZE]).toBe(60);
+    const mouse = new StrokeInterpolator(parsed.value, { size: 20 });
+    mouse.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    expect(mouse.dabs()[DAB_SIZE]).toBe(20);
+  });
+
+  it('respects a preset minimum gap when diameter-scaled spacing is smaller', () => {
+    const base = basePreset();
+    const preset = basePreset({ stroke: { ...base.stroke, spacing: 0.08, minSpacingPx: 1 } });
+    const interp = new StrokeInterpolator(preset, { size: 4, seed: 42 });
+    interp.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    interp.push({ x: 2.2, y: 0, timeStamp: 10, pointerType: 'mouse' });
+    expect(interp.count).toBe(3);
+    expect(interp.dabs()[2 * DAB_STRIDE]).toBeCloseTo(2);
+  });
+
+  it('adds pen tilt and barrel rotation to the tip angle and crosses the barrel seam by the shortest path', () => {
+    const base = basePreset();
+    const preset = basePreset({
+      tip: { ...base.tip, angleDeg: 30 },
+      stroke: { ...base.stroke, penTiltRotation: true, penTwistRotation: true },
+    });
+    const interp = new StrokeInterpolator(preset, { size: 20, seed: 42 });
+    interp.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'pen', tiltX: 0, tiltY: 30, twist: 350 });
+    interp.push({ x: 10, y: 0, timeStamp: 10, pointerType: 'pen', tiltX: 0, tiltY: 30, twist: 10 });
+    const middle = interp.dabs()[DAB_STRIDE + DAB_ANGLE];
+    expect(Math.cos(middle)).toBeCloseTo(-0.5);
+    expect(Math.sin(middle)).toBeCloseTo(Math.sqrt(3) / 2);
+    const mouse = new StrokeInterpolator(preset, { size: 20, seed: 42 });
+    mouse.push({ x: 0, y: 0, timeStamp: 0, pointerType: 'mouse' });
+    expect(mouse.dabs()[DAB_ANGLE]).toBeCloseTo(Math.PI / 6);
+  });
+
   it('carries over spacing remainder across tiny moves and enforces 0.25px min step', () => {
     const preset = basePreset({
       size: { default: 20, min: 1, max: 200 },

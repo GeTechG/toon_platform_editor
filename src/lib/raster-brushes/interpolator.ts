@@ -1,5 +1,6 @@
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { PointerSample } from '../tools/profiles';
+import { MAX_RASTER_BRUSH_SIZE_LOGICAL } from './schema';
 import type {
   AdditiveDynamicsChannel,
   CurveInterpolation,
@@ -14,9 +15,9 @@ import type {
  * Packed per-dab stride in `Float32Array`:
  * `[0] x, [1] y, [2] size, [3] opacity, [4] flow, [5] angleRad, [6] pipeFrame, [7] hardness,`
  * `[8] aspect, [9] softness, [10] sharpness, [11] mirrorFlags, [12] texStrength,`
- * `[13] hueDelta, [14] satDelta, [15] valDelta, [16] darken, [17] noiseSeed`
+ * `[13] hueDelta, [14] satDelta, [15] valDelta, [16] darken, [17] noiseSeed, [18] blurColorFactor`
  */
-export const DAB_STRIDE = 18;
+export const DAB_STRIDE = 19;
 export const DAB_X = 0;
 export const DAB_Y = 1;
 export const DAB_SIZE = 2;
@@ -35,6 +36,7 @@ export const DAB_SAT_DELTA = 14;
 export const DAB_VAL_DELTA = 15;
 export const DAB_DARKEN = 16;
 export const DAB_NOISE_SEED = 17;
+export const DAB_BLUR_COLOR_FACTOR = 18;
 
 export const MIN_DAB_SPACING_PX = 0.25;
 export const KRITA_MIN_DAB_SPACING_PX = 0.5;
@@ -65,6 +67,8 @@ export interface DabInputSample {
 export interface InterpolatorOptions {
   /** Logical diameter override (defaults to `preset.size.default`). */
   readonly size?: number;
+  /** Maximum diameter emitted by this stroke, for constrained preview surfaces. */
+  readonly maxDabSize?: number;
   /** Paint opacity override in 0.01..1 (defaults to `preset.paint.opacity`). */
   readonly opacity?: number;
   /** Paint flow override in 0.01..1 (defaults to `preset.paint.flow`). */
@@ -75,6 +79,8 @@ export interface InterpolatorOptions {
   readonly pressureEnabled?: boolean;
   /** View pixels per logical sheet pixel (for Krita screen-space speed smoothing). */
   readonly viewScale?: number;
+  /** Sheet rotation in degrees when converting screen-relative pen direction. */
+  readonly viewAngle?: number;
 }
 
 export interface DabPushResult {
@@ -448,7 +454,7 @@ function evalMultiplicative(
       additiveAcc += -1 + 2 * val;
       hasAdditive = true;
     } else {
-      scalingVals.push(val);
+      scalingVals.push(val * (b.outputScale ?? 1));
     }
   }
 
@@ -499,10 +505,12 @@ export class StrokeInterpolator {
   readonly seed: number;
   readonly #pressureEnabled: boolean;
   readonly #curveMode: CurveInterpolation;
+  readonly #maxDabSize: number;
   readonly #strengthMode: 'blend' | 'scale';
   readonly #velocityNorm: number;
   readonly #useKritaSpeedSmoother: boolean;
   readonly #viewScale: number;
+  readonly #viewAngle: number;
   readonly #maskingInterp: StrokeInterpolator | null;
 
   #buffer: Float32Array;
@@ -550,12 +558,17 @@ export class StrokeInterpolator {
     this.seed = (options.seed ?? 1) >>> 0;
     this.#pressureEnabled = options.pressureEnabled ?? true;
     this.#curveMode = preset.curveInterpolation ?? 'linear';
+    const engineMaxDabSize = preset.paint.op === 'blur' || preset.dynamics?.size?.bindings.some((binding) => binding.outputScale !== undefined)
+      ? MAX_RASTER_BRUSH_SIZE_LOGICAL
+      : Infinity;
+    this.#maxDabSize = Math.min(engineMaxDabSize, options.maxDabSize ?? Infinity);
     this.#strengthMode = preset.strengthMode ?? 'blend';
     this.#velocityNorm = preset.velocityNormPxPerMs ?? VELOCITY_NORM_PX_PER_MS;
     this.#useKritaSpeedSmoother = preset.velocityNormPxPerMs !== undefined;
     this.#viewScale = options.viewScale !== undefined && Number.isFinite(options.viewScale) && options.viewScale > 0
       ? options.viewScale
       : 1;
+    this.#viewAngle = Number.isFinite(options.viewAngle) ? options.viewAngle ?? 0 : 0;
     this.#buffer = new Float32Array(INITIAL_DAB_CAPACITY * DAB_STRIDE);
     if (preset.maskingBrush) {
       const mCfg = preset.maskingBrush;
@@ -569,6 +582,7 @@ export class StrokeInterpolator {
         seed: (this.seed ^ 0x9e3779b9) >>> 0,
         pressureEnabled: this.#pressureEnabled,
         viewScale: this.#viewScale,
+        viewAngle: this.#viewAngle,
       });
     } else {
       this.#maskingInterp = null;
@@ -917,7 +931,12 @@ export class StrokeInterpolator {
         const ielapsed = t0Elapsed + (t1Elapsed - t0Elapsed) * t;
         const itx = tx0 !== undefined && raw.tiltX !== undefined ? tx0 + (raw.tiltX - tx0) * t : raw.tiltX ?? tx0;
         const ity = ty0 !== undefined && raw.tiltY !== undefined ? ty0 + (raw.tiltY - ty0) * t : raw.tiltY ?? ty0;
-        const itw = tw0 !== undefined && raw.twist !== undefined ? tw0 + (raw.twist - tw0) * t : raw.twist ?? tw0;
+        let itw = raw.twist ?? tw0;
+        if (tw0 !== undefined && raw.twist !== undefined) {
+          const delta = raw.twist - tw0;
+          const turn = this.preset.stroke.penTwistRotation ? ((delta + 180) % 360 + 360) % 360 - 180 : delta;
+          itw = tw0 + turn * t;
+        }
 
         if (fanEnabled) {
           if (this.#hasLastFanHeading) {
@@ -1028,9 +1047,9 @@ export class StrokeInterpolator {
     const effectiveAspect = clamp(baseAspect * ratioMult, 0.05, 1);
 
     const sizeMult = evalMultiplicative(dyn?.size, sensors, curveMode, strengthMode, 0, 8);
-    const rawSize = this.baseSize * sizeMult;
+    const rawSize = Math.min(this.baseSize * sizeMult, this.#maxDabSize);
     if (this.#useKritaSpeedSmoother && (rawSize < 0.01 || rawSize * effectiveAspect < 0.01)) {
-      return KRITA_MIN_DAB_SPACING_PX;
+      return Math.max(KRITA_MIN_DAB_SPACING_PX, this.preset.stroke.minSpacingPx ?? 0);
     }
     const dabSize = this.#useKritaSpeedSmoother ? rawSize : Math.max(0.5, rawSize);
 
@@ -1120,6 +1139,10 @@ export class StrokeInterpolator {
     }
     const angleDyn = evalAdditive(dyn?.angle, sensors, curveMode);
     angleRad += angleDyn * Math.PI;
+    if (this.preset.stroke.penTiltRotation && sensors.tiltMagnitude > 0) {
+      angleRad += sensors.tiltAngle * TWO_PI - this.#viewAngle * DEG_TO_RAD;
+    }
+    if (this.preset.stroke.penTwistRotation) angleRad += sensors.twist * TWO_PI;
 
     // Sharpness alignOutline blends center toward nearest integer pixel
     let finalX = x + dx;
@@ -1224,12 +1247,16 @@ export class StrokeInterpolator {
     this.#buffer[o + DAB_VAL_DELTA] = valDelta;
     this.#buffer[o + DAB_DARKEN] = darkenVal;
     this.#buffer[o + DAB_NOISE_SEED] = Math.floor(rRandomSensor * 16777215);
+    this.#buffer[o + DAB_BLUR_COLOR_FACTOR] = dyn?.blurColor
+      ? evalMultiplicative(dyn.blurColor, sensors, curveMode, strengthMode)
+      : 1;
     this.#count += 1;
 
     const spacingMult = evalMultiplicative(dyn?.spacing, sensors, curveMode, strengthMode, 0.01, 10);
-    const minSpacing = (this.preset.stroke.autoSpacing?.enabled || this.#useKritaSpeedSmoother)
+    const engineMinSpacing = (this.preset.stroke.autoSpacing?.enabled || this.#useKritaSpeedSmoother)
       ? KRITA_MIN_DAB_SPACING_PX
       : MIN_DAB_SPACING_PX;
+    const minSpacing = Math.max(engineMinSpacing, this.preset.stroke.minSpacingPx ?? 0);
     const autoCfg = this.preset.stroke.autoSpacing;
     if (autoCfg?.enabled) {
       const dabW = dabSize;
