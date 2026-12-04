@@ -7,7 +7,7 @@
    * - Shows honest 5-status preview with explicit opt-in for Approximated / Tip recovered only.
    * - Exports selected dab presets to an open `.toonbrush` ZIP container.
    */
-  import { tick } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import type { EditorState } from './editor-state.svelte';
   import { pickerAccept } from './file-accept';
@@ -25,7 +25,7 @@
   } from './brush-import-ui';
   import {
     CatalogLoadCoordinator,
-    catalogPackOffer,
+    brushPackCatalogSections,
     stepBrushManagerTab,
     type BrushManagerTab,
   } from './brush-pack-catalog-ui';
@@ -63,13 +63,17 @@
   const tab = $derived(chosenTab ?? initialTab);
 
   // Data-only brush pack catalog state
-  let installedPacks = $state<StoredBrushPack[]>([]);
+  let installedPacks = $state<StoredBrushPack[] | null>(null);
   let catalogPacks = $state<readonly BrushPackCatalogEntry[]>([]);
   let catalogError = $state('');
   let catalogLoading = $state(false);
+  const catalogSections = $derived(brushPackCatalogSections(
+    catalogLoading ? [] : catalogPacks,
+    installedPacks ?? [],
+  ));
   let catalogAttempt = $state(0);
   const catalogLoader = new CatalogLoadCoordinator<BrushPackCatalog>();
-  let catalogBusyId = $state('');
+  let catalogAction = $state<{ id: string; kind: 'install' | 'remove' } | null>(null);
   let pendingCatalogPreview = $state<{
     readonly entry: BrushPackCatalogEntry;
     readonly analysis: BrushImportAnalysis;
@@ -134,7 +138,7 @@
     }
     if (
       tab === 'catalog'
-      && catalogBusyId === ''
+      && !catalogAction
       && pendingCatalogPreview
       && catalogInstallableSelection.length === 0
       && pendingCatalogPreview.analysis.items.some(isItemSelectable)
@@ -157,7 +161,7 @@
   }
 
   $effect(() => {
-    void refreshInstalledPacks();
+    void refreshInstalledPacks().catch(() => { installedPacks = []; });
   });
 
   $effect(() => {
@@ -524,11 +528,11 @@
   }
 
   async function onInstallCatalogPack(entry: BrushPackCatalogEntry, isUpdate: boolean): Promise<void> {
-    if (catalogBusyId) return;
+    if (catalogAction) return;
     const expectedPrevVersion = isUpdate
-      ? installedPacks.find((p) => p.id === entry.id)?.version
+      ? installedPacks?.find((p) => p.id === entry.id)?.version
       : undefined;
-    catalogBusyId = entry.id;
+    catalogAction = { id: entry.id, kind: 'install' };
     setReport('catalog', '');
     try {
       const inspected = await editor.analyzeCatalogBrushPack(entry, leaving.signal);
@@ -563,15 +567,15 @@
         }));
       }
     } finally {
-      catalogBusyId = '';
+      catalogAction = null;
       await keepFocus();
     }
   }
 
   async function onConfirmCatalogPreview(): Promise<void> {
-    if (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogBusyId) return;
+    if (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogAction) return;
     const { entry, analysis: packAnalysis, isUpdate, expectedPrevVersion } = pendingCatalogPreview;
-    catalogBusyId = entry.id;
+    catalogAction = { id: entry.id, kind: 'install' };
     setReport('catalog', '');
     try {
       const committed = await editor.installCatalogBrushPack(entry, packAnalysis, catalogPreviewKeys, {
@@ -596,19 +600,19 @@
         }));
       }
     } finally {
-      catalogBusyId = '';
+      catalogAction = null;
       await keepFocus();
     }
   }
 
   function onToggleCatalogPreviewItem(item: ImportBrushItem): void {
-    if (catalogBusyId) return;
+    if (catalogAction) return;
     catalogPreviewKeys = toggleImportSelection(catalogPreviewKeys, item);
   }
 
   async function onRemoveInstalledPack(pack: StoredBrushPack): Promise<void> {
-    if (catalogBusyId) return;
-    catalogBusyId = pack.id;
+    if (catalogAction) return;
+    catalogAction = { id: pack.id, kind: 'remove' };
     setReport('catalog', '');
     try {
       await editor.removeCatalogBrushPack(pack.id);
@@ -622,7 +626,7 @@
         }));
       }
     } finally {
-      catalogBusyId = '';
+      catalogAction = null;
       await keepFocus();
     }
   }
@@ -641,10 +645,35 @@
     tab === 'import'
       ? (installableSelection.length === 0 || installing || analyzing)
       : tab === 'catalog'
-        ? (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogBusyId !== '')
+        ? (!pendingCatalogPreview || catalogInstallableSelection.length === 0 || catalogAction !== null)
         : (selectedExportIds.size === 0 || exporting),
   );
 </script>
+
+{#snippet packCard(
+  pack: Pick<StoredBrushPack, 'name' | 'version' | 'description'>,
+  previewUrl: string | undefined,
+  placeholder: 'archive' | 'brush',
+  actions: Snippet,
+)}
+  <li class="pack-card">
+    {#if previewUrl}
+      <img class="pack-thumb" src={previewUrl} alt="" />
+    {:else}
+      <span class="pack-thumb pack-thumb-placeholder" aria-hidden="true"><Icon name={placeholder} size={20} /></span>
+    {/if}
+    <span class="row-info">
+      <span class="row-head">
+        <span class="name">{pack.name}</span>
+        <span class="version-pill">v{pack.version}</span>
+      </span>
+      {#if pack.description}
+        <span class="detail">{pack.description}</span>
+      {/if}
+    </span>
+    <div class="pack-actions">{@render actions()}</div>
+  </li>
+{/snippet}
 
 <dialog
   bind:this={dialogEl}
@@ -809,7 +838,7 @@
           <button
             class="key"
             type="button"
-            disabled={catalogBusyId !== ''}
+            disabled={catalogAction !== null}
             onclick={() => {
               pendingCatalogPreview = null;
               catalogPreviewKeys = new Set();
@@ -832,7 +861,7 @@
               <label class="row-check">
                 <input
                   type="checkbox"
-                  disabled={!selectable || catalogBusyId !== ''}
+                  disabled={!selectable || catalogAction !== null}
                   {checked}
                   aria-label={item.requiresOptIn ? `${item.name} — ${t('brush.import_opt_in')}` : item.name}
                   onchange={() => onToggleCatalogPreviewItem(item)}
@@ -865,38 +894,37 @@
           {/each}
         </ul>
       {:else}
-        {#if installedPacks.length > 0}
+        {#if catalogSections.installed.length > 0}
           <div class="section-head">
             <h3 class="section-title">{t('brush.catalog_installed_heading')}</h3>
-            <span class="count-pill">{installedPacks.length}</span>
+            <span class="count-pill">{catalogSections.installed.length}</span>
           </div>
           <ul class="pack-list">
-            {#each installedPacks as pack (pack.id)}
-              <li class="pack-card">
-                <span class="pack-thumb pack-thumb-placeholder" aria-hidden="true">
-                  <Icon name="archive" size={20} />
-                </span>
-                <span class="row-info">
-                  <span class="row-head">
-                    <span class="name">{pack.name}</span>
-                    <span class="version-pill">v{pack.version}</span>
-                  </span>
-                  {#if pack.description}
-                    <span class="detail">{pack.description}</span>
-                  {/if}
-                </span>
+            {#each catalogSections.installed as { pack, previewUrl, update } (pack.id)}
+              {#snippet actions()}
+                {#if update}
+                  <button
+                    class="pack-btn"
+                    type="button"
+                    disabled={catalogAction !== null}
+                    onclick={() => void onInstallCatalogPack(update, true)}
+                  >{catalogAction?.kind === 'install' && catalogAction.id === pack.id
+                      ? t('brush.catalog_downloading')
+                      : t('brush.catalog_update')}</button>
+                {/if}
                 <button
                   class="pack-btn danger"
                   type="button"
-                  disabled={catalogBusyId !== ''}
+                  disabled={catalogAction !== null}
                   onclick={() => void onRemoveInstalledPack(pack)}
                 >{t('brush.catalog_remove')}</button>
-              </li>
+              {/snippet}
+              {@render packCard(pack, previewUrl, 'archive', actions)}
             {/each}
           </ul>
         {/if}
 
-        {#if catalogLoading}
+        {#if catalogLoading || installedPacks === null}
           <div class="catalog-state catalog-loading" role="status">
             <div class="skeleton-list" aria-hidden="true">
               <div class="pack-skeleton"></div>
@@ -927,47 +955,22 @@
               <button class="pack-btn" type="button" onclick={() => (chosenTab = 'import')}>{t('brush.catalog_go_import')}</button>
             </div>
           </div>
-        {:else}
+        {:else if catalogSections.available.length > 0}
           <div class="section-head">
             <h3 class="section-title">{t('brush.catalog_available_heading')}</h3>
-            <span class="count-pill">{catalogPacks.length}</span>
+            <span class="count-pill">{catalogSections.available.length}</span>
           </div>
           <ul class="pack-list">
-            {#each catalogPacks as entry (entry.id)}
-              {@const offer = catalogPackOffer(entry, installedPacks)}
-              <li class="pack-card">
-                {#if entry.previewUrl}
-                  <img class="pack-thumb" src={entry.previewUrl} alt="" />
-                {:else}
-                  <span class="pack-thumb pack-thumb-placeholder" aria-hidden="true"><Icon name="brush" size={20} /></span>
-                {/if}
-                <span class="row-info">
-                  <span class="row-head">
-                    <span class="name">{entry.name}</span>
-                    <span class="version-pill">v{entry.version}</span>
-                  </span>
-                  {#if entry.description}
-                    <span class="detail">{entry.description}</span>
-                  {/if}
-                </span>
-                {#if offer === 'installed'}
-                  <span class="installed-pill">{t('brush.catalog_installed')}</span>
-                {:else}
-                  <button
-                    class="pack-btn"
-                    class:update={offer === 'update'}
-                    type="button"
-                    disabled={catalogBusyId !== ''}
-                    onclick={() => void onInstallCatalogPack(entry, offer === 'update')}
-                  >
-                    {catalogBusyId === entry.id
-                      ? t('brush.catalog_downloading')
-                      : offer === 'update'
-                        ? t('brush.catalog_update')
-                        : t('brush.catalog_install')}
-                  </button>
-                {/if}
-              </li>
+            {#each catalogSections.available as entry (entry.id)}
+              {#snippet actions()}
+                <button
+                  class="pack-btn"
+                  type="button"
+                  disabled={catalogAction !== null}
+                  onclick={() => void onInstallCatalogPack(entry, false)}
+                >{catalogAction?.id === entry.id ? t('brush.catalog_downloading') : t('brush.catalog_install')}</button>
+              {/snippet}
+              {@render packCard(entry, entry.previewUrl, 'brush', actions)}
             {/each}
           </ul>
         {/if}
@@ -1329,8 +1332,7 @@
     color: var(--ink-2);
   }
   .count-pill,
-  .version-pill,
-  .installed-pill {
+  .version-pill {
     font-size: 0.74rem;
     font-weight: 600;
     padding: 0.12rem 0.5rem;
@@ -1339,12 +1341,8 @@
     color: var(--ink-2);
     white-space: nowrap;
   }
-  .pack-card .version-pill,
-  .installed-pill {
+  .pack-card .version-pill {
     background: var(--canvas);
-  }
-  .installed-pill {
-    color: var(--ink);
   }
   .catalog-preview-head {
     display: flex;
@@ -1379,13 +1377,18 @@
     height: 3rem;
     border-radius: var(--r-sm);
     background: var(--canvas);
-    object-fit: cover;
+    object-fit: contain;
   }
   .pack-thumb-placeholder {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--ink-2);
+  }
+  .pack-actions {
+    flex: none;
+    display: grid;
+    gap: 0.35rem;
   }
   .pack-btn {
     flex: none;
@@ -1401,7 +1404,6 @@
     cursor: pointer;
     transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
   }
-  .pack-btn.update,
   .pack-btn.danger {
     color: var(--accent-ink);
   }

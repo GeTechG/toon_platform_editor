@@ -5,16 +5,23 @@ import type { StoredBrushPack } from '../raster-brushes/store';
 export const BRUSH_MANAGER_TABS = ['import', 'catalog', 'export'] as const;
 export type BrushManagerTab = (typeof BRUSH_MANAGER_TABS)[number];
 
-export type CatalogPackOffer = 'install' | 'update' | 'installed';
-
-/** Computes the catalog action for a pack record given currently installed packs. */
-export function catalogPackOffer(
-  entry: Pick<BrushPackCatalogEntry, 'id' | 'version'>,
-  installed: readonly Pick<StoredBrushPack, 'id' | 'version'>[],
-): CatalogPackOffer {
-  const mine = installed.find((pack) => pack.id === entry.id);
-  if (!mine) return 'install';
-  return compareVersions(entry.version, mine.version) > 0 ? 'update' : 'installed';
+export function brushPackCatalogSections(
+  catalog: readonly BrushPackCatalogEntry[],
+  installed: readonly StoredBrushPack[],
+) {
+  const installedIds = new Set(installed.map(({ id }) => id));
+  const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
+  return {
+    installed: installed.map((pack) => {
+      const entry = catalogById.get(pack.id);
+      return {
+        pack,
+        previewUrl: entry?.version === pack.version && entry.catalog === pack.catalogUrl ? entry.previewUrl : undefined,
+        update: entry && compareVersions(entry.version, pack.version) > 0 ? entry : undefined,
+      };
+    }),
+    available: catalog.filter(({ id }) => !installedIds.has(id)),
+  };
 }
 
 /** Keyboard tab cycling for BrushImportDialog (`ArrowLeft`, `ArrowRight`, `Home`, `End`). */

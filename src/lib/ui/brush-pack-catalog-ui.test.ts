@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import {
   CatalogLoadCoordinator,
-  catalogPackOffer,
+  brushPackCatalogSections,
   stepBrushManagerTab,
   type BrushManagerTab,
 } from './brush-pack-catalog-ui';
@@ -30,13 +30,27 @@ const makeStoredPack = (id: string, version: string): StoredBrushPack => ({
 });
 
 describe('Brush pack catalog UI model & accessibility wiring (Seam 5, Task 3.2)', () => {
-  it('computes install / update / installed offer status by numeric semver comparison', () => {
-    const installed = [makeStoredPack('ink', '1.9.0')];
+  it('lists each pack once and offers updates on the installed cards', () => {
+    const previewUrl = 'https://brushes.example/wash.png';
+    const wash = { ...makeCatalogEntry('wash', '1.0.0'), previewUrl };
+    const inkUpdate = makeCatalogEntry('ink', '1.10.0');
+    const chalk = makeCatalogEntry('chalk', '1.0.0');
+    const catalog = [chalk, wash, inkUpdate, makeCatalogEntry('marker', '1.0.0')];
+    const installed = [
+      makeStoredPack('wash', '1.0.0'),
+      makeStoredPack('ink', '1.9.0'),
+      makeStoredPack('marker', '2.0.0'),
+      makeStoredPack('local', '1.0.0'),
+    ];
 
-    expect(catalogPackOffer(makeCatalogEntry('chalk', '1.0.0'), installed)).toBe('install');
-    expect(catalogPackOffer(makeCatalogEntry('ink', '1.9.0'), installed)).toBe('installed');
-    expect(catalogPackOffer(makeCatalogEntry('ink', '1.8.0'), installed)).toBe('installed');
-    expect(catalogPackOffer(makeCatalogEntry('ink', '1.10.0'), installed)).toBe('update');
+    const sections = brushPackCatalogSections(catalog, installed);
+    expect(sections.available).toEqual([chalk]);
+    expect(sections.installed.map(({ pack }) => pack.id)).toEqual(['wash', 'ink', 'marker', 'local']);
+    expect(sections.installed[0].previewUrl).toBe(previewUrl);
+    expect(sections.installed.map(({ update }) => update)).toEqual([undefined, inkUpdate, undefined, undefined]);
+
+    const afterRemovingInk = brushPackCatalogSections(catalog, installed.filter(({ id }) => id !== 'ink'));
+    expect(afterRemovingInk.available).toEqual([chalk, inkUpdate]);
   });
 
   it('cycles manager tabs with ArrowLeft, ArrowRight, Home, and End for keyboard navigation', () => {
