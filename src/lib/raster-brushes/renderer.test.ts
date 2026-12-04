@@ -374,6 +374,59 @@ function pixelAt(buf: Uint8ClampedArray, width: number, x: number, y: number): [
 }
 
 describe('Canvas 2D dab renderer pixel math', () => {
+  it('keeps the diagonal edge of a flat wash stroke from forming steps wider than a few pixels', () => {
+    const preset = makePreset({
+      size: { default: 60, min: 1, max: 100 },
+      tip: { kind: 'procedural', shape: 'square', hardness: 1, aspect: 0.22, angleDeg: 0, anchor: [0.5, 0.5], antiAlias: true },
+      stroke: { ...makePreset().stroke, spacing: 0.08, minSpacingPx: 1 },
+      paint: { mode: 'wash', op: 'normal', flow: 1, opacity: 1, washAccumulation: 'max' },
+    });
+    const stroke = new StrokeInterpolator(preset);
+    stroke.push({ x: 32.5, y: 32.5, pointerType: 'mouse' });
+    stroke.push({ x: 128.5, y: 80.5, pointerType: 'mouse' });
+    stroke.finish();
+
+    const width = 164;
+    const height = 90;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    renderDabsToRgba(pixels, width, height, stroke.dabs(), 0, stroke.count, preset, '#132231');
+
+    // A 1:2 diagonal advances by one row for every two columns. Sampling
+    // the edge in the middle of the stroke allows for one column of rounding.
+    const scanRows = Array.from({ length: height }, (_, y) => y);
+    const rows = Array.from({ length: 40 }, (_, column) => {
+      const x = 75 + column;
+      return scanRows.find((y) => pixelAt(pixels, width, x, y)[3] >= 128);
+    });
+    expect(rows.every((row) => row !== undefined)).toBe(true);
+    expect(rows.every((row, i) => i < 3 || row !== rows[i - 3])).toBe(true);
+  });
+
+  it('uses pixel coverage for a hard flat wash tip when anti-aliasing is enabled', () => {
+    const dabs = makeDabBuffer([{ x: 4.75, y: 4.5, size: 8, opacity: 1, flow: 1 }]);
+    const preset = makePreset({
+      tip: { kind: 'procedural', shape: 'square', hardness: 1, aspect: 1, angleDeg: 0, anchor: [0.5, 0.5], antiAlias: true },
+      paint: { mode: 'wash', op: 'normal', flow: 1, opacity: 1, washAccumulation: 'max' },
+    });
+    const pixels = new Uint8ClampedArray(10 * 10 * 4);
+    renderDabsToRgba(pixels, 10, 10, dabs, 0, 1, preset, '#132231');
+    expect([0, 1, 8, 9].map((x) => pixelAt(pixels, 10, x, 4)[3])).toEqual([64, 255, 191, 0]);
+
+    const scratch = new Uint8ClampedArray(pixels.length);
+    const ctx = {
+      canvas: { width: 10, height: 10 },
+      getImageData: () => ({ data: scratch.slice() }),
+      putImageData: (image: ImageData) => { scratch.set(image.data); },
+    } as unknown as DabCanvasTarget;
+    renderDabsToCanvas2D(ctx, dabs, 0, 1, preset, '#132231', { maskMode: 'wash-scratch' });
+    expect(scratch).toEqual(pixels);
+
+    const sharpPreset = { ...preset, tip: { ...preset.tip, antiAlias: false } };
+    pixels.fill(0);
+    renderDabsToRgba(pixels, 10, 10, dabs, 0, 1, sharpPreset, '#132231');
+    expect([0, 1, 8, 9].map((x) => pixelAt(pixels, 10, x, 4)[3])).toEqual([0, 255, 255, 0]);
+  });
+
   it('keeps only the strongest overlapping dab in a maximum-coverage wash', () => {
     const dabs = makeDabBuffer([0.4, 0.7, 0.6].map((flow) => ({
       x: 4.5, y: 4.5, size: 8, opacity: 0.5, flow,

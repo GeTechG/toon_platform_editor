@@ -1275,6 +1275,15 @@ export class StrokeInterpolator {
       const step = denom > 1e-6 ? 1 / denom : Math.max(sx, sy);
       return Math.max(minSpacing, step);
     }
-    return Math.max(minSpacing, dabSize * this.preset.stroke.spacing * spacingMult);
+    const spacing = this.preset.stroke.spacing * spacingMult;
+    const { tip, paint, maskingBrush, sharpness, texture } = this.preset;
+    const smoothFlatWash = tip.kind === 'procedural' && tip.shape === 'square' && tip.antiAlias && hardness >= 0.95
+      && paint.washAccumulation === 'max' && paint.op === 'normal'
+      && spacing <= 0.1 && scatterScale <= 0 && !maskingBrush && !sharpness && !texture;
+    // For a close-spaced flat tip, the short side limits how far the tip can
+    // move before its corners leave visible steps. Cap the density increase
+    // at fourfold. Max-coverage wash can overlap more without building opacity.
+    const spacingScale = smoothFlatWash ? Math.max(0.25, effectiveAspect) : 1;
+    return Math.max(minSpacing, dabSize * spacing * spacingScale);
   }
 }

@@ -171,13 +171,43 @@ export function sampleProceduralAlpha(
   shape: ProceduralTipShape,
   hardness: number,
 ): number {
-  const d = shape === 'square'
+  return proceduralAlphaAtDistance(proceduralDistance(nx, ny, shape), hardness);
+}
+
+function proceduralDistance(nx: number, ny: number, shape: ProceduralTipShape): number {
+  return shape === 'square'
     ? Math.max(Math.abs(nx), Math.abs(ny))
-    : Math.hypot(nx, ny);
+    : Math.sqrt(nx * nx + ny * ny);
+}
+
+function proceduralAlphaAtDistance(d: number, hardness: number): number {
   if (d >= 1) return 0;
   if (hardness >= 0.999 || d <= hardness) return 1;
   const t = (d - hardness) / (1 - hardness);
   return 1 - t * t * (3 - 2 * t);
+}
+
+const PROCEDURAL_FINE_OFFSETS = [-0.375, -0.125, 0.125, 0.375];
+const PROCEDURAL_COARSE_OFFSETS = [-0.25, 0.25];
+
+function sampleProceduralPixelAlpha(
+  nx: number,
+  ny: number,
+  shape: ProceduralTipShape,
+  hardness: number,
+  sampleOffsets: Float64Array,
+  sampleCount: number,
+  pixelReach: number,
+): number {
+  const d = proceduralDistance(nx, ny, shape);
+  if (d - pixelReach >= 1) return 0;
+  if (d + pixelReach <= hardness) return 1;
+
+  let alpha = 0;
+  for (let i = 0; i < sampleCount * 2; i += 2) {
+    alpha += sampleProceduralAlpha(nx + sampleOffsets[i], ny + sampleOffsets[i + 1], shape, hardness);
+  }
+  return alpha / sampleCount;
 }
 
 function erfApprox(x: number): number {
@@ -986,6 +1016,7 @@ function stampDabsIntoRgba(
   const [texOffX, texOffY] = texCfg && texMask
     ? resolveTextureStrokeOffset(texCfg, texMask.width, texMask.height, transform?.strokeSeed ?? 0)
     : [0, 0];
+  let sampleOffsets: Float64Array | undefined;
 
   for (let i = fromIndex; i < toIndex; i++) {
     const o = i * DAB_STRIDE;
@@ -1050,6 +1081,29 @@ function stampDabsIntoRgba(
     const hasMaskNoise = tip.kind === 'procedural' && ((tip.density !== undefined && tip.density < 1) || (tip.randomness !== undefined && tip.randomness > 0));
     const extProc = tip.kind === 'procedural' && usesExtendedProceduralMask(tip, softness);
     const supersample = tip.kind === 'procedural' && tip.antiAlias && (widthPx < 10 || heightPx < 10) && extProc ? 3 : 1;
+    // A hard edge or a narrow falloff needs pixel coverage. A wide gradient
+    // already changes smoothly between pixel centers.
+    const falloffWidth = Math.min(halfW, halfH) * (1 - hardness);
+    const sampleBasicMask = tip.kind === 'procedural' && tip.antiAlias && !extProc && !sharpActive && falloffWidth < 6;
+    const pixelSamples = sampleBasicMask ? (sampleOffsets ??= new Float64Array(PROCEDURAL_FINE_OFFSETS.length ** 2 * 2)) : undefined;
+    let pixelReach = 0;
+    let sampleCount = 0;
+    if (pixelSamples && tip.kind === 'procedural') {
+      const offsets = falloffWidth < 2 ? PROCEDURAL_FINE_OFFSETS : PROCEDURAL_COARSE_OFFSETS;
+      const sx = (mirrorFlags & 1 ? -1 : 1) / halfW;
+      const sy = (mirrorFlags & 2 ? -1 : 1) / halfH;
+      let index = 0;
+      for (const y of offsets) {
+        for (const x of offsets) {
+          pixelSamples[index++] = (x * cos - y * sin) * sx;
+          pixelSamples[index++] = (x * sin + y * cos) * sy;
+        }
+      }
+      sampleCount = index / 2;
+      const halfPixel = (Math.abs(cos) + Math.abs(sin)) * 0.5;
+      pixelReach = proceduralDistance(halfPixel / halfW, halfPixel / halfH, tip.shape);
+    }
+    const skipOutsideTip = !pixelSamples && !(tip.kind === 'procedural' && (tip.spikes ?? 2) > 2);
 
     for (let py = minY; py <= maxY; py++) {
       const dy = py + 0.5 - cy;
@@ -1062,7 +1116,7 @@ function stampDabsIntoRgba(
 
         const u = rx / (halfW * 2) + anchorX;
         const v = ry / (halfH * 2) + anchorY;
-        if (!(tip.kind === 'procedural' && (tip.spikes ?? 2) > 2) && (u < 0 || u > 1 || v < 0 || v > 1)) continue;
+        if (skipOutsideTip && (u < 0 || u > 1 || v < 0 || v > 1)) continue;
 
         let sr = dabR;
         let sg = dabG;
@@ -1090,7 +1144,9 @@ function stampDabsIntoRgba(
           } else {
             const nx = u * 2 - 1;
             const ny = v * 2 - 1;
-            tipAlpha = sampleProceduralAlpha(nx, ny, tip.shape, hardness);
+            tipAlpha = pixelSamples
+              ? sampleProceduralPixelAlpha(nx, ny, tip.shape, hardness, pixelSamples, sampleCount, pixelReach)
+              : sampleProceduralAlpha(nx, ny, tip.shape, hardness);
           }
           if (hasMaskNoise && tipAlpha > 0) {
             const nxNoise = Math.round(px) - noiseOriginX;
