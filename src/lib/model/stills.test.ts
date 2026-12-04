@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import type { Frame, ToonDocument } from '../format/types';
-import { stillStart, stills } from './stills';
+import { nextStill, stillStart, stills } from './stills';
 
 const drawing = (x: number): Frame => ({ strokes: [{ points: [x, 0, x + 8, 0], tool_id: 0 }] });
 /** A layer per string: a letter is a drawing, `.` a continuation. */
@@ -46,6 +46,12 @@ describe('the stills of a film', () => {
 });
 
 describe('the still a tick belongs to', () => {
+  it('prepares the next new drawing across held ticks and wraps at the end', () => {
+    const doc = film('A...B..', 'a......');
+    expect([0, 2, 4, 6].map((tick) => nextStill(doc, tick))).toEqual([4, 4, 0, 0]);
+    expect(nextStill(film('A....', 'a....'), 0)).toBe(0);
+  });
+
   it('is the tick it begins on: a pause in every layer is one still', () => {
     const doc = film('A...B', 'a...b');
     expect([0, 1, 2, 3, 4].map((t) => stillStart(doc, t))).toEqual([0, 0, 0, 0, 4]);

@@ -282,7 +282,8 @@ describe('the live stroke is added to, not redrawn', () => {
   });
 
   it('reseeds the buffer when anything under the line changes', () => {
-    const seed = compose.match(/const seed = [^;]*\n[^;]*;/)?.[0] ?? '';
+    const seed = compose.match(/#rasterViewKey\(width: number[^}]*\n    return [^;]*;/)?.[0] ?? '';
+    expect(compose).toContain('${live.id}:${this.#rasterViewKey(width, height, viewport)}:${this.#pendingSeed}');
     expect(seed).toContain('this.#serial');
     expect(seed).toContain('viewport.scale');
     expect(seed).toContain('viewport.panX');

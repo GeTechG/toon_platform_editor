@@ -222,26 +222,32 @@ export class Canvas2DSheetComposer implements SheetComposer {
     const ctx = stageEl.getContext('2d') as unknown as Stage2DCtx | null;
     if (!ctx) return false;
 
-    this.#sheetEl = ensureCanvasSize(this.#sheetEl, sheetWidth, sheetHeight);
-    const sheetCtx = this.#sheetEl.getContext('2d') as unknown as Stage2DCtx | null;
-    if (!sheetCtx) return false;
-
-    sheetCtx.setTransform(1, 0, 0, 1, 0, 0);
-    sheetCtx.clearRect(0, 0, sheetWidth, sheetHeight);
-
-    const kept = playbackKey
-      ? this.#playback?.get(playbackKey.doc, sheetWidth, sheetHeight, playbackKey.key)
+    let source = !playbackKey && scene.doc.layers[scene.activeLayer]?.kind === 'raster'
+      ? this.frameComposer.directLayerSource(sheetWidth, sheetHeight, scene)
       : undefined;
-    if (kept) {
-      if ('close' in kept) {
-        sheetCtx.drawImage(kept, 0, 0);
+    if (!source) {
+      this.#sheetEl = ensureCanvasSize(this.#sheetEl, sheetWidth, sheetHeight);
+      const sheetCtx = this.#sheetEl.getContext('2d') as unknown as Stage2DCtx | null;
+      if (!sheetCtx) return false;
+      source = this.#sheetEl;
+
+      sheetCtx.setTransform(1, 0, 0, 1, 0, 0);
+      sheetCtx.clearRect(0, 0, sheetWidth, sheetHeight);
+
+      const kept = playbackKey
+        ? this.#playback?.get(playbackKey.doc, sheetWidth, sheetHeight, playbackKey.key)
+        : undefined;
+      if (kept) {
+        if ('close' in kept) {
+          sheetCtx.drawImage(kept, 0, 0);
+        } else {
+          sheetCtx.putImageData(kept, 0, 0);
+        }
       } else {
-        sheetCtx.putImageData(kept, 0, 0);
-      }
-    } else {
-      this.frameComposer.compose(sheetCtx as unknown as ComposeTarget, sheetWidth, sheetHeight, scene);
-      if (playbackKey) {
-        this.#playback?.keep(playbackKey.doc, sheetWidth, sheetHeight, playbackKey.key, playbackKey.total, this.#sheetEl, sheetCtx);
+        this.frameComposer.compose(sheetCtx as unknown as ComposeTarget, sheetWidth, sheetHeight, scene);
+        if (playbackKey) {
+          this.#playback?.keep(playbackKey.doc, sheetWidth, sheetHeight, playbackKey.key, playbackKey.total, this.#sheetEl, sheetCtx);
+        }
       }
     }
 
@@ -258,7 +264,7 @@ export class Canvas2DSheetComposer implements SheetComposer {
       setTurnedTransform(ctx, present.stretch, present.angle, present.sheetX, present.sheetY);
       ctx.imageSmoothingEnabled = present.stretch < 2;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(this.#sheetEl, 0, 0);
+      ctx.drawImage(source, 0, 0);
       if (present.gridStep >= 4) {
         setTurnedTransform(ctx, 1, present.angle, present.sheetX, present.sheetY);
         drawCanvasPixelGrid(ctx, present.sheetX, present.sheetY, present.sheetW, present.sheetH, present.gridStep);

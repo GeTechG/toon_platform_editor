@@ -1,8 +1,8 @@
 import { webpStill } from '../export/webp';
-import { prepareBlurPixels, type BlurPixelJob } from './raster-blur-pixels';
+import { encodeRasterDab, type EncodedRasterDab, type RasterDabPixelJob } from './raster-pixels';
 
 type Request = { receive: (reply: Reply) => void; reject: (error: Error) => void };
-type Reply = { id: number; bytes?: Uint8Array<ArrayBuffer>; blurPixels?: ArrayBuffer | null; error?: string };
+type Reply = { id: number; bytes?: Uint8Array<ArrayBuffer>; dabResult?: EncodedRasterDab; error?: string };
 
 class RasterWorkerUnavailableError extends Error {}
 
@@ -103,27 +103,27 @@ export async function encodeRasterPixels(
   return new Uint8Array(await webpStill(null, () => pixels, 1));
 }
 
-export async function prepareBlurPixelsOffThread(job: BlurPixelJob): Promise<Uint8ClampedArray<ArrayBuffer> | null> {
+export async function encodeRasterDabOffThread(job: RasterDabPixelJob): Promise<EncodedRasterDab> {
   const background = encoder();
-  if (!background) return prepareBlurPixels(job);
+  if (!background) return encodeRasterDab(job);
   const id = ++sequence;
   let sent = false;
   try {
-    return await new Promise<Uint8ClampedArray<ArrayBuffer> | null>((resolve, reject) => {
+    return await new Promise<EncodedRasterDab>((resolve, reject) => {
       requests.set(id, {
-        receive: ({ blurPixels, error }) => {
-          if (blurPixels === undefined) reject(new Error(error ?? 'Raster blur failed'));
-          else resolve(blurPixels === null ? null : new Uint8ClampedArray(blurPixels));
+        receive: ({ dabResult, error }) => {
+          if (!dabResult) reject(new Error(error ?? 'Raster brush failed'));
+          else resolve(dabResult);
         },
         reject,
       });
       // The pending preview still uses these dabs while the commit writes the cel.
-      background.postMessage({ id, kind: 'blur', job });
+      background.postMessage({ id, kind: 'dab-commit', job });
       sent = true;
     });
   } catch (error) {
     requests.delete(id);
     if (sent && !(error instanceof RasterWorkerUnavailableError)) throw error;
-    return prepareBlurPixels(job);
+    return encodeRasterDab(job);
   }
 }

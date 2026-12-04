@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { createDocument } from '../model/operations';
+import { addLayer, createDocument } from '../model/operations';
 import { DAB_FLOW, DAB_HARDNESS, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from '../raster-brushes/interpolator';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { FrameComposer, type ComposeBuffer, type ComposeTarget, type FrameScene } from './frame-compose';
@@ -127,6 +127,60 @@ function createFakeComposerHarness() {
 }
 
 describe('FrameComposer ordered pending raster preview', () => {
+  it('can present one plain raster layer directly, including its pending and live paint', () => {
+    const { factory, target, draws } = createFakeComposerHarness();
+    const composer = new FrameComposer(factory);
+    const doc = createDocument();
+    const activeLayer = addLayer(doc, 1, false, 'raster');
+    const viewport = { scale: 1 / 8, dpr: 1 };
+    const scene: FrameScene = { doc, frame: 0, activeLayer, viewport, tools: doc.tools,
+      pendingOps: [{ key: 'pending', mode: 'direct', paint: (ctx) => ctx.fill() }],
+      live: { id: 4, incremental: { count: 1, paintRange: (ctx) => ctx.stroke() } } };
+    const source = composer.directLayerSource(64, 64, scene);
+    const liveBuffer = draws.find((draw) => draw.op === 'stroke')!.bufferId;
+    expect((source as unknown as { __bufferId: number } | undefined)?.__bufferId).toBe(liveBuffer);
+    expect(draws.some((draw) => draw.bufferId === 0)).toBe(false);
+    composer.compose(target, 64, 64, scene);
+    expect(draws.at(-1)?.srcBufferId).toBe(liveBuffer);
+    expect(composer.directLayerSource(64, 64, { ...scene, alpha: 0.5 })).toBeUndefined();
+    doc.layers[activeLayer].opacity = 50;
+    expect(composer.directLayerSource(64, 64, scene)).toBeUndefined();
+  });
+
+  it('keeps the painted live stroke and renders only its tail when it joins the same pending stack', () => {
+    const { factory, target, draws } = createFakeComposerHarness();
+    const composer = new FrameComposer(factory);
+    const doc = createDocument();
+    const viewport = { scale: 1 / 8, dpr: 1 };
+    const ranges: Array<[number, number]> = [];
+    const paintRange = (ctx: Canvas2DLike, from: number, to: number) => {
+      ranges.push([from, to]);
+      ctx.fill();
+    };
+    const repaintPrefix = { key: 'first', mode: 'direct' as const, paint: () => prefixCalls++ };
+    let prefixCalls = 0;
+    let replayCalls = 0;
+    const scene: FrameScene = { doc, frame: 0, activeLayer: 0, viewport, tools: doc.tools,
+      pendingOps: [repaintPrefix], live: { id: 7, incremental: { count: 3, rebuildVersion: 1, paintRange } } };
+    composer.compose(target, 64, 64, scene);
+    const liveBuffer = draws.find((draw) => draw.op === 'fill')!.bufferId;
+    const finished = {
+      key: 'finished', mode: 'direct' as const, paint: () => replayCalls++,
+      fromLive: { id: 7, incremental: { count: 4, rebuildVersion: 1, paintRange } },
+    };
+    const next = { ...scene, live: null, pendingOps: [repaintPrefix, finished] };
+    draws.length = 0;
+    composer.compose(target, 64, 64, next);
+    expect(ranges).toEqual([[0, 3], [3, 4]]);
+    expect(prefixCalls).toBe(1);
+    expect(replayCalls).toBe(0);
+    expect(draws.some((draw) => draw.bufferId === 0 && draw.srcBufferId === liveBuffer)).toBe(true);
+
+    composer.invalidate();
+    composer.compose(target, 64, 64, { ...next, viewport: { ...viewport, scale: 0.25 } });
+    expect(replayCalls).toBe(1);
+  });
+
   it('applies paint -> erase -> paint in order using positive erase mask -> destination-out before layer opacity/blend', () => {
     const { factory, target, draws, buffers } = createFakeComposerHarness();
     const composer = new FrameComposer(factory);

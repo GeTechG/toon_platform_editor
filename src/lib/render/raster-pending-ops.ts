@@ -13,7 +13,7 @@ import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderStrokesLayer, type Canvas2DLike } from './canvas2d';
 import type { Viewport } from './contract';
 import type { LiveIncremental, PendingLayerOp } from './frame-compose';
-import { isRasterEraserTool } from './raster-paint';
+import { isRasterEraserTool, type DabStrokeCommitPayload } from './raster-paint';
 
 /** Compact frozen raster operation queued for ordered preview on the active cell. */
 export type PendingRasterOp =
@@ -31,6 +31,7 @@ export type PendingRasterOp =
       readonly maskingDabs?: Float32Array;
       readonly maskingCount?: number;
       readonly strokeSeed?: number;
+      readonly livePreview?: DabStrokeCommitPayload['livePreview'];
       readonly resolveStamp?: (pipeFrame: number) => CanvasImageSource | null;
     }
   | {
@@ -101,9 +102,14 @@ export function buildPendingLayerOps(
       const hasMasking = Boolean(op.preset.maskingBrush && op.maskingDabs && (op.maskingCount ?? 0) > 0);
       const blendOp = erase ? 'destination-out' : (op.preset.paint.blendOp ?? 'source-over');
       if ((!wash && !erase) || isCopy) {
+        const fromLive = op.preset.paint.op === 'blur' && op.livePreview ? {
+          id: op.livePreview.id,
+          incremental: buildLiveDabIncremental({ ...op, rebuildVersion: op.livePreview.rebuildVersion }, viewport),
+        } : undefined;
         out.push({
           key: `d${op.id}:${op.count}`,
           mode: 'direct',
+          fromLive,
           blendOp: !isCopy && blendOp !== 'source-over' ? blendOp : undefined,
           paint: (ctx: Canvas2DLike) => {
             ctx.setTransform(1, 0, 0, 1, 0, 0);

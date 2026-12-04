@@ -3,6 +3,7 @@ import { FIXED_POINT_SCALE } from '../format/constants';
 import { SQUARE_STAMP, type RasterCel } from '../format/types';
 import { createDocument, addLayer, addStroke, moveLayer, replaceRasterCel } from '../model/operations';
 import { resolveCell } from '../model/cells';
+import { encodeLosslessWebp } from '../raster-brushes/import/webp-codec';
 import { DAB_FLOW, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from '../raster-brushes/interpolator';
 import { resolveQueuedRasterFill, runRasterFillOffThread } from '../tools/raster-fill-runner';
 import {
@@ -109,6 +110,12 @@ describe('cropRgba and alphaBounds', () => {
   });
 });
 
+async function testRasterAsset(width: number, height: number, pixel: readonly number[]): Promise<Blob> {
+  const data = new Uint8ClampedArray(width * height * 4);
+  data.set(pixel);
+  return new Blob([new Uint8Array(await encodeLosslessWebp(width, height, data))], { type: 'image/webp' });
+}
+
 describe('readRasterFillBuffers (native resolution above display cache budget)', () => {
   test('decodes target and 6 full-sheet 1920x1920 reference cels at native 1:1 with max 1 open bitmap', async () => {
     // 6 distinct 1920x1920 cels = ~88 MiB decoded (> 64 MiB display cache budget).
@@ -134,6 +141,7 @@ describe('readRasterFillBuffers (native resolution above display cache budget)',
 
     // Lightweight pixel-backing surface storing only a sample of written pixels
     const buffers = await readRasterFillBuffers(doc, targetLayer, 0, true, {
+      readTargetAsset: () => testRasterAsset(1920, 1920, [123, 45, 67, 255]),
       decodeCel: async (cel) => {
         open++;
         maxOpen = Math.max(maxOpen, open);
@@ -223,6 +231,7 @@ describe('readRasterFillBuffers (native resolution above display cache budget)',
     let nextId = 0;
 
     const buffers = await readRasterFillBuffers(doc, rasterIdx, 0, true, {
+      readTargetAsset: () => testRasterAsset(4, 4, [255, 0, 0, 255]),
       decodeCel: async (cel) => ({
         width: cel.width,
         height: cel.height,
@@ -296,46 +305,6 @@ describe('readRasterFillBuffers (native resolution above display cache budget)',
     expect(doc.layers.indexOf(targetRow)).toBe(1);
     expect(doc.layers[0]).not.toBe(targetRow);
 
-    const makeSurface = (w: number, h: number) => {
-      const data = new Uint8ClampedArray(w * h * 4);
-      const ctx = {
-        canvas: { width: w, height: h },
-        globalCompositeOperation: 'source-over' as GlobalCompositeOperation,
-        globalAlpha: 1,
-        lineWidth: 1,
-        strokeStyle: '#000000',
-        fillStyle: '#000000',
-        lineCap: 'round',
-        lineJoin: 'round',
-        setTransform() {},
-        clearRect() { data.fill(0); },
-        fillRect() {},
-        drawImage(image: unknown) {
-          const img = image as { hash?: string };
-          const red = img.hash === 'target-cel' ? 11 : img.hash === 'other-cel' ? 22 : 0;
-          if (red > 0) {
-            // Paint leftmost 2x2 block (x=0..1, y=0..1) so x=5,y=0 remains transparent for flood fill
-            for (let y = 0; y < 2; y++) {
-              for (let x = 0; x < 2; x++) {
-                const i = (y * w + x) * 4;
-                data[i] = red; data[i + 1] = 0; data[i + 2] = 0; data[i + 3] = 255;
-              }
-            }
-          }
-        },
-        beginPath() {},
-        arc() {},
-        stroke() {},
-        fill() {},
-        moveTo() {},
-        lineTo() {},
-        quadraticCurveTo() {},
-        bezierCurveTo() {},
-        getImageData: () => ({ data: new Uint8ClampedArray(data) }),
-      };
-      return { width: w, height: h, getContext: () => ctx };
-    };
-
     const locateTarget = () => {
       const layerIndex = doc.layers.indexOf(targetRow);
       if (layerIndex < 0) return null;
@@ -350,8 +319,7 @@ describe('readRasterFillBuffers (native resolution above display cache budget)',
       null,
       async (target) => {
         const fresh = await readRasterFillBuffers(doc, target.layerIndex, target.frameIndex, false, {
-          decodeCel: async (cel) => ({ width: cel.width, height: cel.height, hash: cel.hash, close() {} } as unknown as { width: number; height: number; close(): void }),
-          createSurface: makeSurface,
+          readTargetAsset: (hash) => testRasterAsset(2, 2, [hash === 'target-cel' ? 11 : 22, 0, 0, 255]),
         });
         if (!fresh) return null;
         const res = await runRasterFillOffThread(

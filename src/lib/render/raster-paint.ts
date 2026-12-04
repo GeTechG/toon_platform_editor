@@ -8,10 +8,13 @@ import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operati
 import { blurDabSampleBounds, hasBlurColorDabs } from '../raster-brushes/blur';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
 import type { PinnedRasterStroke } from '../raster-brushes/pinning';
-import { dabStreamBounds, hasDynamicWashOpacity, renderDabsToCanvas2D, type DabCanvasTarget, type DabTipPixels } from '../raster-brushes/renderer';
+import { compositeDestinationOut, compositeSourceOver, dabStreamBounds, parseHexColor, type DabTipPixels } from '../raster-brushes/renderer';
 import type { DabPaintOp, RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
-import { encodeRasterPixels, prepareBlurPixelsOffThread } from './raster-encode';
+import { encodeRasterPixels, encodeRasterDabOffThread } from './raster-encode';
+import { alphaBounds, cropRgba, readRasterPixelArea } from './raster-pixels';
+
+export { alphaBounds, cropRgba } from './raster-pixels';
 
 export class RasterMemoryLimitError extends Error {
   constructor(
@@ -37,6 +40,7 @@ export interface DabStrokeCommitPayload {
   readonly maskingCount?: number;
   readonly strokeSeed?: number;
   readonly pinned?: PinnedRasterStroke;
+  readonly livePreview?: { readonly id: number; readonly rebuildVersion: number };
 }
 
 export interface Rect {
@@ -101,40 +105,7 @@ export function rasterStrokeArea(
   return area;
 }
 
-export function alphaBounds(data: { readonly data: Uint8ClampedArray; readonly width: number; readonly height: number }): Rect | undefined {
-  const { width, height } = data;
-  let left = width, top = height, right = -1, bottom = -1;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (data.data[(y * width + x) * 4 + 3] === 0) continue;
-      left = Math.min(left, x);
-      top = Math.min(top, y);
-      right = Math.max(right, x);
-      bottom = y;
-    }
-  }
-  if (right < 0) return undefined;
-  return { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
-}
-
 export type RasterPaint = { changed: false } | { changed: true; cel?: RasterCel; blob?: Blob };
-
-export function cropRgba(
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  rect: Rect,
-): Uint8ClampedArray {
-  if (rect.x === 0 && rect.y === 0 && rect.width === width && rect.height === height) {
-    return data;
-  }
-  const out = new Uint8ClampedArray(rect.width * rect.height * 4);
-  for (let row = 0; row < rect.height; row++) {
-    const start = ((rect.y + row) * width + rect.x) * 4;
-    out.set(data.subarray(start, start + rect.width * 4), row * rect.width * 4);
-  }
-  return out;
-}
 
 export interface RasterFillBuffers {
   readonly width: number;
@@ -160,6 +131,7 @@ interface RasterFillSurface {
 
 export interface ReadRasterFillDeps {
   readonly decodeCel?: (cel: RasterCel) => Promise<NativeRasterBitmap>;
+  readonly readTargetAsset?: typeof readRasterAsset;
   readonly createSurface?: (width: number, height: number) => RasterFillSurface;
   readonly deviceMemory?: number;
 }
@@ -200,6 +172,14 @@ export async function readRasterFillBuffers(
   if (!bucketAdmitted.ok) {
     throw new RasterMemoryLimitError('bucket-sheet', bucketAdmitted.bytes, bucketAdmitted.limitBytes);
   }
+  const targetCel = activeCell.raster;
+  const readTargetAsset = deps.readTargetAsset ?? readRasterAsset;
+  const blob = targetCel && await readTargetAsset(targetCel.hash);
+  if (targetCel && !blob) throw new Error('Raster drawing is unavailable');
+  const target = await readRasterPixelArea({ x: 0, y: 0, width, height },
+    targetCel && blob ? { rect: targetCel, blob } : undefined);
+  if (!wholeCanvas) return { width, height, target, source: target, targetCel };
+
   const decodeCel = deps.decodeCel ?? decodeNativeRasterCel;
   const createSurface = deps.createSurface ?? defaultFillSurface;
 
@@ -239,29 +219,8 @@ export async function readRasterFillBuffers(
     };
     const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
 
-    // 1. Decode active target cel at exact 1:1 native pixels (no cache downscale).
-    clear();
-    if (activeCell.raster) {
-      const bitmap = await decodeCel(activeCell.raster);
-      try {
-        ctx.drawImage(
-          bitmap as unknown as CanvasImageSource,
-          activeCell.raster.x,
-          activeCell.raster.y,
-          activeCell.raster.width,
-          activeCell.raster.height,
-        );
-      } finally {
-        bitmap.close();
-      }
-    }
-    const target = new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data);
-
-    if (!wholeCanvas) {
-      return { width, height, target, source: target, targetCel: activeCell.raster };
-    }
-
-    // 2. Render visible reference stack at native 1:1 resolution, one cel at a time.
+    // Decode visible reference layers one at a time at native resolution.
+    // Canvas is used for sampling the stack, never as the editable target.
     const shown = doc.layers.filter((layer) => !layer.hidden);
     const drawStack = async (onPaper: boolean): Promise<void> => {
       clear();
@@ -320,7 +279,7 @@ export async function readRasterFillBuffers(
         }
       }
     }
-    return { width, height, target, source, targetCel: activeCell.raster };
+    return { width, height, target, source, targetCel };
   } finally {
     for (const surface of surfaces) {
       surface.width = 0;
@@ -335,38 +294,32 @@ export async function paintRasterPixels(
   height: number,
   previous: RasterCel | undefined,
 ): Promise<RasterPaint> {
-  return encodeRasterArea(pixels, { x: 0, y: 0, width, height }, previous);
+  // The write queue still presents the fill result while the stored cel decodes.
+  return encodeRasterArea(pixels, { x: 0, y: 0, width, height }, previous, true);
 }
 
 async function encodeRasterArea(
   pixels: Uint8ClampedArray, { x, y, width, height }: Rect, previous: RasterCel | undefined,
+  preserveInput = false,
 ): Promise<RasterPaint> {
   const crop = alphaBounds({ data: pixels, width, height });
   if (!crop) return { changed: previous !== undefined };
   const cropped = cropRgba(pixels, width, height, crop);
+  const data = (!preserveInput || cropped !== pixels) && cropped.buffer instanceof ArrayBuffer
+    ? new Uint8ClampedArray(cropped.buffer, cropped.byteOffset, cropped.length)
+    : new Uint8ClampedArray(cropped);
   const imageData = typeof ImageData !== 'undefined'
-    ? new ImageData(new Uint8ClampedArray(cropped), crop.width, crop.height)
-    : ({ data: cropped, width: crop.width, height: crop.height } as ImageData);
+    ? new ImageData(data, crop.width, crop.height)
+    : ({ data, width: crop.width, height: crop.height } as ImageData);
   const bytes = await encodeRasterPixels(imageData);
-  const hash = await hashRasterBytes(bytes.buffer);
-  const cel = { hash, x: x + crop.x, y: y + crop.y, width: crop.width, height: crop.height };
-  if (sameRasterCel(cel, previous)) return { changed: false };
-  return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
+  return storedRasterCel({ ...crop, x: x + crop.x, y: y + crop.y }, bytes, previous);
 }
 
-async function paintBlurRasterDabs(
-  area: Rect, previous: RasterCel | undefined, payload: DabStrokeCommitPayload,
-  readAsset: (hash: string) => Promise<Blob | undefined>,
-): Promise<RasterPaint> {
-  let source;
-  if (previous) {
-    const blob = await readAsset(previous.hash);
-    if (!blob) throw new Error('Raster drawing is unavailable');
-    source = { rect: previous, blob };
-  }
-  const { dabs, count, preset, color } = payload;
-  const pixels = await prepareBlurPixelsOffThread({ area, source, dabs, count, preset, color });
-  return pixels ? encodeRasterArea(pixels, area, previous) : { changed: false };
+async function storedRasterCel(bounds: Rect, bytes: Uint8Array<ArrayBuffer>, previous: RasterCel | undefined): Promise<RasterPaint> {
+  const hash = await hashRasterBytes(bytes.buffer);
+  const cel = { ...bounds, hash };
+  if (sameRasterCel(cel, previous)) return { changed: false };
+  return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
 }
 
 export function rasterDabArea(
@@ -403,8 +356,6 @@ export async function paintRasterDabs(
   readAsset: (hash: string) => Promise<Blob | undefined> = readRasterAsset,
 ): Promise<RasterPaint> {
   const { op } = payload.preset.paint;
-  const erase = op === 'erase';
-  const wash = payload.preset.paint.mode === 'wash';
   const sheet = rasterSheetSize(doc);
   const depositsColor = op === 'blur' && hasBlurColorDabs(sheet, payload.dabs, payload.count,
     payload.preset.paint.blurColor ?? 0, Boolean(payload.preset.dynamics?.blurColor));
@@ -418,115 +369,16 @@ export async function paintRasterDabs(
     throw new RasterMemoryLimitError('work-rect', admitted.bytes, admitted.limitBytes);
   }
 
-  if (op === 'blur') return paintBlurRasterDabs(area, previous, payload, readAsset);
-
-  const canvas = typeof OffscreenCanvas !== 'undefined'
-    ? new OffscreenCanvas(area.width, area.height)
-    : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
-  let scratch: HTMLCanvasElement | OffscreenCanvas | undefined;
-  try {
-    const ctx = canvas.getContext('2d', { willReadFrequently: true }) as
-      CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
-    if (!ctx) throw new Error('Canvas is unavailable');
-    if (previous) {
-      const blob = await readAsset(previous.hash);
-      if (!blob) throw new Error('Raster drawing is unavailable');
-      const image = await createImageBitmap(blob);
-      try {
-        ctx.drawImage(image, previous.x - area.x, previous.y - area.y);
-      } finally {
-        image.close();
-      }
-    }
-    const hasMasking = Boolean(payload.preset.maskingBrush && payload.maskingDabs && (payload.maskingCount ?? 0) > 0);
-    if (!wash || (!erase && payload.preset.paint.blendOp === 'copy')) {
-      renderDabsToCanvas2D(
-        ctx as unknown as DabCanvasTarget,
-        payload.dabs,
-        0,
-        payload.count,
-        payload.preset,
-        payload.color,
-        {
-          tipPixels: payload.tipPixels,
-          texturePixels: payload.texturePixels,
-          maskingTipPixels: payload.maskingTipPixels,
-          maskingDabs: payload.maskingDabs,
-          maskingCount: payload.maskingCount,
-          washOpacityOverride: payload.opacity,
-          strokeSeed: payload.strokeSeed,
-          maskMode: 'none',
-          offsetX: -area.x,
-          offsetY: -area.y,
-          scale: 1,
-        },
-      );
-    } else {
-      scratch = typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(area.width, area.height)
-        : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
-      const sctx = scratch.getContext('2d', { willReadFrequently: true }) as
-        CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
-      if (!sctx) throw new Error('Canvas is unavailable');
-      renderDabsToCanvas2D(
-        sctx as unknown as DabCanvasTarget,
-        payload.dabs,
-        0,
-        payload.count,
-        payload.preset,
-        payload.color,
-        {
-          tipPixels: payload.tipPixels,
-          texturePixels: payload.texturePixels,
-          maskingTipPixels: payload.maskingTipPixels,
-          maskingDabs: payload.maskingDabs,
-          maskingCount: payload.maskingCount,
-          washOpacityOverride: payload.opacity,
-          strokeSeed: payload.strokeSeed,
-          maskMode: 'wash-scratch',
-          offsetX: -area.x,
-          offsetY: -area.y,
-          scale: 1,
-        },
-      );
-      ctx.globalCompositeOperation = erase
-        ? 'destination-out'
-        : (payload.preset.paint.blendOp ?? 'source-over');
-      ctx.globalAlpha = (hasDynamicWashOpacity(payload.preset) || hasMasking)
-        ? 1
-        : (payload.opacity ?? payload.preset.paint.opacity);
-      try {
-        ctx.drawImage(scratch as unknown as CanvasImageSource, 0, 0);
-      } finally {
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    const pixels = ctx.getImageData(0, 0, area.width, area.height);
-    const crop = alphaBounds(pixels);
-    if (!crop) return { changed: previous !== undefined };
-    const cropped = crop.width === area.width && crop.height === area.height ? pixels
-      : ctx.getImageData(crop.x, crop.y, crop.width, crop.height);
-    canvas.width = 0;
-    canvas.height = 0;
-    if (scratch) {
-      scratch.width = 0;
-      scratch.height = 0;
-    }
-    const bytes = await encodeRasterPixels(cropped);
-    const hash = await hashRasterBytes(bytes.buffer);
-    const cel = { hash, x: area.x + crop.x, y: area.y + crop.y, width: crop.width, height: crop.height };
-    if (sameRasterCel(cel, previous)) return { changed: false };
-    return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
-  } finally {
-    canvas.width = 0;
-    canvas.height = 0;
-    if (scratch) {
-      scratch.width = 0;
-      scratch.height = 0;
-    }
+  let source;
+  if (previous) {
+    const blob = await readAsset(previous.hash);
+    if (!blob) throw new Error('Raster drawing is unavailable');
+    source = { rect: previous, blob };
   }
+  const { pinned: _pin, livePreview: _preview, ...stroke } = payload;
+  const result = await encodeRasterDabOffThread({ area, source, stroke });
+  if (result.kind !== 'cel') return { changed: result.kind === 'empty' && previous !== undefined };
+  return storedRasterCel(result.bounds, result.bytes, previous);
 }
 
 export async function paintRasterStroke(
@@ -536,7 +388,8 @@ export async function paintRasterStroke(
   deviceMemory?: number,
   readAsset: (hash: string) => Promise<Blob | undefined> = readRasterAsset,
 ): Promise<RasterPaint> {
-  const area = rasterStrokeArea(rasterSheetSize(doc), previous, stroke);
+  const sheet = rasterSheetSize(doc);
+  const area = rasterStrokeArea(sheet, previous, stroke);
   if (!area) return { changed: false };
 
   const admitted = admitsWorkRect(area.width, area.height, deviceMemory);
@@ -544,40 +397,62 @@ export async function paintRasterStroke(
     throw new RasterMemoryLimitError('work-rect', admitted.bytes, admitted.limitBytes);
   }
 
+  const bounds = strokeBounds(sheet, stroke);
+  const x = Math.max(bounds.x, area.x);
+  const y = Math.max(bounds.y, area.y);
+  const width = Math.min(bounds.x + bounds.width, area.x + area.width) - x;
+  const height = Math.min(bounds.y + bounds.height, area.y + area.height) - y;
   const canvas = typeof OffscreenCanvas !== 'undefined'
-    ? new OffscreenCanvas(area.width, area.height)
-    : Object.assign(document.createElement('canvas'), { width: area.width, height: area.height });
+    ? new OffscreenCanvas(width, height)
+    : Object.assign(document.createElement('canvas'), { width, height });
   try {
     const ctx = canvas.getContext('2d', { willReadFrequently: true }) as
       CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
     if (!ctx) throw new Error('Canvas is unavailable');
-    if (previous) {
-      const blob = await readAsset(previous.hash);
-      if (!blob) throw new Error('Raster drawing is unavailable');
-      const image = await createImageBitmap(blob);
-      try {
-        ctx.drawImage(image, previous.x - area.x, previous.y - area.y);
-      } finally {
-        image.close();
+    const { tool } = stroke;
+    let coverageTool: ToolDescriptor = tool;
+    if (tool.kind === 'eraser') coverageTool = { ...tool, kind: 'pencil', color: '#000000' };
+    if (tool.kind === 'contour-eraser') coverageTool = { ...tool, kind: 'contour', color: '#000000' };
+    const readCoverage = (descriptor: ToolDescriptor) => {
+      renderStrokesLayer({ strokes: [{ points: stroke.points, tool_id: 0, ...pressureOf(stroke) }] },
+        [descriptor], ctx as unknown as Canvas2DLike,
+        { scale: 1 / FIXED_POINT_SCALE, dpr: 1, panX: -x, panY: -y });
+      return ctx.getImageData(0, 0, width, height).data;
+    };
+    const coverage = readCoverage(coverageTool);
+    let outline: Uint8ClampedArray | undefined;
+    if (tool.kind === 'feather' && tool.fill !== tool.color) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      outline = readCoverage({ ...tool, kind: 'pencil' });
+    }
+    canvas.width = 0;
+
+    const blob = previous && await readAsset(previous.hash);
+    if (previous && !blob) throw new Error('Raster drawing is unavailable');
+    const pixels = await readRasterPixelArea(area, previous && blob ? { rect: previous, blob } : undefined);
+    const erase = isRasterEraserTool(tool);
+    const [r, g, b] = parseHexColor('color' in tool ? tool.color : '#000000');
+    const [fr, fg, fb] = parseHexColor(tool.kind === 'feather' ? tool.fill : '#000000');
+    // Canvas contributes coverage only. Colors come from the tool and old
+    // pixels from the decoded WebP, so browser RGB perturbations stay out.
+    for (let row = 0; row < height; row += 1) {
+      for (let col = 0; col < width; col += 1) {
+        const sample = (row * width + col) * 4 + 3;
+        const alpha = coverage[sample];
+        if (alpha === 0) continue;
+        const dst = ((y - area.y + row) * area.width + x - area.x + col) * 4;
+        if (erase) {
+          compositeDestinationOut(pixels, dst, alpha / 255);
+        } else {
+          const fill = outline ? Math.max(0, alpha - outline[sample]) / alpha : 0;
+          compositeSourceOver(pixels, dst,
+            (r + (fr - r) * fill) / 255, (g + (fg - g) * fill) / 255, (b + (fb - b) * fill) / 255, alpha / 255);
+        }
       }
     }
-    renderStrokesLayer({ strokes: [{ points: stroke.points, tool_id: 0, ...pressureOf(stroke) }] },
-      [stroke.tool], ctx as unknown as Canvas2DLike,
-      { scale: 1 / FIXED_POINT_SCALE, dpr: 1, panX: -area.x, panY: -area.y });
-    const pixels = ctx.getImageData(0, 0, area.width, area.height);
-    const crop = alphaBounds(pixels);
-    if (!crop) return { changed: previous !== undefined };
-    const cropped = crop.width === area.width && crop.height === area.height ? pixels
-      : ctx.getImageData(crop.x, crop.y, crop.width, crop.height);
-    canvas.width = 0;
-    canvas.height = 0;
-    const bytes = await encodeRasterPixels(cropped);
-    const hash = await hashRasterBytes(bytes.buffer);
-    const cel = { hash, x: area.x + crop.x, y: area.y + crop.y, width: crop.width, height: crop.height };
-    if (sameRasterCel(cel, previous)) return { changed: false };
-    return { changed: true, cel, blob: new Blob([bytes], { type: 'image/webp' }) };
+    return encodeRasterArea(pixels, area, previous);
   } finally {
     canvas.width = 0;
-    canvas.height = 0;
   }
 }

@@ -15,6 +15,7 @@ import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { encodeRasterPixels, resetRasterEncoder } from './raster-encode';
 import {
   paintRasterDabs,
+  paintRasterPixels,
   paintRasterStroke,
   RasterMemoryLimitError,
   readRasterFillBuffers,
@@ -64,15 +65,156 @@ it('keeps an off-stroke translucent pixel byte-for-byte when saving a blur strok
   expect([...decoded.data.subarray(offset, offset + 4)]).toEqual(remote);
 });
 
-it('prepares a blur commit in the raster worker without transferring the live dab buffer', async () => {
-  let sent: { kind: string; job: { dabs: Float32Array } } | undefined;
-  let transferList: Transferable[] | undefined;
+it.each([
+  ['textured wash', 'dab-wash-marker'],
+  ['build-up', 'dab-soft-round'],
+  ['erase', 'dab-soft-eraser'],
+] as const)('saves a %s stroke without changing pixels outside the stroke', async (kind, id) => {
+  const width = 48;
+  const height = 24;
+  const original = new Uint8ClampedArray(width * height * 4);
+  const remote = [237, 21, 183, 37];
+  original.set(remote, (20 * width + 46) * 4);
+  original.set([10, 34, 200, 255], (10 * width + 10) * 4);
+  original.set([10, 34, 200, 255], (2 * width + 2) * 4);
+  const encoded = await encodeLosslessWebp(width, height, original);
+  const asset = new Blob([new Uint8Array(encoded)], { type: 'image/webp' });
+  const previous = { x: 0, y: 0, width, height, hash: 'a'.repeat(64) };
+  const base = BUILTIN_DAB_PRESETS.find((brush) => brush.id === id)!;
+  const preset: RasterBrushPresetBodyV1 = kind === 'textured wash' ? {
+    ...base,
+    texture: { assetHash: 'b'.repeat(64), mode: 'multiply', strength: 0.6, scale: 1, brightness: 0,
+      contrast: 1, neutralPoint: 0.5, invert: false, cutoffPolicy: 0, cutoffLeft: 0, cutoffRight: 255,
+      offsetX: 0, offsetY: 0, randomOffsetX: false, randomOffsetY: false },
+  } : base;
+  const texturePixels = { width: 1, height: 1, rgba: new Uint8ClampedArray([128, 128, 128, 255]) };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 8;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const result = await paintRasterDabs({ width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE },
+    previous, { preset, dabs, count: 1, color: '#d000ee', texturePixels }, 2, async () => asset);
+  if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
+  const { x, y } = result.cel;
+  const decoded = await decodeWebp(await result.blob.arrayBuffer());
+  const pixel = (px: number, py: number) => {
+    const offset = ((py - y) * decoded.width + px - x) * 4;
+    return [...decoded.data.subarray(offset, offset + 4)];
+  };
+  expect(pixel(46, 20)).toEqual(remote);
+  expect(pixel(35, 15)[3]).toBe(0);
+  expect(pixel(10, 10)).not.toEqual([10, 34, 200, 255]);
+});
+
+it('keeps the pigment at the antialiased edge of a saved RGBA brush tip', async () => {
+  const base = BUILTIN_DAB_PRESETS.find((brush) => brush.id === 'dab-soft-round')!;
+  const preset: RasterBrushPresetBodyV1 = {
+    ...base,
+    tip: { kind: 'bitmap', assetHash: 'a'.repeat(64), colorMode: 'rgba', aspect: 2,
+      angleDeg: 0, anchor: [0.5, 0.5], antiAlias: true },
+  };
+  const tipPixels = { width: 2, height: 1, rgba: new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 0, 0]) };
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 10.5;
+  dabs[DAB_SIZE] = 8;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const size = 32 * FIXED_POINT_SCALE;
+  const result = await paintRasterDabs({ width: size, height: size }, undefined,
+    { dabs, count: 1, color: '#000000', preset, tipPixels });
+  if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
+  const { x, y } = result.cel;
+  const { data, width } = await decodeWebp(await result.blob.arrayBuffer());
+  const middle = ((10 - y) * width + 10 - x) * 4;
+  expect([...data.subarray(middle, middle + 4)]).toEqual([255, 0, 0, 128]);
+});
+
+it('uses geometric brush coverage without saving the Canvas readback color', async () => {
+  const width = 48;
+  const height = 24;
+  const original = new Uint8ClampedArray(width * height * 4);
+  original.set([10, 34, 200, 255], (2 * width + 2) * 4);
+  original.set([237, 21, 183, 37], (20 * width + 46) * 4);
+  const encoded = await encodeLosslessWebp(width, height, original);
+  const previous = { x: 0, y: 0, width, height, hash: 'a'.repeat(64) };
+  class CoverageCanvas {
+    constructor(readonly width: number, readonly height: number) {}
+    getContext() {
+      return {
+        setTransform() {}, beginPath() {}, arc() {}, fill() {},
+        getImageData(_x: number, _y: number, w: number, h: number) {
+          const data = new Uint8ClampedArray(w * h * 4);
+          data.set([199, 12, 131, 255], (7 * w + 7) * 4);
+          return { data };
+        },
+      };
+    }
+  }
+  const originalCanvas = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = CoverageCanvas as unknown as typeof OffscreenCanvas;
+  try {
+    const result = await paintRasterStroke({ width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE }, previous,
+      { tool: { kind: 'pencil', geometry: 'smooth', width: 4 * FIXED_POINT_SCALE, color: '#004488' },
+        points: [10 * FIXED_POINT_SCALE, 10 * FIXED_POINT_SCALE] }, 2,
+      async () => new Blob([new Uint8Array(encoded)], { type: 'image/webp' }));
+    if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
+    const { x, y } = result.cel;
+    const { data, width: outputWidth } = await decodeWebp(await result.blob.arrayBuffer());
+    const pixel = (px: number, py: number) => {
+      const offset = ((py - y) * outputWidth + px - x) * 4;
+      return [...data.subarray(offset, offset + 4)];
+    };
+    expect(pixel(10, 10)).toEqual([0, 68, 136, 255]);
+    expect(pixel(46, 20)).toEqual([237, 21, 183, 37]);
+    expect(pixel(31, 10)[3]).toBe(0);
+  } finally {
+    globalThis.OffscreenCanvas = originalCanvas;
+  }
+});
+
+it('reads the stored fill target directly so fill cannot save unrelated Canvas pixels', async () => {
+  const doc = createDocument({ width: 32 * FIXED_POINT_SCALE, height: 24 * FIXED_POINT_SCALE });
+  doc.layers[0].kind = 'raster';
+  doc.layers[0].frames[0] = { strokes: [], raster: { x: 4, y: 6, width: 2, height: 1, hash: 'a'.repeat(64) } };
+  const original = new Uint8ClampedArray([237, 21, 183, 37, 10, 44, 200, 255]);
+  const encoded = await encodeLosslessWebp(2, 1, original);
+  const result = await readRasterFillBuffers(doc, 0, 0, false, {
+    readTargetAsset: async () => new Blob([new Uint8Array(encoded)], { type: 'image/webp' }),
+    createSurface() { throw new Error('Filling the active raster does not need a Canvas surface'); },
+  });
+  if (!result) throw new Error('Expected a raster target');
+  const offset = (6 * result.width + 4) * 4;
+  expect([...result.target.subarray(offset, offset + 8)]).toEqual([...original]);
+  expect(result.source).toBe(result.target);
+});
+
+it('preserves the full-sheet fill pixels so the queue can still present them after encoding', async () => {
+  class EncodingWorker {
+    onmessage: ((e: MessageEvent) => void) | null = null;
+    postMessage(msg: { id: number; buffer: ArrayBuffer }, transfer: Transferable[]) {
+      const { id } = structuredClone(msg, { transfer });
+      queueMicrotask(() => this.onmessage?.({ data: { id, bytes: new Uint8Array([172]) } } as MessageEvent));
+    }
+    terminate() {}
+  }
+  globalThis.Worker = EncodingWorker as unknown as typeof Worker;
+  const pixels = new Uint8ClampedArray(16).fill(128);
+  const result = await paintRasterPixels(pixels, 2, 2, undefined);
+  if (!result.changed) throw new Error('Expected a changed cel');
+  expect(result.cel?.width).toBe(2);
+  expect([...pixels]).toEqual(Array(16).fill(128));
+});
+
+it('saves the cropped brush result from one worker request while keeping the live dabs readable', async () => {
+  const rgba = new Uint8ClampedArray([0, 0, 255, 255]);
+  const bytes = new Uint8Array(await encodeLosslessWebp(1, 1, rgba));
+  const sent: { kind: string; job: { stroke: { dabs: Float32Array } }; transfer?: Transferable[] }[] = [];
   class MockWorker {
     onmessage: ((e: MessageEvent) => void) | null = null;
-    postMessage(msg: { id: number; kind: string; job: { dabs: Float32Array } }, transfer?: Transferable[]) {
-      sent = msg;
-      transferList = transfer;
-      queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, blurPixels: null } } as MessageEvent));
+    postMessage(msg: { id: number; kind: string; job: { stroke: { dabs: Float32Array } } }, transfer?: Transferable[]) {
+      sent.push({ ...msg, transfer });
+      queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, dabResult: {
+        kind: 'cel', bounds: { x: 10, y: 10, width: 1, height: 1 }, bytes,
+      } } } as MessageEvent));
     }
     terminate() {}
   }
@@ -87,10 +229,12 @@ it('prepares a blur commit in the raster worker without transferring the live da
 
   const result = await paintRasterDabs(doc, undefined, { preset, dabs, count: 1, color: '#0000ff' });
 
-  expect(sent?.kind).toBe('blur');
-  expect(sent?.job.dabs).toBe(dabs);
-  expect(transferList).toBeUndefined();
-  expect(result).toEqual({ changed: false });
+  expect(sent).toHaveLength(1);
+  expect(sent[0].job.stroke.dabs).toBe(dabs);
+  expect(sent[0].transfer).toBeUndefined();
+  if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
+  expect(result.cel).toMatchObject({ x: 10, y: 10, width: 1, height: 1 });
+  expect((await decodeWebp(await result.blob.arrayBuffer())).data).toEqual(rgba);
 });
 
 it('commits the first blur stroke when the raster worker fails to start asynchronously', async () => {

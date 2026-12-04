@@ -1,5 +1,5 @@
 import { webpStill } from '../export/webp';
-import { prepareBlurPixels, type BlurPixelJob } from './raster-blur-pixels';
+import { encodeRasterDab, type RasterDabPixelJob } from './raster-pixels';
 
 interface Request {
   id: number;
@@ -9,12 +9,13 @@ interface Request {
   height: number;
 }
 
-self.onmessage = async ({ data: request }: MessageEvent<Request | { id: number; kind: 'blur'; job: BlurPixelJob }>) => {
+self.onmessage = async ({ data: request }: MessageEvent<Request | { id: number; kind: 'dab-commit'; job: RasterDabPixelJob }>) => {
   const { id } = request;
   try {
-    if (request.kind === 'blur') {
-      const pixels = await prepareBlurPixels(request.job);
-      self.postMessage({ id, blurPixels: pixels?.buffer ?? null }, { transfer: pixels ? [pixels.buffer] : [] });
+    if (request.kind === 'dab-commit') {
+      const dabResult = await encodeRasterDab(request.job);
+      const transfer = dabResult.kind === 'cel' ? [dabResult.bytes.buffer] : [];
+      self.postMessage({ id, dabResult }, { transfer });
       return;
     }
     const { buffer, width, height } = request;

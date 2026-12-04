@@ -44,3 +44,11 @@ export function stillStart(doc: ToonDocument, tick: number): number {
   while (t > 0 && doc.layers.every((layer) => layer.frames[t] === null)) t--;
   return t;
 }
+
+/** First tick of the next exposure, wrapping at the end of the film. */
+export function nextStill(doc: ToonDocument, tick: number): number {
+  const length = doc.layers[0].frames.length;
+  let next = tick + 1;
+  while (next < length && doc.layers.every((layer) => layer.frames[next] === null)) next++;
+  return next < length ? next : 0;
+}

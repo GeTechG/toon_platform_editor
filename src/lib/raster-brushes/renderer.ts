@@ -581,8 +581,9 @@ export function dabStreamBounds(
   count: number,
   sheet: Pick<Rect, 'width' | 'height'>,
   tip?: DabTipBoundsSpec,
+  options?: DabRangeBoundsOptions,
 ): Rect | null {
-  const raw = dabRangeBounds(dabs, 0, count, tip);
+  const raw = dabRangeBounds(dabs, 0, count, tip, options);
   if (!raw) return null;
   const x = Math.min(sheet.width, Math.max(0, Math.floor(raw.x)));
   const y = Math.min(sheet.height, Math.max(0, Math.floor(raw.y)));
@@ -599,6 +600,7 @@ function sampleTipPixel(
   frameIndex: number,
   frameCount: number,
   antiAlias: boolean,
+  premultiplyColor: boolean,
 ): readonly [number, number, number, number] {
   const frameW = Math.max(1, Math.floor(tip.width / Math.max(1, frameCount)));
   const frameH = tip.height;
@@ -627,19 +629,32 @@ function sampleTipPixel(
   const i01 = read(x0, y0 + 1);
   const i11 = read(x0 + 1, y0 + 1);
 
-  const w00 = (1 - tx) * (1 - ty);
-  const w10 = tx * (1 - ty);
-  const w01 = (1 - tx) * ty;
-  const w11 = tx * ty;
+  let w00 = (1 - tx) * (1 - ty);
+  let w10 = tx * (1 - ty);
+  let w01 = (1 - tx) * ty;
+  let w11 = tx * ty;
+  const a00 = tip.rgba[i00 + 3] * w00;
+  const a10 = tip.rgba[i10 + 3] * w10;
+  const a01 = tip.rgba[i01 + 3] * w01;
+  const a11 = tip.rgba[i11 + 3] * w11;
+  const alpha = a00 + a10 + a01 + a11;
 
+  // RGBA pigments interpolate like a scaled Canvas stamp. Luminance and mask
+  // tips use straight texels as brush parameters.
+  if (premultiplyColor) {
+    if (alpha === 0) return [0, 0, 0, 0];
+    w00 = a00 / alpha;
+    w10 = a10 / alpha;
+    w01 = a01 / alpha;
+    w11 = a11 / alpha;
+  }
   const r = tip.rgba[i00] * w00 + tip.rgba[i10] * w10 + tip.rgba[i01] * w01 + tip.rgba[i11] * w11;
   const g = tip.rgba[i00 + 1] * w00 + tip.rgba[i10 + 1] * w10 + tip.rgba[i01 + 1] * w01 + tip.rgba[i11 + 1] * w11;
   const b = tip.rgba[i00 + 2] * w00 + tip.rgba[i10 + 2] * w10 + tip.rgba[i01 + 2] * w01 + tip.rgba[i11 + 2] * w11;
-  const a = (tip.rgba[i00 + 3] * w00 + tip.rgba[i10 + 3] * w10 + tip.rgba[i01 + 3] * w01 + tip.rgba[i11 + 3] * w11) / 255;
-  return [r, g, b, a];
+  return [r, g, b, alpha / 255];
 }
 
-function compositeSourceOver(
+export function compositeSourceOver(
   dst: Uint8ClampedArray,
   idx: number,
   srcR: number,
@@ -667,7 +682,7 @@ function compositeSourceOver(
   dst[idx + 3] = Math.round(outA * 255);
 }
 
-function compositeDestinationOut(
+export function compositeDestinationOut(
   dst: Uint8ClampedArray,
   idx: number,
   cutA: number,
@@ -1183,7 +1198,7 @@ function stampDabsIntoRgba(
             }
           }
         } else if (tipPixels) {
-          const [tr, tg, tb, ta] = sampleTipPixel(tipPixels, u, v, pipeFrame, frameCount, tip.antiAlias);
+          const [tr, tg, tb, ta] = sampleTipPixel(tipPixels, u, v, pipeFrame, frameCount, tip.antiAlias, isRgbaColorMode);
           tipAlpha = bitmapCoverage!(tr, tg, tb, ta);
           if (isLightnessMap) {
             const rawGray = Math.round(0.299 * tr + 0.587 * tg + 0.114 * tb);
@@ -1416,15 +1431,17 @@ export function renderDabsToRgba(
   color: string,
   tipPixels?: DabTipPixels,
   washOpacityOverride?: number,
-  extra?: DabRenderExtraAssets,
+  extra?: DabRenderExtraAssets & Pick<Canvas2DDabRenderOptions, 'offsetX' | 'offsetY'>,
 ): void {
   if (preset.paint.op === 'blur') {
-    renderBlurDabsToRgba(target, width, height, dabs, fromIndex, toIndex, preset, color);
+    renderBlurDabsToRgba(target, width, height, dabs, fromIndex, toIndex, preset, color, extra);
     return;
   }
   const fgRgb = parseHexColor(color);
   const erase = preset.paint.op === 'erase';
   const blendOp = erase ? 'destination-out' : preset.paint.blendOp;
+  const transform = { offsetX: extra?.offsetX, offsetY: extra?.offsetY,
+    texturePixels: extra?.texturePixels, strokeSeed: extra?.strokeSeed, blendOp };
 
   if (preset.maskingBrush && extra?.maskingDabs && (extra.maskingCount ?? 0) > 0) {
     renderMaskedStrokePass(
@@ -1438,11 +1455,7 @@ export function renderDabsToRgba(
       fgRgb,
       tipPixels,
       erase,
-      {
-        texturePixels: extra.texturePixels,
-        strokeSeed: extra.strokeSeed,
-        blendOp,
-      },
+      transform,
       extra,
       { washOpacityOverride },
     );
@@ -1450,11 +1463,7 @@ export function renderDabsToRgba(
   }
 
   if (preset.paint.mode === 'build-up') {
-    stampDabsIntoRgba(target, width, height, dabs, fromIndex, toIndex, preset, fgRgb, tipPixels, 'build-up', erase, {
-      texturePixels: extra?.texturePixels,
-      strokeSeed: extra?.strokeSeed,
-      blendOp,
-    });
+    stampDabsIntoRgba(target, width, height, dabs, fromIndex, toIndex, preset, fgRgb, tipPixels, 'build-up', erase, transform);
     return;
   }
 
@@ -1469,11 +1478,7 @@ export function renderDabsToRgba(
     fgRgb,
     tipPixels,
     erase,
-    {
-      texturePixels: extra?.texturePixels,
-      strokeSeed: extra?.strokeSeed,
-      blendOp,
-    },
+    transform,
     washOpacityOverride,
   );
 }
@@ -2685,9 +2690,9 @@ export function renderDabsToCanvas2D(
       stampErase,
       rectTransform,
     );
-    if (maskMode === 'wash-scratch' && preset.tip.kind === 'procedural' && !preset.texture && !needsPixelColor) {
-      // This scratch layer carries only a single pigment. Canvas readback can corrupt
-      // translucent RGB, so reconstruct the color from the brush and keep only alpha.
+    if (maskMode === 'wash-scratch' && preset.tip.kind === 'procedural' && preset.texture?.mode !== 'lightness' && !needsPixelColor) {
+      // Alpha textures change coverage. Rebuild the single pigment from its known
+      // color, since Canvas readback can perturb translucent RGB.
       for (let i = 0; i < img.data.length; i += 4) {
         if (img.data[i + 3] === 0) continue;
         img.data[i] = fgRgb[0];

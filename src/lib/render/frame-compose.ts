@@ -85,6 +85,7 @@ export interface PendingLayerOp {
   readonly erase?: boolean;
   readonly blendOp?: GlobalCompositeOperation;
   readonly alpha?: number;
+  readonly fromLive?: { readonly id: number; readonly incremental: LiveIncremental };
   readonly paint: (target: Canvas2DLike) => void;
 }
 
@@ -264,7 +265,9 @@ export class FrameComposer {
   #live: ComposeBuffer | undefined;
   /** Single reusable buffer holding active base + ordered pending raster operations. */
   #pendingSettled: ComposeBuffer | undefined;
+  #pendingBase = '';
   #pendingSeed = '';
+  #pendingKeys: string[] = [];
   /** Single reusable scratch/mask buffer shared by erase positive masks and wash strokes. */
   #liveMask: ComposeBuffer | undefined;
   #liveDabPainted = 0;
@@ -354,7 +357,9 @@ export class FrameComposer {
     this.#belowChunks = [];
     this.#aboveChunks = [];
     this.#underSeed = '';
+    this.#pendingBase = '';
     this.#pendingSeed = '';
+    this.#pendingKeys = [];
     this.#stale = true;
     this.#width = 0;
     this.#height = 0;
@@ -383,19 +388,34 @@ export class FrameComposer {
     return { below: parts(this.#belowChunks), active: this.#active.image, activeLook: this.#activeLook, above: parts(this.#aboveChunks) };
   }
 
-  /**
-   * Paints the frame onto `target`. What goes over it — paper, clip, grid —
-   * is the caller's; the composer draws layers on a transparent ground.
-   */
-  compose(target: ComposeTarget, width: number, height: number, scene: FrameScene): void {
+  #prepareActive(width: number, height: number, scene: FrameScene): ComposeBuffer {
     if (this.#stale || this.#width !== width || this.#height !== height) {
       this.#rebuild(scene, width, height);
       this.#stale = false;
       this.#width = width;
       this.#height = height;
     }
-    const pendingBase = this.#withPending(scene, width, height);
-    const active = this.#withLive(scene, width, height, pendingBase);
+    return this.#withLive(scene, width, height, this.#withPending(scene, width, height));
+  }
+
+  /** The sole layer with paint already contains the full transparent sheet. */
+  directLayerSource(width: number, height: number, scene: FrameScene): CanvasImageSource | undefined {
+    const layer = scene.doc.layers[scene.activeLayer];
+    const live = scene.live;
+    if (!layer || layer.hidden
+      || hasLook(layer) || (scene.alpha ?? 1) !== 1 || scene.blend || scene.ghosts
+      || (scene.paper !== undefined && showsBlend(scene.doc))
+      || (live && (!live.incremental || live.paint || live.points || live.flat))) return undefined;
+    const active = this.#prepareActive(width, height, scene);
+    return this.#belowInk || this.#aboveChunks.some((chunk) => chunk.ink) ? undefined : active.image;
+  }
+
+  /**
+   * Paints the frame onto `target`. What goes over it — paper, clip, grid —
+   * is the caller's; the composer draws layers on a transparent ground.
+   */
+  compose(target: ComposeTarget, width: number, height: number, scene: FrameScene): void {
+    const active = this.#prepareActive(width, height, scene);
     const alpha = scene.alpha ?? 1;
     const paper = !scene.blend && scene.paper !== undefined && showsBlend(scene.doc) ? scene.paper : undefined;
     // The layers below flatten with the ghosts when they are one plain buffer;
@@ -666,9 +686,9 @@ export class FrameComposer {
   }
 
   /**
-   * Replays all ordered pending layer operations onto a single reusable
-   * `#pendingSettled` buffer over `this.#active` (releasing both `#pendingSettled`
-   * and `#liveMask` to `0×0` when the queue empties).
+   * Extends the painted queue while its base and ordered prefix are current.
+   * A finished live stroke can supply the next pixels directly, including any
+   * final samples that arrived after its last animation frame.
    */
   #withPending(scene: FrameScene, width: number, height: number): ComposeBuffer {
     const ops = scene.pendingOps;
@@ -677,6 +697,7 @@ export class FrameComposer {
         this.#pendingSettled.size(0, 0);
       }
       this.#pendingSeed = '';
+      this.#pendingKeys = [];
       if (!scene.live?.incremental && this.#liveMask) {
         this.#releaseLiveDabScratch();
         this.#liveMask.size(0, 0);
@@ -684,18 +705,40 @@ export class FrameComposer {
       return this.#active!;
     }
     const { viewport } = scene;
-    const opKey = ops.map((op) => op.key).join(',');
-    const seed = `${this.#serial}:${width}x${height}@${viewport.scale}:${viewport.dpr}:${viewport.panX ?? 0}:${viewport.panY ?? 0}|${opKey}`;
-    const settled = (this.#pendingSettled ??= this.#make());
-    if (seed === this.#pendingSeed) {
-      return settled;
-    }
+    const keys = ops.map((op) => op.key);
+    const base = this.#rasterViewKey(width, height, viewport);
+    const seed = `${base}|${keys.join(',')}`;
+    const previousSeed = this.#pendingSeed;
+    const append = this.#pendingSettled && previousSeed && this.#pendingBase === base
+      && this.#pendingKeys.every((key, index) => keys[index] === key);
+    let start = append ? this.#pendingKeys.length : 0;
+    if (start === ops.length) return this.#pendingSettled!;
     this.#pendingSeed = '';
-    settled.size(width, height);
-    settled.clear();
-    blitLayer(this.#active!.image, settled.ctx);
 
-    for (let i = 0; i < ops.length; i++) {
+    const fromLive = ops[start].fromLive;
+    const incremental = fromLive?.incremental;
+    let settled: ComposeBuffer;
+    if (fromLive && incremental && !incremental.masked && this.#live && this.#liveDabPainted > 0
+      && this.#liveDabPainted <= incremental.count && this.#liveDabRebuild === (incremental.rebuildVersion ?? 0)
+      && this.#liveSeed === `${fromLive.id}:${base}:${append ? previousSeed : ''}`) {
+      settled = this.#live;
+      this.#liveSeed = '';
+      if (this.#liveDabPainted < incremental.count) {
+        incremental.paintRange(settled.ctx, this.#liveDabPainted, incremental.count);
+      }
+      this.#releaseLiveDabScratch();
+      this.#live = this.#pendingSettled;
+      this.#pendingSettled = settled;
+      start += 1;
+    } else {
+      settled = (this.#pendingSettled ??= this.#make());
+      if (!append) {
+        settled.size(width, height);
+        settled.clear();
+        blitLayer(this.#active!.image, settled.ctx);
+      }
+    }
+    for (let i = start; i < ops.length; i++) {
       const op = ops[i];
       if (op.mode === 'replace') {
         settled.clear();
@@ -724,8 +767,14 @@ export class FrameComposer {
         }
       }
     }
+    this.#pendingBase = base;
+    this.#pendingKeys = keys;
     this.#pendingSeed = seed;
     return settled;
+  }
+
+  #rasterViewKey(width: number, height: number, viewport: Viewport): string {
+    return `${this.#serial}:${width}x${height}@${viewport.scale}:${viewport.dpr}:${viewport.panX ?? 0}:${viewport.panY ?? 0}`;
   }
 
   /**
@@ -748,8 +797,7 @@ export class FrameComposer {
     buffer.size(width, height);
     const ctx = buffer.ctx;
     const { viewport } = scene;
-    const seed = `${live.id}:${this.#serial}:${this.#pendingSeed}:${width}x${height}`
-      + `@${viewport.scale}:${viewport.panX}:${viewport.panY}`;
+    const seed = `${live.id}:${this.#rasterViewKey(width, height, viewport)}:${this.#pendingSeed}`;
     const reseed = (): void => {
       buffer.clear();
       ctx.drawImage(base.image, 0, 0);

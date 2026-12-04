@@ -216,7 +216,56 @@ it('leaves the canvas untouched in the blur sampling halo and between separate d
   for (const [x, y] of protectedPixels) expect(pixelAt(pixels, width, x, y)).toEqual([213, 25, 151, 59]);
 });
 
-it('keeps a single-color pressure wash consistent when Canvas readback perturbs a live pixel', () => {
+it.each([
+  { width: 384, height: 96, batchSize: 5, reads: 1, path: [53, 62, 101, 122, 139, 145].map((x) => [x, 29]) },
+  { width: 384, height: 96, batchSize: 1, reads: 3, path: [53, 65, 116, 129, 176, 200, 224, 258, 265, 290].map((x) => [x, 29]) },
+  { width: 1100, height: 1100, batchSize: 1, reads: undefined,
+    path: [[20, 20], [70, 20], [260, 20], [453, 20], [645, 20], [838, 20], [880, 1030], [20, 20]] },
+])('reuses the local blur window and preserves stroke pixels', ({ width, height, batchSize, reads: expectedReads, path }) => {
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  if (expectedReads !== undefined) {
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      pixels.set(x % 8 < 4 ? [220, 45, 0, 128] : [0, 26, 80, 255], (y * width + x) * 4);
+    }
+  }
+  const expected = pixels.slice();
+  let reads = 0;
+  const ctx = {
+    canvas: { width, height },
+    setTransform() {},
+    getImageData(x: number, y: number, w: number, h: number) {
+      reads++;
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        const start = ((y + row) * width + x) * 4;
+        data.set(pixels.subarray(start, start + w * 4), row * w * 4);
+      }
+      return { width: w, height: h, data };
+    },
+    putImageData(image: ImageData, x: number, y: number) {
+      for (let row = 0; row < image.height; row++) {
+        const start = row * image.width * 4;
+        pixels.set(image.data.subarray(start, start + image.width * 4), ((y + row) * width + x) * 4);
+      }
+    },
+  } as unknown as Canvas2DLike;
+  const stamp = expectedReads !== undefined ? { size: 16, opacity: 0.68, flow: 0.77 }
+    : { size: 16, opacity: 0.06, flow: 0.04, hardness: 1 };
+  const dabs = makeDabBuffer(path.map(([x, y]) => ({ ...stamp, x, y })));
+  const preset = makePreset({ paint: { mode: 'build-up', op: 'blur', opacity: 1, flow: 1, blurColor: 0.5 } });
+  renderDabsToRgba(expected, width, height, dabs, 0, path.length, preset, '#0000ff');
+  const preview = buildLiveDabIncremental({ preset, dabs, count: path.length, color: '#0000ff' }, {
+    scale: 1 / FIXED_POINT_SCALE, dpr: 1,
+  });
+  for (let from = 0; from < path.length; from += batchSize) {
+    preview.paintRange(ctx, from, Math.min(path.length, from + batchSize));
+  }
+
+  if (expectedReads !== undefined) expect(reads).toBe(expectedReads);
+  expect(pixels.every((byte, index) => byte === expected[index])).toBe(true);
+});
+
+it.each([false, true])('keeps a single-color pressure wash consistent with texture=%s when Canvas perturbs a live pixel', (textured) => {
   const width = 16;
   const height = 16;
   const pixels = new Uint8ClampedArray(width * height * 4);
@@ -241,17 +290,21 @@ it('keeps a single-color pressure wash consistent when Canvas readback perturbs 
       }
     },
   } as unknown as Canvas2DLike;
+  const texturePixels = textured ? { width: 1, height: 1, rgba: new Uint8ClampedArray([136, 136, 136, 255]) } : undefined;
   const preset = makePreset({
     paint: { mode: 'wash', op: 'normal', opacity: 1, flow: 0.7 },
     dynamics: { opacity: { combine: 'multiply', strength: 1, bindings: [
       { sensor: 'pressure', curve: [[0, 0], [1, 1]] },
     ] } },
+    ...(textured ? { texture: { assetHash: 'a'.repeat(64), mode: 'multiply', strength: 0.6, scale: 1,
+      brightness: 0, contrast: 1, neutralPoint: 0.5, invert: false, cutoffPolicy: 0, cutoffLeft: 0,
+      cutoffRight: 255, offsetX: 0, offsetY: 0, randomOffsetX: false, randomOffsetY: false } } : {}),
   });
   const dabs = makeDabBuffer([
     { x: 7.5, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
     { x: 8, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
   ]);
-  const preview = buildLiveDabIncremental({ preset, dabs, count: 2, color: '#0026ff' }, {
+  const preview = buildLiveDabIncremental({ preset, dabs, count: 2, color: '#0026ff', texturePixels }, {
     scale: 1 / FIXED_POINT_SCALE, dpr: 1,
   });
   preview.paintRange(ctx, 0, 1);

@@ -212,6 +212,7 @@ export class RasterWriteQueue {
         maskingDabs: job.dab.maskingDabs,
         maskingCount: job.dab.maskingCount,
         strokeSeed: job.dab.strokeSeed,
+        livePreview: job.dab.livePreview,
       };
     }
     if (job.stroke) {

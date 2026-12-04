@@ -7,6 +7,8 @@ import { MAX_RASTER_BRUSH_SIZE_LOGICAL } from './schema';
 const MAX_BLUR_KERNEL_RADIUS = 32;
 const BLUR_WORK_PX = 1024 * 1024;
 const BLUR_WORK_ALIGNMENT = 64;
+const BLUR_PREREAD_MAX_DABS = 64;
+const BLUR_READ_AHEAD_PX = 2 * BLUR_WORK_ALIGNMENT;
 
 type BlurPixels = Uint8ClampedArray | Float32Array;
 type DirtyRows = Map<number, { left: number; right: number }[]>;
@@ -30,6 +32,8 @@ interface BlurSurface {
 
 interface BlurStrokeBuffer {
   area?: PremultipliedBlurArea;
+  /** Window touched by the rolling filter. Extra pixels read ahead cannot cause eviction. */
+  window?: Rect;
   dirty?: Rect;
   dirtyRows?: DirtyRows;
   sample?: Float32Array;
@@ -300,6 +304,46 @@ function expandBlurRect(rect: Rect, surface: BlurSurface): Rect {
   return { x, y, width: right - x, height: bottom - y };
 }
 
+function dabSampleRect({ left, top, right, bottom }: BlurDab): Rect {
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+function readBlurBatch(surface: BlurSurface, batch: readonly BlurDab[], work: BlurStrokeBuffer): void {
+  const previous = work.area;
+  if (batch.length === 0 || (batch.length === 1 && !previous)) return;
+  let bounds = previous?.rect ?? dabSampleRect(batch[0]);
+  let separatePixels = 0;
+  for (const dab of batch) {
+    const rect = dabSampleRect(dab);
+    const aligned = expandBlurRect(rect, surface);
+    separatePixels += aligned.width * aligned.height;
+    bounds = mergeBlurRects(bounds, rect);
+  }
+  let next = expandBlurRect(bounds, surface);
+  const pixels = next.width * next.height;
+  const oldPixels = previous ? previous.rect.width * previous.rect.height : 0;
+  // Read a compact batch together. Widely separated dabs keep the rolling
+  // window, which avoids reading a large mostly untouched rectangle.
+  if (pixels <= oldPixels || pixels > BLUR_WORK_PX || pixels - oldPixels > separatePixels) return;
+  if (previous) {
+    // Leave a little room on the sides the stroke is already expanding into.
+    // A widened tip growing on both sides does not imply travel along that axis.
+    const right = next.x + next.width;
+    const bottom = next.y + next.height;
+    const leftGrew = next.x < previous.rect.x;
+    const rightGrew = right > previous.rect.x + previous.rect.width;
+    const topGrew = next.y < previous.rect.y;
+    const bottomGrew = bottom > previous.rect.y + previous.rect.height;
+    const x = leftGrew && !rightGrew ? Math.max(0, next.x - BLUR_READ_AHEAD_PX) : next.x;
+    const y = topGrew && !bottomGrew ? Math.max(0, next.y - BLUR_READ_AHEAD_PX) : next.y;
+    const w = (rightGrew && !leftGrew ? Math.min(surface.width, right + BLUR_READ_AHEAD_PX) : right) - x;
+    const h = (bottomGrew && !topGrew ? Math.min(surface.height, bottom + BLUR_READ_AHEAD_PX) : bottom) - y;
+    if (w * h <= BLUR_WORK_PX && w * h - pixels <= 2 * (pixels - oldPixels)) next = { x, y, width: w, height: h };
+  }
+  const area = loadPremultipliedArea(surface, next, previous);
+  if (area) work.area = area;
+}
+
 function loadPremultipliedArea(surface: BlurSurface, rect: Rect, previous?: PremultipliedBlurArea): PremultipliedBlurArea | undefined {
   const area = { rect, data: new Float32Array(rect.width * rect.height * 4) };
   const right = rect.x + rect.width;
@@ -369,24 +413,33 @@ function paintBlurDabs(
   if (surface.clipWrites) work.dirtyRows ??= new Map();
   let changed = false;
   for (const dab of dabs) {
-    const rect = { x: dab.left, y: dab.top, width: dab.right - dab.left, height: dab.bottom - dab.top };
+    const rect = dabSampleRect(dab);
     const old = work.area;
-    const merged = old ? mergeBlurRects(old.rect, rect) : rect;
-    if (!old || merged.width !== old.rect.width || merged.height !== old.rect.height) {
+    const window = work.window;
+    const merged = window ? mergeBlurRects(window, rect) : rect;
+    if (!window || merged.width !== window.width || merged.height !== window.height) {
       // The window can grow to cover a single complete dab, including its read halo.
       // Evict between windows without rounding the pixels carried into the next one.
       const budget = Math.max(BLUR_WORK_PX, rect.width * rect.height);
-      const keep = old && merged.width * merged.height <= budget;
-      if (!keep) {
+      const keep = window && merged.width * merged.height <= budget;
+      if (!keep && window) {
         flushBlurBuffer(surface, work);
         work.area = undefined;
+        work.window = undefined;
       }
       const required = keep ? merged : rect;
       const expanded = expandBlurRect(required, surface);
       const next = expanded.width * expanded.height <= budget ? expanded : required;
-      const loaded = loadPremultipliedArea(surface, next, old);
-      if (!loaded) break;
-      work.area = loaded;
+      const available = old?.rect;
+      const fitsReadAhead = available && (keep || !window) && next.x >= available.x && next.y >= available.y
+        && next.x + next.width <= available.x + available.width
+        && next.y + next.height <= available.y + available.height;
+      if (!fitsReadAhead) {
+        const loaded = loadPremultipliedArea(surface, next, old);
+        if (!loaded) break;
+        work.area = loaded;
+      }
+      work.window = next;
     }
 
     if (work.area && blurRegion(work.area, dab, deposit, work)) {
@@ -472,7 +525,14 @@ export function blurCanvasDabs(
     read: ({ x, y, width, height }) => readBlurPixels(ctx, x, y, width, height)?.data,
     write: (rect, data, rows) => { if (rows) writeBlurCanvasPatch(ctx, rect, data, rows); },
   };
-  const changed = paintBlurDabs(surface, blurDabs(canvas.width, canvas.height, dabs, from, to, transform, deposit), deposit, work);
+  const stream = blurDabs(canvas.width, canvas.height, dabs, from, to, transform, deposit);
+  let samples: Iterable<BlurDab> = stream;
+  if (retainWork && to - from <= BLUR_PREREAD_MAX_DABS && (to - from > 1 || work.area)) {
+    const batch = [...stream];
+    readBlurBatch(surface, batch, work);
+    samples = batch;
+  }
+  const changed = paintBlurDabs(surface, samples, deposit, work);
   if (retainWork) liveBlurBuffers.set(ctx, { work, nextIndex: to });
   return changed;
 }

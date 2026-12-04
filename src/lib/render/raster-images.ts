@@ -92,7 +92,8 @@ type DecodeJob = {
   reject: (reason: unknown) => void;
 };
 const jobs = new Map<string, DecodeJob>();
-let decoding = false;
+const runningDecodes = new Map<DecodeJob, { bytes: number; foreground: boolean }>();
+let decodeScheduled = false;
 
 async function rasterBlob(hash: string): Promise<Blob> {
   const cached = compressed.get(hash);
@@ -135,58 +136,86 @@ function decodePriority(job: DecodeJob): number {
     signal?.aborted ? best : Math.max(best, priority), -1);
 }
 
-async function drainDecodes(): Promise<void> {
-  while (jobs.size) {
-    let next: DecodeJob | undefined;
-    let priority = -1;
-    for (const [key, job] of jobs) {
-      const wanted = decodePriority(job);
-      if (wanted < 0) {
-        jobs.delete(key);
-        job.resolve();
-      } else if (wanted > priority) {
-        next = job;
-        priority = wanted;
-      }
-    }
-    if (!next) break;
-    const { key, width, height } = next.request;
-    try {
-      if (!decoded.get(key)) {
-        const bitmap = await decode(next.request, next.request.read ?? rasterBlob);
-        if (decodePriority(next) < 0) {
-          bitmap.close();
-        } else if (bitmap.width !== width || bitmap.height !== height) {
-          bitmap.close();
-          throw new Error('Unexpected raster image size');
-        } else {
-          decoded.add(key, bitmap, width * height * 4);
-        }
-      }
-      next.resolve();
-    } catch (err) {
-      next.reject(err);
-    } finally {
+function nextDecode(): { job: DecodeJob; priority: number } | undefined {
+  let next: { job: DecodeJob; priority: number } | undefined;
+  for (const [key, job] of jobs) {
+    if (runningDecodes.has(job)) continue;
+    const priority = decodePriority(job);
+    if (priority < 0) {
       jobs.delete(key);
+      job.resolve();
+    } else if (!next || priority > next.priority) {
+      next = { job, priority };
     }
   }
-  decoding = false;
+  return next;
+}
+
+function decodeBytes({ cel, width, height }: RasterRequest): number {
+  const source = cel.width * cel.height * 4;
+  // The resize fallback can hold the native bitmap, a resized canvas, and the
+  // resized output bitmap at the same time.
+  return width === cel.width && height === cel.height ? source : source + 2 * width * height * 4;
+}
+
+async function runDecode(job: DecodeJob): Promise<void> {
+  const { key, width, height } = job.request;
+  try {
+    if (!decoded.get(key)) {
+      const bitmap = await decode(job.request, job.request.read ?? rasterBlob);
+      if (decodePriority(job) < 0) {
+        bitmap.close();
+      } else if (bitmap.width !== width || bitmap.height !== height) {
+        bitmap.close();
+        throw new Error('Unexpected raster image size');
+      } else {
+        decoded.add(key, bitmap, width * height * 4);
+      }
+    }
+    job.resolve();
+  } catch (err) {
+    job.reject(err);
+  } finally {
+    jobs.delete(key);
+    runningDecodes.delete(job);
+    scheduleDecodes();
+  }
+}
+
+function drainDecodes(): void {
+  decodeScheduled = false;
+  while (runningDecodes.size < 2) {
+    const next = nextDecode();
+    if (!next) return;
+    const bytes = decodeBytes(next.job.request);
+    const foreground = next.priority >= 2;
+    const current = runningDecodes.values().next().value;
+    // A running decode keeps its reservation until it actually returns,
+    // including when its frame has been abandoned.
+    if (current && (!foreground || !current.foreground || bytes + current.bytes > DECODED_BUDGET)) return;
+    runningDecodes.set(next.job, { bytes, foreground });
+    void runDecode(next.job);
+  }
+}
+
+function scheduleDecodes(): void {
+  if (decodeScheduled) return;
+  decodeScheduled = true;
+  queueMicrotask(drainDecodes);
 }
 
 function load(request: RasterRequest, options: LoadOptions): Promise<void> {
   const existing = jobs.get(request.key);
   if (existing) {
     existing.consumers.push(options);
+    scheduleDecodes();
     return existing.promise;
   }
   let finish!: () => void;
   let fail!: (reason: unknown) => void;
   const promise = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
   jobs.set(request.key, { request, consumers: [options], promise, resolve: finish, reject: fail });
-  if (!decoding) {
-    decoding = true;
-    queueMicrotask(() => void drainDecodes());
-  }
+  scheduleDecodes();
   return promise;
 }
 
@@ -211,6 +240,15 @@ export function visibleRasterCells(doc: ToonDocument, frame: number, layers?: re
   return result;
 }
 
+export function rasterPrefetchFits(current: ReadonlyMap<string, number>, next: ReadonlyMap<string, number>): boolean {
+  let bytes = 0;
+  for (const count of current.values()) bytes += count;
+  for (const [key, count] of next) {
+    if (!current.has(key)) bytes += count;
+  }
+  return bytes <= DECODED_BUDGET;
+}
+
 export function rasterImages(
   cells: readonly RasterCel[],
   viewport: Viewport,
@@ -220,6 +258,7 @@ export function rasterImages(
   viewport: Viewport;
   key: string;
   ready: boolean;
+  bitmapBytes: ReadonlyMap<string, number>;
   load: (options?: LoadOptions) => Promise<void>;
   /**
    * Snapshots and pins the currently decoded bitmaps for this visible set so
@@ -232,6 +271,7 @@ export function rasterImages(
       viewport,
       key: '',
       ready: true,
+      bitmapBytes: new Map(),
       load: () => Promise.resolve(),
       retain: () => ({ viewport, release: () => {} }),
     };
@@ -248,6 +288,9 @@ export function rasterImages(
   const pending = [...requests.values()].filter(({ key }) => !decoded.get(key));
   return {
     key: [...requests.values()].map(({ key }) => key).join(','),
+    get bitmapBytes() {
+      return new Map([...requests.values()].map(({ key, width, height }) => [key, width * height * 4]));
+    },
     viewport: {
       ...viewport,
       raster: (cel) => {

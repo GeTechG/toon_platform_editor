@@ -9,10 +9,10 @@
   import type { Cell, Frame, Layer, RasterCel } from '../format/types';
   import { hasRasterLayers } from '../format/studio-document';
   import { resolveCell } from '../model/cells';
-  import { stillStart } from '../model/stills';
+  import { nextStill, stillStart } from '../model/stills';
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
-  import { rasterImages, visibleRasterCells } from '../render/raster-images';
+  import { rasterImages, rasterPrefetchFits, visibleRasterCells } from '../render/raster-images';
   import { readRasterFillBuffers } from '../render/raster-paint';
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
@@ -329,6 +329,7 @@
   // pipette, a hint or a zoom end on a canvas that is gone.
   onDestroy(() => {
     cancelRasterLoad?.abort();
+    resetRasterPrefetch();
     cancelHold();
     clearTimeout(hintTimer);
     clearTimeout(wheelZoomTimer);
@@ -961,7 +962,16 @@
 
   const rasterDecodeGate = new RasterDecodeGate();
   let cancelRasterLoad: AbortController | undefined;
-  let prefetchedRasterKey = '';
+  let rasterPrefetchPlan = '';
+  let rasterPrefetch: { key: string; controller: AbortController } | undefined;
+  function resetRasterPrefetch(): void {
+    rasterPrefetch?.controller.abort();
+    rasterPrefetch = undefined;
+    rasterPrefetchPlan = '';
+  }
+  $effect(() => {
+    if (!editor.playing) resetRasterPrefetch();
+  });
   const rasterHandoff = new RasterDisplayHandoff();
   let rasterHandoffBase: { layer: number; frame: number; cel: RasterCel | undefined } | null = null;
   let activeDabSession: {
@@ -1012,6 +1022,7 @@
       }
       rasterHandoff.reset();
       rasterDecodeGate.reset();
+      resetRasterPrefetch();
       rasterHandoffBase = null;
     };
   });
@@ -1116,13 +1127,27 @@
       retainViewport: images.retain,
       activePendingOps: editor.playing ? [] : editor.pendingRasterOps,
     });
-    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0) return;
-    if (mixed && editor.playing && prefetchedRasterKey !== images.key) {
-      prefetchedRasterKey = images.key;
-      const nextFrame = (frame + 1) % frameCount(editor.doc);
-      const next = rasterImages(visibleRasterCells(editor.doc, nextFrame), viewport, sampleScale);
-      if (!next.ready) void next.load().catch(() => {});
+    if (mixed && editor.playing && images.ready && !ghosts) {
+      const plan = `${nodeId(editor.doc)}:${drawFrame}:${images.key}:${sampleScale}`;
+      if (plan !== rasterPrefetchPlan) {
+        rasterPrefetchPlan = plan;
+        const nextFrame = nextStill(editor.doc, frame);
+        const next = rasterImages(visibleRasterCells(editor.doc, nextFrame), viewport, sampleScale);
+        const fits = !next.ready && rasterPrefetchFits(images.bitmapBytes, next.bitmapBytes);
+        if (next.key !== rasterPrefetch?.key || !fits) {
+          rasterPrefetch?.controller.abort();
+          rasterPrefetch = undefined;
+          if (fits) {
+            const controller = new AbortController();
+            rasterPrefetch = { key: next.key, controller };
+            void next.load({ signal: controller.signal }).catch(() => {});
+          }
+        }
+      }
+    } else {
+      resetRasterPrefetch();
     }
+    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0) return;
     const drawViewport = images.ready ? images.viewport : handoff.viewport;
     rasterHandoffBase = !images.ready && activeRow?.kind === 'raster'
       ? { layer: editor.activeLayer, frame, cel: handoff.displayBase.kind === 'cel' ? handoff.displayBase.cel : undefined }
@@ -3620,8 +3645,8 @@
         const rawUp = toPointerSample(e, true);
         const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
         const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
-        current.interpolator.pushBatch(batch);
-        current.interpolator.finish(e.timeStamp);
+        if (current.interpolator.pushBatch(batch).rebuilt) current.rebuildVersion += 1;
+        if (current.interpolator.finish(e.timeStamp).rebuilt) current.rebuildVersion += 1;
         const layerIdx = editor.doc.layers.indexOf(current.layer);
         const frameIdx = frameOfMark(layerIdx, current.cell);
         if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
@@ -3637,6 +3662,9 @@
             maskingDabs: current.interpolator.maskingSnapshot(),
             maskingCount: current.interpolator.maskingCount,
             strokeSeed: current.seed,
+            livePreview: current.preset.paint.op === 'blur'
+              ? { id: nodeId(current), rebuildVersion: current.rebuildVersion }
+              : undefined,
             pinned: current.pinned,
           }, frameIdx);
         }
