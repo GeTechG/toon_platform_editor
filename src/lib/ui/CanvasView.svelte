@@ -17,8 +17,9 @@
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
   import { canPreviewBlur } from '../raster-brushes/blur-readback';
-  import { DAB_SIZE, DAB_STRIDE, docSampleToDabSample, StrokeInterpolator } from '../raster-brushes/interpolator';
+  import { docSampleToDabSample, StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
   import { createPinnedRasterStroke, type PinnedRasterStroke } from '../raster-brushes/pinning';
+  import type { DabTipPixels } from '../raster-brushes/renderer';
   import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
   import {
     renderRawPolyline,
@@ -52,6 +53,7 @@
   import { studioCells } from '../render/studio-cells';
   import { isFlatPaint, isFilledLineTool } from '../render/dispatch';
   import { cursorShape, pickSource } from './frame-selection';
+  import { rasterBrushCursorPath, rasterBrushCursorPose } from './raster-brush-cursor';
   import {
     hitMode,
     movedBy,
@@ -838,14 +840,64 @@
    * measure. A pixel is a pixel: the width the slider shows is the width that
    * lands, and only the view (fit and zoom) stands between them.
    */
-  let blurDabSize = $state<number | null>(null);
-  const cursorSize = $derived(blurDabSize ?? editor.brushSizeLogical);
-  const cursorDiameter = $derived(diameterOf(cursorSize * (magnet ? 2 : 1)));
+  const cursorSize = $derived(editor.brushSizeLogical * (magnet ? 2 : 1));
+  const cursorDiameter = $derived(diameterOf(cursorSize));
   function diameterOf(size: number): number {
     return Math.max(1, (size * sheetWidth * editor.view.zoom) / (editor.doc.width / FIXED_POINT_SCALE));
   }
+  type DabCursor = {
+    preset: RasterBrushPresetBodyV1;
+    pixels?: DabTipPixels;
+    pose: ReturnType<typeof rasterBrushCursorPose>;
+  };
+  let liveDabCursor = $state.raw<DabCursor | null>(null);
+  let hoverPen = $state.raw<Pick<DabInputSample, 'tiltX' | 'tiltY' | 'twist'> | null>(null);
+  // Keep random rotation and the pipe frame steady on hover. The next stroke
+  // uses that same seed, so its first dab matches the preview given the same input.
+  let nextDabSeed = $state(Date.now() >>> 0);
+  const dabRasterScale = $derived(sheetRaster(editor.doc).level);
+  const dabCursor = $derived.by((): DabCursor | null => {
+    if (liveDabCursor) return liveDabCursor;
+    const preset = editor.activeDabPreset;
+    if (!preset) return null;
+    const preview = new StrokeInterpolator(preset, { seed: nextDabSeed, viewAngle: editor.view.angle });
+    preview.push({ x: 0, y: 0, ...hoverPen });
+    const pixels = editor.peekDabTipPixels(preset);
+    const pose = rasterBrushCursorPose(preset, preview.dabs(), {
+      hasTexture: Boolean(preset.texture && editor.peekDabExtraAssets(preset).texturePixels),
+      hasMasking: preview.maskingCount > 0,
+      scale: dabRasterScale,
+    });
+    return { preset, pixels, pose };
+  });
+  const aimSize = $derived(dabCursor?.pose.width ?? cursorSize);
+  const aimDiameter = $derived(diameterOf(aimSize));
+  const crossCursorEnabled = $derived(editor.ux.crossCursor && editor.settings.crossCursor);
   /** Ring, cross, or the cross alone for a brush too thin to draw a circle for. */
-  const cursorParts = $derived(cursorShape(cursorSize * (magnet ? 2 : 1), cursorDiameter, editor.ux.crossCursor && editor.settings.crossCursor, !!toolSpec(editor.brushTool)?.stroke?.grid));
+  const cursorParts = $derived(cursorShape(aimSize, aimDiameter, crossCursorEnabled, !!toolSpec(editor.brushTool)?.stroke?.grid));
+  const dabCursorPath = $derived(dabCursor && (cursorParts.ring || aimDiameter >= 4)
+    ? rasterBrushCursorPath(dabCursor.preset, dabCursor.pose, dabCursor.pixels)
+    : null);
+  // The full cross would hide an angled tip at ordinary drawing sizes.
+  const aimCross = $derived(dabCursorPath === null
+    ? cursorParts.cross
+    : dabCursorPath === '' || aimDiameter >= 48 || (aimDiameter < 8 && crossCursorEnabled));
+  const dabCursorTransform = $derived.by(() => {
+    if (!dabCursor) return '';
+    const { pose, preset } = dabCursor;
+    const [ax, ay] = preset.tip.anchor;
+    const scale = hitZoom * FIXED_POINT_SCALE;
+    if (pose.procedural?.pixel) return `rotate(${editor.view.angle}) scale(${pose.width * scale})`;
+    return `rotate(${pose.angle + editor.view.angle}) scale(${pose.width * scale * pose.flipX} ${pose.height * scale * pose.flipY}) translate(${-ax} ${-ay})`;
+  });
+
+  function updateHoverPen(e: PointerEvent): void {
+    if (e.pointerType !== 'pen') {
+      hoverPen = null;
+    } else if (hoverPen?.tiltX !== e.tiltX || hoverPen?.tiltY !== e.tiltY || hoverPen?.twist !== e.twist) {
+      hoverPen = { tiltX: e.tiltX, tiltY: e.tiltY, twist: e.twist };
+    }
+  }
   /**
    * The lasso, the bucket and the turn of a transform aim at a point: the
    * system's crosshair was a hair on some desktops and none on others, so
@@ -922,23 +974,26 @@
     readonly color: string;
     readonly opacity: number;
     readonly seed: number;
-    readonly tipPixels?: import('../raster-brushes/renderer').DabTipPixels;
-    readonly texturePixels?: import('../raster-brushes/renderer').DabTipPixels;
-    readonly maskingTipPixels?: import('../raster-brushes/renderer').DabTipPixels;
+    readonly tipPixels?: DabTipPixels;
+    readonly texturePixels?: DabTipPixels;
+    readonly maskingTipPixels?: DabTipPixels;
     readonly interpolator: StrokeInterpolator;
     rebuildVersion: number;
     airbrushTimer?: ReturnType<typeof setInterval>;
   } | null = null;
-  function updateBlurDabSize(session: NonNullable<typeof activeDabSession>): void {
-    const { interpolator, preset } = session;
-    if (preset.paint.op === 'blur' && interpolator.count > 0) {
-      blurDabSize = interpolator.dabs()[(interpolator.count - 1) * DAB_STRIDE + DAB_SIZE];
-    }
+  function updateLiveDabCursor(session: NonNullable<typeof activeDabSession>): void {
+    const { interpolator, preset, tipPixels } = session;
+    const pose = rasterBrushCursorPose(preset, interpolator.dabs(), {
+      hasTexture: Boolean(preset.texture && session.texturePixels),
+      hasMasking: interpolator.maskingCount > 0,
+      scale: dabRasterScale,
+    });
+    liveDabCursor = { preset, pixels: tipPixels, pose };
   }
   function clearActiveDabSession(): void {
     const prev = activeDabSession;
     activeDabSession = null;
-    blurDabSize = null;
+    liveDabCursor = null;
     if (prev?.airbrushTimer) {
       clearInterval(prev.airbrushTimer);
     }
@@ -3049,7 +3104,8 @@
       const extraAssets = editor.peekDabExtraAssets(dabPreset);
       const useFill = strokeButton !== 0;
       const color = useFill ? editor.fillColor : editor.brushColor;
-      const seed = (Date.now() ^ Math.imul(e.pointerId + 1, 2654435761)) >>> 0;
+      const seed = nextDabSeed;
+      nextDabSeed = (seed + 0x9e3779b9) >>> 0;
       const viewScale = sheetWidth > 0 && editor.doc.width > 0
         ? FIXED_POINT_SCALE / Math.max(1e-6, unitsPerPx())
         : 1;
@@ -3091,18 +3147,18 @@
           const prevMaskingCount = session.interpolator.maskingCount;
           const tickRes = session.interpolator.tick(performance.now());
           if (tickRes.rebuilt) session.rebuildVersion += 1;
-          updateBlurDabSize(session);
           if (
             tickRes.toIndex > tickRes.fromIndex
             || session.interpolator.maskingCount > prevMaskingCount
             || tickRes.rebuilt
           ) {
+            updateLiveDabCursor(session);
             scheduleDraw();
           }
         }, tickMs);
       }
       activeDabSession = session;
-      updateBlurDabSize(session);
+      updateLiveDabCursor(session);
       gesturePointerId = e.pointerId;
       scheduleDraw();
       return;
@@ -3170,6 +3226,7 @@
         cursorVisible = true;
         cursorX = e.clientX;
         cursorY = e.clientY;
+        if (!activeDabSession) updateHoverPen(e);
       }
       // Where the zoom buttons, the slider and `+`/`-` will zoom around.
       editor.lastScalePivot = { x: e.clientX - rect.left, y: e.clientY - rect.top };
@@ -3280,9 +3337,12 @@
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
+      const hadMasking = activeDabSession.interpolator.maskingCount > 0;
       const res = activeDabSession.interpolator.pushBatch(batch);
       if (res.rebuilt) activeDabSession.rebuildVersion += 1;
-      updateBlurDabSize(activeDabSession);
+      if (res.toIndex > res.fromIndex || res.rebuilt || (!hadMasking && activeDabSession.interpolator.maskingCount > 0)) {
+        updateLiveDabCursor(activeDabSession);
+      }
       scheduleDraw();
       return;
     }
@@ -3545,7 +3605,8 @@
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
       const current = activeDabSession;
       activeDabSession = null;
-      blurDabSize = null;
+      liveDabCursor = null;
+      updateHoverPen(e);
       if (current.airbrushTimer) {
         clearInterval(current.airbrushTimer);
       }
@@ -3779,6 +3840,7 @@
       cursorVisible = true;
       cursorX = event.clientX;
       cursorY = event.clientY;
+      updateHoverPen(event);
     }}
     onpointerleave={(event) => {
       // A palm lifting by the pen takes neither the ring nor the pivot.
@@ -3942,14 +4004,23 @@
     <span
       class="brush-cursor"
       class:eraser={editor.tool === 'eraser' || editor.tool === 'mega-eraser'}
-      class:cross={cursorParts.cross}
-      class:ringless={!cursorParts.ring}
+      class:cross={aimCross}
+      class:ringless={!cursorParts.ring || dabCursorPath !== null}
       class:square={toolSpec(editor.brushTool)?.stroke?.grid}
       style:transform="translate({cursorX}px, {cursorY}px) translate(-50%, -50%){toolSpec(editor.brushTool)?.stroke?.grid ? ` rotate(${editor.view.angle}deg)` : ''}"
-      style:width="{cursorDiameter}px"
-      style:height="{cursorDiameter}px"
+      style:width="{aimDiameter}px"
+      style:height="{aimDiameter}px"
       aria-hidden="true"
-    ></span>
+    >
+      {#if dabCursorPath}
+        <svg class="raster-tip-cursor" aria-hidden="true">
+          <g transform={dabCursorTransform}>
+            <path class="raster-tip-halo" d={dabCursorPath} vector-effect="non-scaling-stroke" />
+            <path d={dabCursorPath} vector-effect="non-scaling-stroke" />
+          </g>
+        </svg>
+      {/if}
+    </span>
   {/if}
 </div>
 
@@ -4066,6 +4137,26 @@
   /* The pixel tool paints grid cells, so its cursor is one cell. */
   .brush-cursor.square {
     border-radius: 0;
+  }
+  .raster-tip-cursor {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 1px;
+    height: 1px;
+    overflow: visible;
+    fill: none;
+    stroke: var(--ink);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1;
+  }
+  .raster-tip-halo {
+    stroke: var(--canvas);
+    stroke-width: 3;
+  }
+  .eraser .raster-tip-cursor {
+    stroke-dasharray: 3 2;
   }
   /* Tonio adds a crosshair when the circle is too small to aim with, or so
      big the center is lost (tools.js DrawCursor). */

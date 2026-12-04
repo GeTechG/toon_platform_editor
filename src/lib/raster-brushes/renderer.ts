@@ -23,7 +23,7 @@ import {
   DAB_Y,
   evaluateCurve,
 } from './interpolator';
-import type { BrushPaintBlendOp, CurvePoint, ProceduralBrushTipV1, ProceduralTipShape, RasterBrushPresetBodyV1 } from './schema';
+import type { BitmapBrushTipV1, BrushPaintBlendOp, CurvePoint, PipeBrushTipV1, ProceduralBrushTipV1, ProceduralTipShape, RasterBrushPresetBodyV1 } from './schema';
 import {
   applyKritaTextureBlend,
   applyMaskingCompositeOp,
@@ -35,7 +35,7 @@ const LEGACY_MIN_DAB_HEIGHT_PX = 0.5;
 const SUBPIXEL_MIN_DAB_HEIGHT_PX = 0.01;
 const MAX_PROCEDURAL_STAMP_SIDE = 512;
 
-function minDabHeightPx(preset: Pick<RasterBrushPresetBodyV1, 'tip' | 'velocityNormPxPerMs'>): number {
+export function minDabHeightPx(preset: Pick<RasterBrushPresetBodyV1, 'tip' | 'velocityNormPxPerMs'>): number {
   return preset.velocityNormPxPerMs !== undefined && preset.tip.kind === 'procedural'
     ? SUBPIXEL_MIN_DAB_HEIGHT_PX
     : LEGACY_MIN_DAB_HEIGHT_PX;
@@ -277,7 +277,7 @@ function getSoftnessAdjustedCurve(tip: ProceduralBrushTipV1, softness: number): 
   return adjusted;
 }
 
-function sampleKritaMaskAlpha(
+export function sampleKritaMaskAlpha(
   rx: number,
   ry: number,
   width: number,
@@ -436,7 +436,7 @@ function sampleKritaMaskAlpha(
   return clamp01(evaluateCurve(curve, sqDist, 'cubic'));
 }
 
-function usesExtendedProceduralMask(tip: ProceduralBrushTipV1, softness: number): boolean {
+export function usesExtendedProceduralMask(tip: ProceduralBrushTipV1, softness: number): boolean {
   return (
     (tip.falloff !== undefined && tip.falloff !== 'smoothstep')
     || (tip.spikes !== undefined && tip.spikes > 2)
@@ -444,6 +444,24 @@ function usesExtendedProceduralMask(tip: ProceduralBrushTipV1, softness: number)
     || (tip.randomness !== undefined && tip.randomness > 0)
     || Math.abs(softness - 1) > 1e-3
   );
+}
+
+export function needsKritaMaskSupersampling(tip: ProceduralBrushTipV1, width: number, height: number): boolean {
+  return tip.antiAlias && (width < 10 || height < 10);
+}
+
+/** Coverage of a small extended mask on the pixel path, before sharpness. */
+export function sampleKritaPixelMaskAlpha(
+  x: number, y: number, width: number, height: number, tip: ProceduralBrushTipV1, softness: number, supersample: boolean,
+): number {
+  if (!supersample) return sampleKritaMaskAlpha(x, y, width, height, tip, softness);
+  let alpha = 0;
+  for (let sy = -1; sy <= 1; sy++) {
+    for (let sx = -1; sx <= 1; sx++) {
+      alpha += sampleKritaMaskAlpha(x + sx / 3, y + sy / 3, width, height, tip, softness);
+    }
+  }
+  return alpha / 9;
 }
 
 /** Tip geometry parameters needed for exact transformed dab footprint bounds. */
@@ -755,6 +773,22 @@ function adjustTipLuma(v255: number, brightness: number, contrast: number): numb
   return Math.max(0, Math.min(unit, res));
 }
 
+/** Coverage of a decoded tip pixel before per-dab sharpness and texture. */
+export function bitmapDabCoverage(tip: BitmapBrushTipV1 | PipeBrushTipV1): (r: number, g: number, b: number, alpha: number) => number {
+  const brightness = tip.brightness ?? 0;
+  const contrast = tip.contrast ?? 0;
+  if (!tip.lightnessMap && tip.colorAsMask) {
+    return (r, g, b, alpha) => {
+      const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      return ((255 - adjustTipLuma(gray, brightness, contrast)) / 255) * alpha;
+    };
+  }
+  if (!tip.lightnessMap && tip.colorMode === 'alpha' && (Math.abs(brightness) > 1e-6 || Math.abs(contrast) > 1e-6)) {
+    return (_r, _g, _b, alpha) => (255 - adjustTipLuma(Math.round(255 * (1 - alpha)), brightness, contrast)) / 255;
+  }
+  return (_r, _g, _b, alpha) => alpha;
+}
+
 function blendChannel(cb: number, cs: number, mode: BrushPaintBlendOp): number {
   switch (mode) {
     case 'multiply': return cb * cs;
@@ -995,6 +1029,7 @@ function stampDabsIntoRgba(
   const lightnessStr = (tip.kind === 'bitmap' || tip.kind === 'pipe') ? (tip.lightnessStrength ?? 1) : 1;
   const isColorAsMask = (tip.kind === 'bitmap' || tip.kind === 'pipe') && Boolean(tip.colorAsMask) && !isLightnessMap;
   const isRgbaColorMode = (tip.kind === 'bitmap' || tip.kind === 'pipe') && tip.colorMode === 'rgba' && !isColorAsMask && !isLightnessMap;
+  const bitmapCoverage = tip.kind === 'procedural' ? undefined : bitmapDabCoverage(tip);
   const tipBrightness = (tip.kind === 'bitmap' || tip.kind === 'pipe') ? (tip.brightness ?? 0) : 0;
   const tipContrast = (tip.kind === 'bitmap' || tip.kind === 'pipe') ? (tip.contrast ?? 0) : 0;
   const hasTipAdjustment = Math.abs(tipBrightness) > 1e-6 || Math.abs(tipContrast) > 1e-6;
@@ -1080,7 +1115,7 @@ function stampDabsIntoRgba(
     const noiseOriginY = Math.round(cy);
     const hasMaskNoise = tip.kind === 'procedural' && ((tip.density !== undefined && tip.density < 1) || (tip.randomness !== undefined && tip.randomness > 0));
     const extProc = tip.kind === 'procedural' && usesExtendedProceduralMask(tip, softness);
-    const supersample = tip.kind === 'procedural' && tip.antiAlias && (widthPx < 10 || heightPx < 10) && extProc ? 3 : 1;
+    const supersample = tip.kind === 'procedural' && extProc && needsKritaMaskSupersampling(tip, widthPx, heightPx);
     // A hard edge or a narrow falloff needs pixel coverage. A wide gradient
     // already changes smoothly between pixel centers.
     const falloffWidth = Math.min(halfW, halfH) * (1 - hardness);
@@ -1127,20 +1162,7 @@ function stampDabsIntoRgba(
           if (extProc) {
             const locX = (u - 0.5) * widthPx;
             const locY = (v - 0.5) * heightPx;
-            if (supersample === 1) {
-              tipAlpha = sampleKritaMaskAlpha(locX, locY, widthPx, heightPx, tip, softness);
-            } else {
-              let sum = 0;
-              const invSS = 1 / supersample;
-              for (let sy = 0; sy < supersample; sy++) {
-                for (let sx = 0; sx < supersample; sx++) {
-                  const ox = (sx - 1) * invSS;
-                  const oy = (sy - 1) * invSS;
-                  sum += sampleKritaMaskAlpha(locX + ox, locY + oy, widthPx, heightPx, tip, softness);
-                }
-              }
-              tipAlpha = sum / (supersample * supersample);
-            }
+            tipAlpha = sampleKritaPixelMaskAlpha(locX, locY, widthPx, heightPx, tip, softness, supersample);
           } else {
             const nx = u * 2 - 1;
             const ny = v * 2 - 1;
@@ -1162,7 +1184,7 @@ function stampDabsIntoRgba(
           }
         } else if (tipPixels) {
           const [tr, tg, tb, ta] = sampleTipPixel(tipPixels, u, v, pipeFrame, frameCount, tip.antiAlias);
-          tipAlpha = ta;
+          tipAlpha = bitmapCoverage!(tr, tg, tb, ta);
           if (isLightnessMap) {
             const rawGray = Math.round(0.299 * tr + 0.587 * tg + 0.114 * tb);
             const adjGray = hasTipAdjustment ? adjustTipLuma(rawGray, tipBrightness, tipContrast) : rawGray;
@@ -1171,10 +1193,6 @@ function stampDabsIntoRgba(
             sr = dabR * (1 - lightnessStr) + mod(dabR) * lightnessStr;
             sg = dabG * (1 - lightnessStr) + mod(dabG) * lightnessStr;
             sb = dabB * (1 - lightnessStr) + mod(dabB) * lightnessStr;
-          } else if (isColorAsMask) {
-            const rawGray = Math.round(0.299 * tr + 0.587 * tg + 0.114 * tb);
-            const adjGray = hasTipAdjustment ? adjustTipLuma(rawGray, tipBrightness, tipContrast) : rawGray;
-            tipAlpha = ((255 - adjGray) / 255) * ta;
           } else if (isRgbaColorMode) {
             let rr = tr / 255;
             let gg = tg / 255;
@@ -1185,10 +1203,6 @@ function stampDabsIntoRgba(
             sr = rr;
             sg = gg;
             sb = bb;
-          } else if (hasTipAdjustment) {
-            const invAlpha = Math.round(255 * (1 - ta));
-            const adj = adjustTipLuma(invAlpha, tipBrightness, tipContrast);
-            tipAlpha = (255 - adj) / 255;
           }
         } else {
           // Fallback soft circle if bitmap tip asset is unavailable
@@ -1644,7 +1658,7 @@ function buildKritaProceduralStamp(
   const img = ctx.createImageData(w, h);
   const [r, g, b] = eraseMask ? [0, 0, 0] : parseHexColor(color);
   const data = img.data;
-  const supersample = tip.antiAlias && (sampleW < 10 || sampleH < 10) ? 3 : 1;
+  const supersample = needsKritaMaskSupersampling(tip, sampleW, sampleH) ? 3 : 1;
   const invSS = 1 / supersample;
   const stampNoiseOriginX = Math.round(w * 0.5);
   const stampNoiseOriginY = Math.round(h * 0.5);
@@ -2448,6 +2462,61 @@ export function renderBlurDabsToCanvas2D(
   return blurCanvasDabs(ctx, dabs, fromIndex, toIndex, options, blurColorDeposit(preset, color), options.retainBlurWork);
 }
 
+type DabMaskMode = NonNullable<Canvas2DDabRenderOptions['maskMode']>;
+
+function canvasDabPixelFlags(preset: RasterBrushPresetBodyV1, maskMode: DabMaskMode, hasTexture: boolean, hasMasking: boolean) {
+  const needsPixelDynWash = (maskMode === 'wash-scratch' || maskMode === 'stroke-scratch') && hasDynamicWashOpacity(preset);
+  const needsPixelMaxWash = maskMode === 'wash-scratch' && preset.paint.washAccumulation === 'max';
+  const needsPixelColor = Boolean(preset.dynamics?.hue || preset.dynamics?.saturation || preset.dynamics?.value || preset.dynamics?.darken);
+  const needsPixelTipAdj = preset.tip.kind !== 'procedural' && Boolean(
+    preset.tip.lightnessMap || preset.tip.colorAsMask || preset.tip.brightness || preset.tip.contrast,
+  );
+  const needsPixelCopy = maskMode === 'none' && preset.paint.op !== 'erase' && preset.paint.blendOp === 'copy';
+  const needsFullPixelRange = needsPixelDynWash || needsPixelMaxWash || hasTexture || hasMasking
+    || needsPixelColor || needsPixelTipAdj || needsPixelCopy;
+  return { needsPixelDynWash, needsPixelColor, needsPixelCopy, needsFullPixelRange };
+}
+
+function hasDynamicDabRotation(preset: RasterBrushPresetBodyV1): boolean {
+  return preset.stroke.rotationMode !== 'fixed' || preset.stroke.rotationJitterDeg > 0
+    || Boolean(preset.dynamics?.angle || preset.dynamics?.rotation);
+}
+
+function hasProceduralMaskNoise(tip: RasterBrushPresetBodyV1['tip']): boolean {
+  return tip.kind === 'procedural' && ((tip.density ?? 1) < 1 || (tip.randomness ?? 0) > 0);
+}
+
+function hasCenteredDabAnchor(tip: RasterBrushPresetBodyV1['tip']): boolean {
+  return Math.abs(tip.anchor[0] - 0.5) <= 1e-6 && Math.abs(tip.anchor[1] - 0.5) <= 1e-6;
+}
+
+function sharpDabNeedsPixels(bakeRotation: boolean, dynamicRotation: boolean, maskNoise: boolean, minSize: number): boolean {
+  return !bakeRotation || dynamicRotation || maskNoise || minSize < 4;
+}
+
+/** Selects the sampling path of the canvas's live procedural dab. */
+export function liveProceduralDabUsesPixels(
+  preset: RasterBrushPresetBodyV1, dabs: Float32Array, index: number,
+  size: number, aspect: number, hasTexture: boolean, hasMasking: boolean, scale: number,
+): boolean {
+  const erase = preset.paint.op === 'erase';
+  const wash = preset.paint.mode === 'wash';
+  const copy = !erase && preset.paint.blendOp === 'copy';
+  const maskMode = copy ? 'none' : hasMasking ? 'stroke-scratch' : wash ? 'wash-scratch' : erase ? 'erase-mask' : 'none';
+  const { needsFullPixelRange } = canvasDabPixelFlags(preset, maskMode, hasTexture, hasMasking);
+  const w = size * scale;
+  const { tip } = preset;
+  const spiked = tip.kind === 'procedural' && (tip.spikes ?? 2) > 2;
+  const h = spiked ? w : Math.max(minDabHeightPx(preset) * scale, w * aspect);
+  const angle = dabs[index + DAB_ANGLE] ?? preset.tip.angleDeg * Math.PI / 180;
+  const sharp = dabs[index + DAB_SHARPNESS] >= 1 || preset.sharpness !== undefined;
+  const bakeRotation = hasCenteredDabAnchor(preset.tip) && !dabs[index + DAB_MIRROR_FLAGS];
+  const sharpPixels = sharp && isNonZeroAngle(angle) && !isRotationallySymmetricTip(tip, aspect) && sharpDabNeedsPixels(
+    bakeRotation, hasDynamicDabRotation(preset), hasProceduralMaskNoise(tip), Math.min(w, h),
+  );
+  return needsFullPixelRange || sharpPixels;
+}
+
 /**
  * Incremental Canvas 2D dab renderer for live stroke preview, pending queue
  * replay, and raster cel baking.
@@ -2478,22 +2547,7 @@ export function renderDabsToCanvas2D(
 
   const needsPixelTex = Boolean(preset.texture && options.texturePixels);
   const needsPixelMasking = Boolean(preset.maskingBrush && options.maskingDabs && maskingCount > 0);
-  const needsPixelDynWash = (maskMode === 'wash-scratch' || maskMode === 'stroke-scratch') && hasDynamicWashOpacity(preset);
-  const needsPixelMaxWash = maskMode === 'wash-scratch' && preset.paint.washAccumulation === 'max';
-  const needsPixelColor = Boolean(
-    preset.dynamics?.hue
-    || preset.dynamics?.saturation
-    || preset.dynamics?.value
-    || preset.dynamics?.darken,
-  );
-  const needsPixelTipAdj = (preset.tip.kind === 'bitmap' || preset.tip.kind === 'pipe') && Boolean(
-    preset.tip.lightnessMap
-    || preset.tip.colorAsMask
-    || preset.tip.brightness
-    || preset.tip.contrast,
-  );
-  const needsPixelCopy = maskMode === 'none' && preset.paint.op !== 'erase' && preset.paint.blendOp === 'copy';
-  const needsFullPixelRange = needsPixelDynWash || needsPixelMaxWash || needsPixelTex || needsPixelMasking || needsPixelColor || needsPixelTipAdj || needsPixelCopy;
+  const { needsPixelDynWash, needsPixelColor, needsPixelCopy, needsFullPixelRange } = canvasDabPixelFlags(preset, maskMode, needsPixelTex, needsPixelMasking);
   const canReadPixels = !options.resolveStamp && typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function';
 
   if (
@@ -2649,11 +2703,10 @@ export function renderDabsToCanvas2D(
   const tip = preset.tip;
   const baseAspect = tip.kind === 'pipe' ? (tip.aspect ?? 1) : tip.aspect;
   const [anchorX, anchorY] = tip.anchor;
-  const centeredAnchor = Math.abs(anchorX - 0.5) <= 1e-6 && Math.abs(anchorY - 0.5) <= 1e-6;
+  const centeredAnchor = hasCenteredDabAnchor(tip);
   const minHeight = minDabHeightPx(preset) * scale;
-  const hasDynamicRotation = preset.stroke.rotationMode !== 'fixed' || preset.stroke.rotationJitterDeg > 0
-    || Boolean(preset.dynamics?.angle || preset.dynamics?.rotation);
-  const hasMaskNoise = tip.kind === 'procedural' && ((tip.density ?? 1) < 1 || (tip.randomness ?? 0) > 0);
+  const hasDynamicRotation = hasDynamicDabRotation(preset);
+  const hasMaskNoise = hasProceduralMaskNoise(tip);
   const erase = preset.paint.op === 'erase';
   const prevGco = ctx.globalCompositeOperation;
   const prevAlpha = ctx.globalAlpha;
@@ -2747,7 +2800,7 @@ export function renderDabsToCanvas2D(
       const bakeSharpRotation = rotatedProceduralSharpness && !options.resolveStamp
         && mirrorFlags === 0 && centeredAnchor;
       // Small rotated tips can fall between the sample centers of a cached stamp.
-      if (canReadPixels && rotatedProceduralSharpness && (!bakeSharpRotation || hasDynamicRotation || hasMaskNoise || Math.min(w, h) < 4)) {
+      if (canReadPixels && rotatedProceduralSharpness && sharpDabNeedsPixels(bakeSharpRotation, hasDynamicRotation, hasMaskNoise, Math.min(w, h))) {
         if (pixelRunStart === -1) pixelRunStart = i;
         continue;
       }

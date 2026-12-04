@@ -244,10 +244,10 @@ describe('the cursor over the canvas', () => {
   });
 
   it('measures the ring by the width the stroke really lands at', () => {
-    expect(source).toContain('blurDabSize ?? editor.brushSizeLogical');
-    expect(source).toContain('diameterOf(cursorSize * (magnet ? 2 : 1))');
+    expect(source).toContain('dabCursor?.pose.width ?? cursorSize');
+    expect(source).toContain('diameterOf(aimSize)');
     expect(source).toContain('(size * sheetWidth * editor.view.zoom)');
-    expect(source).toContain('blurDabSize = interpolator.dabs()[(interpolator.count - 1) * DAB_STRIDE + DAB_SIZE]');
+    expect(source).toContain('rasterBrushCursorPose(preset, interpolator.dabs(),');
   });
 
   it('explains denied blur readback before starting a raster stroke', () => {
