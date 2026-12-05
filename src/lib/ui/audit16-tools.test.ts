@@ -66,18 +66,16 @@ describe('a copy during a live move takes what the screen shows', () => {
     // move: pasted elsewhere, the drawing came back where it had been. Cut
     // and paste apply the move first; a copy leaves it live.
     const copy = method('copyCurrentSelection');
-    expect(copy).toContain('doc = this.docWithTransform()');
+    expect(method('copySelection')).toContain('this.copyCurrentSelection(source, this.docWithTransform())');
+    expect(method('copySelection')).toContain('this.withRasterTransformSnapshot');
     expect(copy).toContain('copyCells(doc, source)');
   });
 });
 
 describe('the lasso shows no brush ring', () => {
-  it('outside a handle it is the plain arrow, not the brush it does not draw with', () => {
-    // With the lasso in hand and no handle under the pointer, the canvas hid
-    // the arrow and drew the brush ring: a press there takes the frame, it
-    // lays no line.
+  it('outside the handles the cursor shows where an outline can start', () => {
     const cursor = canvas.match(/const overlayCursor = \$derived\([^]*?\n  \);/)?.[0] ?? '';
-    expect(cursor).toMatch(/editor\.tool === 'lasso'[^]*'default'/);
+    expect(cursor).toMatch(/editor\.tool === 'loop'[^]*'crosshair'/);
   });
 });
 
@@ -104,10 +102,10 @@ describe('the manual names the keys of a live transform', () => {
     const rows = (tools: { id: string; label: string }[]) =>
       manualSections({ input: 'cursor', tools, quickPalette: false, hasProjectFile: false, fullscreen: true, toolOpensBrush: false, keysOf: () => ['+'] })
         .find((one) => one.id === 'selection')?.rows.map((row) => row.id) ?? [];
-    expect(rows([{ id: 'lasso', label: 'Трансформация' }])).toEqual(
+    expect(rows([{ id: 'loop', label: 'Выделение' }])).toEqual(
       expect.arrayContaining(['transform-turn-left', 'transform-turn-right', 'transform_size', 'transform_move', 'transform_apply', 'transform_cancel']),
     );
-    expect(rows([{ id: 'pencil', label: 'Кисть' }])).toEqual([]);
+    expect(rows([{ id: 'pencil', label: 'Кисть' }])).not.toContain('tool:loop');
     expect(ru.key.transform_turn_left).toContain('15°');
     expect(ru.key.transform_turn_right).toContain('15°');
     expect(ru.key.transform_apply).toContain('трансформ');

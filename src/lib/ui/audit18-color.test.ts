@@ -37,7 +37,7 @@ describe('восемнадцатый аудит: цвет', () => {
     // selectTool берёт пипетку заново — с EyeDropper поверх только что
     // открытого черновика; restoreTool кладёт инструмент как был.
     const restore = method('restoreState');
-    expect(restore).toContain('this.restoreTool(saved.tool as Tool)');
+    expect(restore).toContain('this.restoreTool(');
     expect(restore).not.toContain('this.selectTool(');
     expect(method('restoreTool')).not.toContain('openBrowserPicker');
   });

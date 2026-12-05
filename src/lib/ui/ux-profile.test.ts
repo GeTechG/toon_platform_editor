@@ -63,7 +63,7 @@ describe('the editor profile', () => {
   it('offers its whole toolset, the pixel of the shipped plugin included', () => {
     expect(toonop.tools).toEqual([
       'pencil', 'eraser', 'feather', 'mega-eraser', 'pipette', 'bucket', 'shapes',
-      'drag', 'lasso', 'loop', 'magnet', 'distort', 'pixel',
+      'drag', 'loop', 'magnet', 'distort', 'pixel',
     ]);
   });
 });
@@ -137,7 +137,7 @@ describe('toolAfterColorChange', () => {
 
 describe('help tools and the drawing tool behind them', () => {
   it('names the tools that only help, never draw', () => {
-    expect((['pipette', 'drag', 'lasso', 'distort'] as const).every(isHelpTool)).toBe(true);
+    expect((['pipette', 'drag', 'loop', 'distort'] as const).every(isHelpTool)).toBe(true);
     expect((['pencil', 'eraser', 'feather', 'mega-eraser'] as const).some(isHelpTool)).toBe(false);
   });
 

@@ -74,23 +74,23 @@ describe('окно цвета открывается на поле цвета, �
   });
 });
 
-describe('у лассо и у руки по две клавиши, и подсказки называют обе', () => {
-  it('рука — D и O, лассо — Q и S', () => {
+describe('клавиши руки и выделения', () => {
+  it('рука — D и O, выделение — R', () => {
     expect(toolKeyList('drag')).toEqual(['D', 'O']);
-    expect(toolKeyList('lasso')).toEqual(['Q', 'S']);
+    expect(toolKeyList('loop')).toEqual(['R']);
     expect(toolKeyList('pencil')).toEqual(['B']);
   });
 
-  it('заголовки инструментов называют обе клавиши', () => {
+  it('заголовки инструментов называют их клавиши', () => {
     expect(t('tool.hand.title')).toContain('D или O');
-    expect(t('tool.transform.title')).toContain('Q или S');
+    expect(t('tool.selection.title')).toContain('(R)');
   });
 
   it('кнопка инструмента отдаёт обе клавиши и в data-key, и в aria-keyshortcuts', () => {
     expect(toolKey).toContain('editor.keysOf(command).map(chordLabel)');
     expect(toolKey).toContain('aria-keyshortcuts={editor.keyAria(command)}');
     expect(toolKey).toContain("data-key={keys.join(' / ') || undefined}");
-    for (const [tool, label, aria] of [['drag', 'D / O', 'D O'], ['lasso', 'Q / S', 'Q S']]) {
+    for (const [tool, label, aria] of [['drag', 'D / O', 'D O'], ['loop', 'R', 'R']]) {
       const chords = table.bindings(`tool:${tool}`);
       expect(chords.map(chordLabel).join(' / ')).toBe(label);
       expect(chords.map(chordAria).join(' ')).toBe(aria);

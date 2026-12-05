@@ -36,7 +36,7 @@ export interface ManualContext {
 }
 
 /** Tools that belong to another section than drawing. */
-const ELSEWHERE = new Set(['pipette', 'drag', 'lasso', 'loop']);
+const ELSEWHERE = new Set(['pipette', 'drag', 'loop']);
 
 export function manualSections(ctx: ManualContext): ManualSection[] {
   const has = (tool: string): boolean => ctx.tools.some((one) => one.id === tool);
@@ -145,22 +145,17 @@ export function manualSections(ctx: ManualContext): ManualSection[] {
     },
     {
       id: 'selection',
-      keys: has('lasso') || has('loop')
-        ? [
-            ...(has('lasso') ? [tool('lasso')] : []),
-            ...(has('loop') ? [tool('loop')] : []),
-            ...(has('lasso')
-              ? [
-                  command('transform-turn-left', 'transform_turn_left'),
-                  command('transform-turn-right', 'transform_turn_right'),
-                  fixed('transform_size', size),
-                  fixed('transform_move', nudge),
-                  fixed('transform_apply', 'Enter'),
-                  fixed('transform_cancel', 'Esc'),
-                ]
-              : []),
-          ]
-        : [],
+      keys: [
+        ...(has('loop') ? [tool('loop')] : []),
+        command('select-all', 'select_all'),
+        command('deselect', 'deselect'),
+        command('transform-turn-left', 'transform_turn_left'),
+        command('transform-turn-right', 'transform_turn_right'),
+        fixed('transform_size', size),
+        fixed('transform_move', nudge),
+        fixed('transform_apply', 'Enter'),
+        fixed('transform_cancel', 'Esc'),
+      ],
     },
     {
       id: 'file',

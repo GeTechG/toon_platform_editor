@@ -59,7 +59,7 @@ describe('what a finger hold may turn into the pipette', () => {
 
   it('the pipette itself, the lasso, a transform, a tool’s own drag and the preview keep the finger', () => {
     expect(mayHoldPick({ ...press, tool: 'pipette' })).toBe(false);
-    expect(mayHoldPick({ ...press, tool: 'lasso' })).toBe(false);
+    expect(mayHoldPick({ ...press, tool: 'loop' })).toBe(false);
     expect(mayHoldPick({ ...press, transform: true })).toBe(false);
     expect(mayHoldPick({ ...press, ownGesture: true })).toBe(false);
     expect(mayHoldPick({ ...press, playing: true })).toBe(false);

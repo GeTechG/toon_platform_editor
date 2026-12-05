@@ -7,10 +7,10 @@ import { resolveToolSelection, TOONOP_UX } from './ux-profile';
 
 describe('raster layer toolset', () => {
   test('classifies raster-capable vs vector-only tools', () => {
-    for (const id of ['pencil', 'eraser', 'blur', 'feather', 'bucket', 'shapes', 'pixel', 'pipette', 'drag']) {
+    for (const id of ['pencil', 'eraser', 'blur', 'feather', 'bucket', 'shapes', 'pixel', 'pipette', 'drag', 'loop']) {
       expect(isRasterTool(id)).toBe(true);
     }
-    for (const id of ['mega-eraser', 'lasso', 'loop', 'magnet', 'distort']) {
+    for (const id of ['mega-eraser', 'magnet', 'distort']) {
       expect(isRasterTool(id)).toBe(false);
     }
   });
@@ -62,11 +62,12 @@ describe('raster layer toolset', () => {
       toolItem('bucket'),
       toolItem('pipette'),
       toolItem('drag'),
+      toolItem('loop'),
       'history',
     ]);
     expect(rasterLayout.hidden).toContain(toolItem('shapes'));
     expect(rasterLayout.hidden).toContain(toolItem('pixel'));
-    for (const vectorOnly of ['mega-eraser', 'lasso', 'loop', 'magnet', 'distort']) {
+    for (const vectorOnly of ['mega-eraser', 'magnet', 'distort']) {
       expect(rasterLayout.left).not.toContain(toolItem(vectorOnly));
       expect(rasterLayout.hidden).not.toContain(toolItem(vectorOnly));
     }
@@ -86,10 +87,10 @@ describe('raster layer toolset', () => {
 
   test('falls back to the original tool slot when only vector tools were placed on desktop', () => {
     const base = presetPanels(DEFAULT_PRESET);
-    const movedToShelf = base.left.filter((id) => id.startsWith('tool:') && id !== toolItem('lasso'));
+    const movedToShelf = base.left.filter((id) => id.startsWith('tool:') && id !== toolItem('magnet'));
     const vectorOnly = {
       ...base,
-      left: [toolItem('lasso'), 'history'],
+      left: [toolItem('magnet'), 'history'],
       hidden: [...base.hidden, ...movedToShelf],
     };
     const rasterLayout = panelsForLayer(vectorOnly, true);
@@ -97,7 +98,7 @@ describe('raster layer toolset', () => {
     expect(rasterLayout.hidden).not.toContain(toolItem('bucket'));
     expect(visibleTools(rasterLayout)).toEqual(['blur', 'bucket']);
     // Saved layout is untouched
-    expect(vectorOnly.left).toEqual([toolItem('lasso'), 'history']);
+    expect(vectorOnly.left).toEqual([toolItem('magnet'), 'history']);
   });
 });
 
@@ -107,11 +108,11 @@ describe('raster layer tool selection and memory', () => {
   const rasterTools = visibleTools(panelsForLayer(vectorLayout, true));
 
   test('exposes raster tools on raster layers and rejects vector-only tools via resolveToolSelection', () => {
-    for (const id of ['pencil', 'eraser', 'blur', 'feather', 'bucket', 'pipette', 'drag']) {
+    for (const id of ['pencil', 'eraser', 'blur', 'feather', 'bucket', 'pipette', 'drag', 'loop']) {
       expect(rasterTools).toContain(id);
       expect(resolveToolSelection(id, '#000000', TOONOP_UX, true, rasterTools)).toBe(id);
     }
-    for (const vectorOnly of ['mega-eraser', 'lasso', 'loop', 'magnet', 'distort']) {
+    for (const vectorOnly of ['mega-eraser', 'magnet', 'distort']) {
       expect(rasterTools).not.toContain(vectorOnly);
       expect(resolveToolSelection(vectorOnly, '#000000', TOONOP_UX, true, rasterTools)).toBeNull();
     }

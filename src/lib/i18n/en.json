@@ -334,13 +334,12 @@
       "label": "Hand",
       "title": "Hand (D or O) — move the canvas"
     },
-    "transform": {
-      "label": "Transform",
-      "title": "Transform (Q or S) — move, rotate and scale the frame"
-    },
-    "lasso": {
-      "label": "Lasso",
-      "title": "Lasso (R) — loop around and move only what's inside"
+    "selection": {
+      "label": "Selection",
+      "title": "Selection (R) — outline part of the drawing",
+      "freehand": "Lasso",
+      "rect": "Rectangular selection",
+      "ellipse": "Elliptical selection"
     },
     "editor_brush": {
       "label": "Editor brush",
@@ -678,7 +677,7 @@
     "hold_empty": "Nothing here — no color picked",
     "blur_readback_blocked": "Blur is unavailable because the browser blocked canvas readback",
     "nothing_to_transform": "Nothing to transform in this frame — draw something first",
-    "nothing_in_loop": "The loop is empty — circle what you want to move",
+    "nothing_in_loop": "The selection is empty",
     "transform_locked": "First apply the transform (Enter) or cancel it (Esc)",
     "frame_full": "Frame is full: it has hit the format's stroke limit",
     "over_budget": "Toon is over the limit: you can keep drawing, but you can't publish until you remove some",
@@ -1250,6 +1249,8 @@
     "frame_first": "First frame",
     "frame_last": "Last frame",
     "add_frame": "Add frame after",
+    "select_all": "Select all",
+    "deselect": "Deselect",
     "add_frame_before": "Add frame before",
     "duplicate_frame": "Duplicate frame",
     "delete_frame": "Delete frame",

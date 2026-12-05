@@ -55,8 +55,8 @@ describe('the manual says what each key does in this studio', () => {
     const none = { tools: [{ id: 'pencil', label: 'Кисть' }] };
     expect(idsOf('sheet')).toContain('tool:drag');
     expect(idsOf('sheet', none)).not.toContain('tool:drag');
-    expect(idsOf('selection')).toContain('tool:lasso');
-    expect(idsOf('selection', none)).not.toContain('tool:lasso');
+    expect(idsOf('selection')).toContain('tool:loop');
+    expect(idsOf('selection', none)).not.toContain('tool:loop');
     expect(idsOf('draw')).toEqual(expect.arrayContaining(['tool:distort', 'tool:mega-eraser']));
     expect(idsOf('draw', none)).not.toContain('tool:distort');
     expect(idsOf('draw', none)).not.toContain('tool:mega-eraser');

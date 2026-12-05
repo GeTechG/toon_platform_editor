@@ -218,7 +218,7 @@ describe('the studio out of the box: every key the reference and we promised', (
     ['z', 'undo'], ['Shift+z', 'undo'], ['Ctrl+z', 'undo'], ['Ctrl+Shift+z', 'redo'], ['y', 'redo'], ['Ctrl+y', 'redo'],
     ['c', 'copy'], ['Ctrl+c', 'copy'], ['v', 'paste'], ['Ctrl+v', 'paste'], ['Ctrl+x', 'cut'], ['x', 'swap'],
     ['m', 'merge'], ['Ctrl+m', 'merge'],
-    ['a', 'add-frame'], ['F7', 'add-frame'], ['Ctrl+a', 'add-frame-before'], ['Ctrl+F7', 'add-frame-before'],
+    ['a', 'add-frame'], ['F7', 'add-frame'], ['Ctrl+a', 'select-all'], ['Ctrl+d', 'deselect'], ['Ctrl+F7', 'add-frame-before'],
     ['Shift+a', 'add-layer'], ['Shift+F7', 'add-layer'], ['Ctrl+Shift+a', 'add-layer-before'], ['Ctrl+Shift+F7', 'add-layer-before'],
     ['g', 'duplicate-frame'], ['Delete', 'delete-frame'], ['Backspace', 'delete-frame'],
     ['Shift+Delete', 'delete-layer'], ['Shift+Backspace', 'delete-layer'],

@@ -7,8 +7,7 @@ const context = (patch: Partial<ManualContext> = {}): ManualContext => ({
     { id: 'pencil', label: 'Кисть' },
     { id: 'bucket', label: 'Заливка' },
     { id: 'drag', label: 'Рука' },
-    { id: 'lasso', label: 'Трансформация' },
-    { id: 'loop', label: 'Лассо' },
+    { id: 'loop', label: 'Выделение' },
     { id: 'my-plugin', label: 'Штамп' },
   ],
   quickPalette: false,
@@ -49,7 +48,7 @@ describe('the sheet says what is true of this studio', () => {
     expect(ids(section('sheet')!.rows)).toContain('tool:drag');
     const noHand = context({ tools: [{ id: 'pencil', label: 'Кисть' }] });
     expect(ids(section('sheet', noHand)!.rows)).not.toContain('tool:drag');
-    expect(manualSections(noHand).find((one) => one.id === 'selection')?.rows.some((row) => row.id === 'tool:lasso')).toBeFalsy();
+    expect(manualSections(noHand).find((one) => one.id === 'selection')?.rows.some((row) => row.id === 'tool:loop')).toBeFalsy();
   });
 
   it('the pipette is always there: its key works without a tool on the panel', () => {
@@ -61,9 +60,9 @@ describe('the sheet says what is true of this studio', () => {
     expect(ids(section('sheet', context({ fullscreen: false }))!.rows)).not.toContain('fullscreen');
   });
 
-  it('a section with nothing to say is not drawn', () => {
+  it('artwork shortcuts are documented even with the selection tool hidden', () => {
     const noLasso = context({ tools: [{ id: 'pencil', label: 'Кисть' }] });
-    expect(manualSections(noLasso).map((one) => one.id)).not.toContain('selection');
+    expect(ids(section('selection', noLasso)!.rows)).toContain('select-all');
   });
 });
 

@@ -25,19 +25,19 @@ describe('a phone draws toonop’s desktop', () => {
     const cut = phoneLayout(bareShelf, base, keep);
     expect(cut.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tools', 'tool-box', 'color-key']);
     // The transform among them (owner, 2026-10-07: «трансформацию спрячь в инструменты»).
-    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet']);
+    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet']);
   });
 
   it('the row scales with the screen: a wide one holds every tool and no key for the rest, any other only the essential ones', () => {
     const wide = phoneLayout(bareShelf, base, { ...keep, room: 12 });
-    expect(wide.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool-box', 'color-key']);
+    expect(wide.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet', 'tool-box', 'color-key']);
     expect(wide.tools).toEqual([]);
     // One short of them all: still only the essential ones, not «whatever came next».
     const near = phoneLayout(bareShelf, base, { ...keep, room: 5 });
     expect(near.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tools', 'tool-box', 'color-key']);
     const narrow = phoneLayout(bareShelf, base, { ...keep, room: 2 });
     expect(narrow.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tools', 'tool-box', 'color-key']);
-    expect(narrow.tools).toEqual(['tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet']);
+    expect(narrow.tools).toEqual(['tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet']);
   });
 
   // A phone has no shelf and no arranger (owner, 2026-10-18: «давай тогда уже
@@ -45,9 +45,9 @@ describe('a phone draws toonop’s desktop', () => {
   it('a tool on the shelf is a tool like any other: behind the key for the other tools, or in the row where it fits', () => {
     const vector = panelsForLayer(base, false);
     // toonop's own shelf: the bucket, the shapes, the distortion, the pixel brush.
-    expect(phoneLayout(vector, base, keep).tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel']);
+    expect(phoneLayout(vector, base, keep).tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel']);
     const wide = phoneLayout(vector, base, { ...keep, room: 12 });
-    expect(wide.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel', 'tool-box', 'color-key']);
+    expect(wide.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel', 'tool-box', 'color-key']);
     // One the profile does not draw stays out.
     expect(phoneLayout(movePanelItem(bareShelf, 'tool:pipette', 'hidden'), base, keep).tools).not.toContain('tool:pipette');
   });
@@ -158,7 +158,7 @@ describe('a phone draws toonop’s desktop', () => {
     const cut = phoneLayout(bareShelf, base, { ...keep, tall: false, room: 12 });
     expect(cut.panels.top).toEqual(['publish', 'more', 'history', 'spring:lead', 'add-frame', 'transport', 'onion', 'audio', 'spring', 'tool:pencil', 'tool:eraser', 'tools', 'tool-box', 'color-key']);
     expect(cut.panels.rows).toEqual([['timeline']]);
-    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet']);
+    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:loop', 'tool:magnet']);
     // «Добавить кадр», three of the transport, the onion skin and the sound take the row's room with undo and redo.
     expect(editorUi).toContain('keys: tall ? 3 : 11');
     // In the middle of the row (owner: «сделай их по центру»): a spring on either side.
@@ -387,7 +387,7 @@ describe('the desktop’s bar over the canvas stays one row', () => {
     right: [],
     top: [
       'publish', 'save', 'export', 'audio', 'onion', 'settings', 'manual', 'fullscreen', 'saved', 'spring',
-      ...['pencil', 'eraser', 'feather', 'mega-eraser', 'pipette', 'drag', 'lasso'].map(toolItem),
+      ...['pencil', 'eraser', 'feather', 'mega-eraser', 'pipette', 'drag', 'loop'].map(toolItem),
       'color-key',
     ],
     rows: [['fps', 'add-frame', 'transport'], ['timeline']],
@@ -403,7 +403,7 @@ describe('the desktop’s bar over the canvas stays one row', () => {
     expect(cut.panels.top.slice(0, firstTool)).toEqual(base.top.slice(0, firstTool));
     expect(cut.panels.top.slice(firstTool)).toEqual(['tool:pencil', 'tool:eraser', 'tools', 'color-key']);
     // The pipette's item is toonop's own: it draws no key there, in the row or in the list.
-    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:pipette', 'tool:drag', 'tool:lasso']);
+    expect(cut.tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:pipette', 'tool:drag', 'tool:loop']);
     expect(cut.more).toEqual([]);
     // The columns and the bar under the canvas are the user's own.
     expect(cut.panels.left).toEqual(base.left);

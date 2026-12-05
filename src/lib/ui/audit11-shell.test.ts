@@ -46,7 +46,7 @@ describe('a held key', () => {
     expect(handler).toMatch(/if \(e\.repeat && !\(command !== null && editor\.keymap\.repeats\(command\)\)\) \{\s*e\.preventDefault\(\);\s*return;/);
     // Before the transform's Enter and Esc and before the command runs.
     const held = handler.indexOf('editor.keymap.repeats(command)');
-    expect(held).toBeLessThan(handler.indexOf('if (editor.transform &&'));
+    expect(held).toBeLessThan(handler.indexOf('if ((editor.transform &&'));
     expect(held).toBeLessThan(handler.lastIndexOf('runCommand(command, e, fromPointer)'));
   });
 

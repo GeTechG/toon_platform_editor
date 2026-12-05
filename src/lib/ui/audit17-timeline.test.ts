@@ -37,7 +37,8 @@ describe('семнадцатый аудит: имена слоёв стоят в
 describe('семнадцатый аудит: перенос слоя держит клавиши студии', () => {
   it('захват ручки держит жест, конец и отмена отпускают', () => {
     expect(fn(rows, 'onHandleDown')).toMatch(/editor\.gestureHeld = true/);
-    expect(fn(rows, 'endDrag')).toMatch(/editor\.gestureHeld = false/);
+    expect(fn(rows, 'endDrag')).toContain('finishDrag()');
+    expect(fn(rows, 'finishDrag')).toMatch(/editor\.gestureHeld = false/);
     expect(fn(rows, 'cancelDrag')).toMatch(/editor\.gestureHeld = false/);
   });
 

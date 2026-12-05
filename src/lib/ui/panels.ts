@@ -21,12 +21,8 @@ export function toolSpec(tool: string): RegisteredTool | undefined {
   return plugins.tool(tool);
 }
 
-/**
- * The second key a built-in tool answers to, as the reference binds it: the
- * hand is D or O, the lasso Q or S (Editor.svelte's key table). A plugin's
- * tool has the one key its manifest names.
- */
-const SECOND_KEY: Readonly<Record<string, string>> = { drag: 'O', lasso: 'S' };
+// Keep the reference's second key for panning with the hand.
+const SECOND_KEY: Readonly<Record<string, string>> = { drag: 'O' };
 
 /** Every key that picks the tool up, the registered one first; none for a tool without. */
 export function toolKeyList(tool: string): string[] {
@@ -368,9 +364,14 @@ export function normalizePanels(value: unknown, waiting = false): PanelLayout {
   const stored = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
   const next = emptyLayout();
   const seen = new Set<string>();
-  const take = (list: unknown): string[] => {
+  const rows = Array.isArray(stored.rows) ? stored.rows : [stored.bottom, stored.bar];
+  const placedSelection = [stored.left, stored.right, stored.top, ...rows, stored.float]
+    .some((list) => Array.isArray(list) && list.includes('tool:loop'));
+  const take = (list: unknown, hidden = false): string[] => {
     const out: string[] = [];
-    for (const id of Array.isArray(list) ? list : []) {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (item === 'tool:lasso' && (placedSelection || hidden)) continue;
+      const id = item === 'tool:lasso' ? 'tool:loop' : item;
       if (typeof id === 'string' && (panelItem(id) || (waiting && waitingTool(id))) && !seen.has(id)) {
         seen.add(id);
         out.push(id);
@@ -386,12 +387,9 @@ export function normalizePanels(value: unknown, waiting = false): PanelLayout {
   // out on purpose: it belonged to a layout with no side columns and held the
   // boxes, which do not fit a row of the bottom panel. Its items fall through
   // to the arrangement below, which puts them back in the columns.
-  const rows = Array.isArray(stored.rows)
-    ? stored.rows
-    : [stored.bottom, stored.bar];
-  next.rows = rows.map(take).filter((row) => row.length > 0);
+  next.rows = rows.map((row) => take(row)).filter((row) => row.length > 0);
   next.float = take(stored.float);
-  next.hidden = take(stored.hidden).filter((id) => {
+  next.hidden = take(stored.hidden, true).filter((id) => {
     // An item that may not be put away (the gear) is read as "not placed":
     // it comes back with its layout default.
     if (!panelItem(id)?.keep) {
@@ -529,7 +527,7 @@ export function anyToolVisible(layout: PanelLayout): boolean {
 /**
  * Tools that work natively on raster layers: drawing/erasing brushes, raster
  * flood fill, rasterized shapes/pixel, and canvas navigation/colour picking.
- * Vector-only tools (mega-eraser, transform, lasso, magnet, distort, and
+ * Vector-only tools (mega-eraser, magnet, distort, and
  * gesture-only vector plugins) are excluded on raster layers.
  */
 const RASTER_BUILTIN_TOOLS = new Set([
@@ -542,6 +540,7 @@ const RASTER_BUILTIN_TOOLS = new Set([
   'pixel',
   'pipette',
   'drag',
+  'loop',
 ]);
 
 /** Whether a tool works on a raster layer. */
@@ -645,7 +644,7 @@ export function switchToolForLayerKind(
     };
   }
   const nextMemory: LayerToolMemory = {
-    lastVectorTool: !wasRaster && currentTool !== 'lasso' ? currentTool : memory.lastVectorTool,
+    lastVectorTool: !wasRaster ? currentTool : memory.lastVectorTool,
     lastRasterTool: wasRaster ? currentTool : memory.lastRasterTool,
   };
   const preferred = nowRaster

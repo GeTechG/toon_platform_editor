@@ -1,5 +1,4 @@
-import { webpStill } from '../export/webp';
-import { encodeRasterDab, type EncodedRasterDab, type RasterDabPixelJob } from './raster-pixels';
+import { encodeRasterDab, encodeRasterEditWebp, type EncodedRasterDab, type RasterDabPixelJob } from './raster-pixels';
 
 type Request = { receive: (reply: Reply) => void; reject: (error: Error) => void };
 type Reply = { id: number; bytes?: Uint8Array<ArrayBuffer>; dabResult?: EncodedRasterDab; error?: string };
@@ -100,7 +99,7 @@ export async function encodeRasterPixels(
   if (options.mainThreadEncode) {
     return options.mainThreadEncode(pixels);
   }
-  return new Uint8Array(await webpStill(null, () => pixels, 1));
+  return await encodeRasterEditWebp(pixels);
 }
 
 export async function encodeRasterDabOffThread(job: RasterDabPixelJob): Promise<EncodedRasterDab> {

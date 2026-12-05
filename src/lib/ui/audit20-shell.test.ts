@@ -31,7 +31,7 @@ describe('уход под замком трансформации', () => {
   });
 
   it('без живого сдвига запись прежняя: flushOnHide уходит в flushOnLeave', () => {
-    expect(fn('flushOnHide')).toMatch(/if \(shown !== editor\.doc\) \{[^]*?return write;\s*\}\s*return flushOnLeave\(track\);/);
+    expect(fn('saveVisibleTransform')).toMatch(/if \(shown === editor\.doc\) return flushOnLeave\(track\);/);
   });
 });
 

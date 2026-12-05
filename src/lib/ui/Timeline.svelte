@@ -708,6 +708,7 @@
     /** Which frame of the block the pointer took it by. */
     grab: number;
     pack: ExposurePack | null;
+    packPinned?: boolean;
     startX: number;
     startScroll: number;
     lifted: boolean;
@@ -838,7 +839,8 @@
   function stepCarry(): void {
     if (!carry || !strip) return;
     if (carry.waitingForRaster) return;
-    if (carry.copy && editor.rasterStrokePending) {
+    if (editor.hasRasterTransformEdit && !editor.leaveTransform()) return;
+    if (editor.rasterStrokePending && (editor.rasterTransformPending || carry.copy || carry.pack)) {
       const pending = carry;
       const opened = editor.docOpens;
       pending.waitingForRaster = true;
@@ -855,6 +857,17 @@
       return;
     }
     if (carry.cells) {
+      if (carry.pack && !carry.packPinned) {
+        // A raster write can split an exposure after pointer-down. Pin the
+        // actual boundaries just before the first live move.
+        const grabbedFrame = carry.from + carry.grab;
+        const pack = editor.selectedPack;
+        carry.pack = pack;
+        carry.from = carry.at = pack.from;
+        carry.count = pack.count;
+        carry.grab = grabbedFrame - pack.from;
+        carry.packPinned = true;
+      }
       stepCellCarry();
       return;
     }
@@ -1648,7 +1661,7 @@
       <button class="bar-key" title={t('panel.item.copy')} aria-label={t('panel.item.copy')} onclick={() => editor.copySelection()}>
         <Icon name="copy" size={16} />
       </button>
-      <button class="bar-key" title={t('panel.item.paste')} aria-label={t('panel.item.paste')} disabled={!editor.canPasteCells} onclick={() => editor.pasteSelection()}>
+      <button class="bar-key" title={t('panel.item.paste')} aria-label={t('panel.item.paste')} disabled={!editor.canPasteSelection} onclick={() => editor.pasteSelection()}>
         <Icon name="paste" size={16} />
       </button>
       <button class="bar-key" title={t('panel.item.delete_frames', span)} aria-label={t('panel.item.delete_frames', span)} disabled={!editor.canRemoveFrame} onclick={() => editor.removeActiveFrame()}>
@@ -1974,7 +1987,7 @@
     <button role="menuitem" aria-keyshortcuts={menuKey('copy')?.aria} onclick={() => run(() => editor.copySelection())}>
       <Icon name="copy" size={16} /><span>{t('panel.item.copy')}</span>{@render key('copy')}
     </button>
-    <button role="menuitem" aria-keyshortcuts={menuKey('paste')?.aria} disabled={!editor.canPasteCells} onclick={() => run(() => editor.pasteSelection())}>
+    <button role="menuitem" aria-keyshortcuts={menuKey('paste')?.aria} disabled={!editor.canPasteSelection} onclick={() => run(() => editor.pasteSelection())}>
       <Icon name="paste" size={16} /><span>{t('panel.item.paste')}</span>{@render key('paste')}
     </button>
     <button role="menuitem" aria-keyshortcuts={menuKey('merge')?.aria} disabled={!editor.canPasteCells} onclick={() => run(() => editor.mergeSelection())}>

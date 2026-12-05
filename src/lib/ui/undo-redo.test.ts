@@ -136,11 +136,10 @@ describe('transform edits go on the same undo stack', () => {
 });
 
 describe('transform hotkeys', () => {
-  it('binds the reference tool keys: D/O hand, Q/S lasso, ~ distort', () => {
+  it('binds the reference tool keys: D/O hand, R selection, ~ distort', () => {
     expect(keys.resolve('d')).toBe('tool:drag');
     expect(keys.resolve('o')).toBe('tool:drag');
-    expect(keys.resolve('q')).toBe('tool:lasso');
-    expect(keys.resolve('s')).toBe('tool:lasso');
+    expect(keys.resolve('r')).toBe('tool:loop');
     expect(keys.resolve(typed('~'))).toBe('tool:distort');
     expect(keys.resolve(typed('`'))).toBe('tool:distort');
     expect(editorUi).toContain("editor.selectTool(command.slice('tool:'.length))");
@@ -159,7 +158,7 @@ describe('transform hotkeys', () => {
   });
 
   it('Enter applies the open transform and Escape drops it', () => {
-    expect(editorUi).toMatch(/if \(editor\.transform && \(key === 'Enter' \|\| key === 'Escape'\)\) \{\s*e\.preventDefault\(\);\s*if \(key === 'Enter'\) \{\s*editor\.commitTransform\(\);\s*\} else \{\s*editor\.cancelTransform\(\);/);
+    expect(editorUi).toMatch(/if \(\(editor\.transform && key === 'Enter'\)\s*\|\| \(\(editor\.transform \|\| editor\.rasterSelectionLoading\) && key === 'Escape'\)\) \{\s*e\.preventDefault\(\);\s*if \(key === 'Enter'\) \{\s*editor\.commitTransform\(\);\s*\} else \{\s*editor\.cancelTransform\(\);/);
   });
 
   it('routes the arrows, Q/W and +/- to the transform while one is open', () => {

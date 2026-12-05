@@ -49,9 +49,11 @@ describe('an edit of several layers asks for every one of them', () => {
   it('mirror, plugin gestures (the magnet among them), transform and lasso pass their layers to the guard', async () => {
     const state = await Bun.file(new URL('./editor-state.svelte.ts', import.meta.url)).text();
     const body = (name: string) => state.match(new RegExp(`\\n  ${name}\\([^]*?\\n  }`))?.[0] ?? '';
-    for (const name of ['mirrorSelectedLayers', 'beginPluginGesture', 'beginTransform', 'beginLassoTransform']) {
+    for (const name of ['mirrorSelectedLayers', 'beginPluginGesture']) {
       expect(body(name)).toMatch(/this\.mayEdit\(\[this\.activeLayer, \.\.\.(layers|this\.visibleSelectedLayers)\]\)/);
     }
+    expect(body('beginTransform')).toContain('this.mayEdit(layers)');
+    expect(body('beginLassoTransform')).toContain('this.mayEdit(candidates)');
   });
 });
 

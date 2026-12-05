@@ -13,6 +13,7 @@
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
   import { rasterImages, visibleRasterCells } from '../render/raster-images';
+  import { drawRasterSelection } from '../render/raster-selection';
   import { readRasterFillBuffers } from '../render/raster-paint';
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
@@ -31,7 +32,7 @@
     type BlitTarget,
     type Canvas2DLike,
   } from '../render/canvas2d';
-  import { CELL_CACHE_BYTES, type FrameScene, type LiveLine } from '../render/frame-compose';
+  import { CELL_CACHE_BYTES, type FrameScene, type LiveLine, type PendingLayerOp } from '../render/frame-compose';
   import {
     Canvas2DSheetComposer,
     type DeclarativeLiveStroke,
@@ -66,6 +67,7 @@
     sessionMatrix,
     sessionWidthScale,
     type HitMode,
+    type SelectionMode,
     type TransformSession,
   } from '../tools/lasso';
   import {
@@ -99,7 +101,7 @@
     type Stage,
   } from './viewport';
   import { brushWidthDoc } from '../tools/stroke-builder';
-  import { shapeStroke } from '../tools/shapes';
+  import { shapePoints, shapeStroke } from '../tools/shapes';
   import { alongRuler, hitRuler, movedRuler, rulerAcross, turnedRuler, RULER_THICKNESS_PX, type Ruler, type RulerHit } from '../tools/ruler';
   import { colourDistance, distanceField, fillRegion, growRim, keyhole, lowestSeenSlot, oldFillsIn, pureOf, recolouredFill, smoothRing, traceRings } from '../tools/fill';
   import { parseFillColor } from '../tools/raster-fill';
@@ -428,8 +430,12 @@
   let rulerHover = $state<RulerHit['part'] | null>(null);
   /** The ruler on the sheet now: the one in the hand, else the one laid; none during the preview. */
   const shownRuler = $derived(editor.playing ? null : rulerLive ?? editor.ruler);
-  /** The lasso's loop while it is being drawn, in document units. */
-  let loopGesture = $state<number[] | null>(null);
+  /** Selection outline while it is being traced, in document units. */
+  let selectionGesture = $state<{
+    mode: SelectionMode;
+    start: [number, number];
+    points: number[];
+  } | null>(null);
   /** The cell the sweep began on, pinned like the line's. */
   let megaAt: { layer: Layer | undefined; cell: CellMark | undefined } = { layer: undefined, cell: undefined };
   /** Pointer owning the mega-eraser or distort gesture — only one runs at a time. */
@@ -817,21 +823,11 @@
     'scale-dl': 'nesw-resize',
     none: '',
   };
-  /** A real CSS cursor while a transform or the distort brush owns the canvas. */
   const overlayCursor = $derived(
-    toolSpec(editor.tool)?.cursor
-      ? toolSpec(editor.tool)!.cursor!
-      : editor.tool === 'drag' || editor.panHeld
-        ? (panning ? 'grabbing' : 'grab')
-        : editor.transform
-          ? CURSOR_BY_MODE[hoverMode] || (editor.tool === 'lasso' ? 'default' : editor.tool === 'loop' ? 'crosshair' : '')
-          // The lasso lays no line: a press takes the frame, so no brush ring.
-          : editor.tool === 'lasso'
-            ? 'default'
-            // The loop is drawn from a point, not with a brush.
-            : editor.tool === 'loop'
-              ? 'crosshair'
-              : '',
+    editor.tool === 'drag' || editor.panHeld
+      ? (panning ? 'grabbing' : 'grab')
+      : (editor.transform && CURSOR_BY_MODE[hoverMode])
+        || (editor.tool === 'loop' ? 'crosshair' : toolSpec(editor.tool)?.cursor ?? ''),
   );
 
   /** Screen pixels per document unit — what the transform hit thresholds scale by. */
@@ -1275,9 +1271,13 @@
       ? { layer: editor.activeLayer, frame, cel: handoff.displayBase.kind === 'cel' ? handoff.displayBase.cel : undefined }
       : null;
     const live = liveLine(drawViewport);
-    const pendingLayerOps = !editor.playing && handoff.pendingOps.length > 0
-      ? buildPendingLayerOps(handoff.pendingOps, drawViewport)
-      : undefined;
+    const open = editor.transform;
+    const pendingLayerOps = !editor.playing && open?.raster?.lifted
+      && open.layers[0] === editor.activeLayer && (open.pasted || !sameSession(open.session, EMPTY_TRANSFORM))
+      ? [rasterSelectionPreview(open.raster, drawViewport)]
+      : !editor.playing && handoff.pendingOps.length > 0
+        ? buildPendingLayerOps(handoff.pendingOps, drawViewport)
+        : undefined;
     const still = editor.playing && !ghosts && !live && !pendingLayerOps;
     const playKey = still ? stillStart(editor.doc, frame) : frame;
     const scene: FrameScene = {
@@ -1473,6 +1473,20 @@
     return open ? sessionMatrix(open.session, open.box) : null;
   });
 
+  function rasterSelectionPreview(
+    raster: NonNullable<NonNullable<EditorState['transform']>['raster']>,
+    viewport: Viewport,
+  ): PendingLayerOp {
+    const matrix = placing!;
+    return {
+      key: `selection:${matrix.join(',')}`,
+      mode: 'replace',
+      paint: (ctx) => drawRasterSelection(ctx, raster, matrix,
+        viewport.scale * viewport.dpr * FIXED_POINT_SCALE,
+        (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr),
+    };
+  }
+
   /**
    * A layer's cell as the stack should draw it: the lasso takes whole cells,
    * so a selected one is rasterized already moved rather than left in its old
@@ -1485,7 +1499,7 @@
     const row = editor.doc.layers[layer];
     const cell = row && frame < row.frames.length ? resolveCell(row, frame) : undefined;
     const open = editor.transform;
-    if (!cell || !open || frame !== editor.activeFrame || !open.layers.includes(layer)) {
+    if (!cell || !open || open.raster || frame !== editor.activeFrame || !open.layers.includes(layer)) {
       return cell;
     }
     // A loop's cut shows once the selection has moved, as it is written: until
@@ -2576,7 +2590,7 @@
     if (rulerGrab && rulerLive) editor.placeRuler(rulerLive);
     rulerGrab = null;
     rulerLive = null;
-    loopGesture = null;
+    selectionGesture = null;
     releaseMagnet();
     releasePluginGrab();
     gesturePointerId = -1;
@@ -2890,7 +2904,7 @@
    * A pan is not in it: it moves the view and lays nothing down.
    */
   function drawingBusy(): boolean {
-    return pointer.session !== null || activeDabSession !== null || grab !== null || megaGesture !== null || loopGesture !== null || pluginGrab !== null
+    return pointer.session !== null || activeDabSession !== null || grab !== null || megaGesture !== null || selectionGesture !== null || pluginGrab !== null
       || shapeGesture !== null || rulerGrab !== null || magnetHeld || sizing !== null;
   }
 
@@ -3051,7 +3065,7 @@
     // The ruler is taken by any tool but the hand, which moves the sheet: its
     // body moves it, an end turns it, and the strip by an edge lays a line
     // along it (below). A live transform keeps the canvas to itself.
-    const rulerHit = editor.tool !== 'drag' && !editor.transform ? rulerHitAt(e) : null;
+    const rulerHit = editor.tool !== 'drag' && editor.tool !== 'loop' && !editor.transform ? rulerHitAt(e) : null;
     if (rulerHit && rulerHit.part !== 'edge' && shownRuler) {
       rulerGrab = { pointerId: e.pointerId, base: shownRuler, from: toDocUnits(e), end: rulerHit.part === 'end' ? rulerHit.end : null };
       rulerLive = shownRuler;
@@ -3083,26 +3097,18 @@
         return;
       }
     }
-    // The lasso proper: a press that took nothing of an open selection begins
-    // the next loop, and that selection is applied first — or, locked, kept.
+    // An outside press applies the selection before starting the next gesture.
     if (editor.tool === 'loop') {
       if (editor.mayEdit() && editor.leaveTransform()) {
         const [x, y] = toDocUnits(e);
-        loopGesture = [Math.round(x), Math.round(y)];
+        const start: [number, number] = [Math.round(x), Math.round(y)];
+        selectionGesture = { mode: editor.selectionMode, start, points: [...start] };
         capturePointer(e.pointerId);
         gesturePointerId = e.pointerId;
       }
       return;
     }
-    // The lasso is not a drawing tool, so a press never leaves a stroke. With
-    // no session open it takes the frame again: applying or cancelling would
-    // otherwise strand the tool in hand with nothing left to edit.
-    if (editor.tool === 'lasso') {
-      if (!editor.transform) {
-        editor.beginTransform();
-      }
-      return;
-    }
+    if (editor.transform && !editor.leaveTransform()) return;
     // A tool that brought its own gesture runs it; the canvas knows only that
     // there are callbacks, not which tool it is.
     const spec = toolSpec(editor.tool);
@@ -3321,7 +3327,7 @@
     // gesture here, or the stroke follows the hover and refuses the next press.
     // A finger has no hover — its moves are always pressed.
     if (e.pointerType !== 'touch' && e.buttons === 0
-      && (pointer.session || activeDabSession || grab || megaGesture || shapeGesture || (rasterFillGesture && !rasterFillGesture.controller.released) || rulerGrab || loopGesture || pluginGrab || magnetHeld || panning || sizing)) {
+      && (pointer.session || activeDabSession || grab || megaGesture || shapeGesture || (rasterFillGesture && !rasterFillGesture.controller.released) || rulerGrab || selectionGesture || pluginGrab || magnetHeld || panning || sizing)) {
       // Firefox on Windows sends a Wacom pen's light line one move with no
       // buttons while the tip stays down: the line goes on. Whether the pen
       // really left is told by its next press (onPointerDown).
@@ -3419,9 +3425,8 @@
       scheduleDraw();
       return;
     }
-    if (loopGesture && e.pointerId === gesturePointerId) {
-      const [x, y] = toDocUnits(e, rect);
-      loopGesture.push(Math.round(x), Math.round(y));
+    if (selectionGesture && e.pointerId === gesturePointerId) {
+      updateSelectionOutline(e, rect);
       return;
     }
     if (magnetHeld && e.pointerId === gesturePointerId) {
@@ -3593,14 +3598,11 @@
       releaseMagnet();
       return;
     }
-    if (loopGesture && e.pointerId === gesturePointerId) {
-      const loop = loopGesture;
-      loopGesture = null;
+    if (selectionGesture && e.pointerId === gesturePointerId) {
+      const next = updateSelectionOutline(e, canvasRect());
+      selectionGesture = null;
       gesturePointerId = -1;
-      // A tap closes no loop, and says nothing of an empty one.
-      if (loop.length >= 6 && !onlyDismissed(e)) {
-        editor.beginLassoTransform(loop);
-      }
+      if (next.length >= 6 && !onlyDismissed(e)) editor.beginLassoTransform(next);
       return;
     }
     if (rulerGrab && e.pointerId === rulerGrab.pointerId) {
@@ -3804,6 +3806,22 @@
     pointer.pointerUp(toPointerSample(e, true));
     commitPendingStroke();
     scheduleDraw();
+  }
+
+  function updateSelectionOutline(e: PointerEvent, rect: DOMRect): number[] {
+    const gesture = selectionGesture!;
+    const [x, y] = toDocUnits(e, rect);
+    if (gesture.mode === 'freehand') {
+      const points = gesture.points;
+      const px = Math.round(x);
+      const py = Math.round(y);
+      if (points.at(-2) !== px || points.at(-1) !== py) points.push(px, py);
+    } else {
+      gesture.points = shapePoints(gesture.mode, gesture.start, [x, y], {
+        square: e.shiftKey, fromCentre: false, sides: 4,
+      });
+    }
+    return gesture.points;
   }
 
   /**
@@ -4039,12 +4057,12 @@
       {/each}
     </svg>
   {/if}
-  {#if loopGesture}
+  {#if selectionGesture}
     <svg
       class="overlay"
       aria-hidden="true"
     >
-      <polygon class="frame" points={screenPoints(loopGesture)} />
+      <polygon class="frame" points={screenPoints(selectionGesture.points)} />
     </svg>
   {/if}
   <!-- Always in the tree: a live region mounted with its words is not

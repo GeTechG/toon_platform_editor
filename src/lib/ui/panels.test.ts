@@ -106,7 +106,7 @@ describe('every tool is its own item', () => {
     // No per-preset arrangement decides this any more: the key is placed
     // like every other, and ToolKey renders nothing under a profile that
     // has no such tool (see ToolKey.svelte).
-    expect(defaultPanels().left).toContain(toolItem('lasso'));
+    expect(defaultPanels().left).toContain(toolItem('loop'));
   });
 });
 
@@ -166,8 +166,8 @@ describe('the tool keys as a group', () => {
     const withFeather = showPanelItem(bar, toolItem('feather'));
     expect(visibleTools(withFeather)).toContain('feather');
 
-    expect(visibleTools(hidePanelItem(defaultPanels(), toolItem('lasso'))))
-      .not.toContain('lasso');
+    expect(visibleTools(hidePanelItem(defaultPanels(), toolItem('loop'))))
+      .not.toContain('loop');
   });
 });
 
@@ -208,7 +208,7 @@ describe('one arrangement for everybody', () => {
   test('a preset hides the editor tools its own profile leaves out', () => {
     const bar = presets.presetPanels('bar');
     expect(bar.hidden).toContain(toolItem('feather'));
-    expect(bar.hidden).toContain(toolItem('lasso'));
+    expect(bar.hidden).toContain(toolItem('magnet'));
     expect(bar.rows[2][0]).toBe(toolItem('pencil'));
   });
 
@@ -218,7 +218,7 @@ describe('the default layouts', () => {
   test('the studio opens with the arrangement the owner set for toonop', () => {
     const studio = presets.presetPanels('toonop');
     // A desk's (owner, 2026-10-10): the tools down the left, undo and redo under them.
-    expect(studio.left).toEqual([...['pencil', 'eraser', 'feather', 'mega-eraser', 'pipette', 'drag', 'lasso', 'loop', 'magnet'].map(toolItem), 'history']);
+    expect(studio.left).toEqual([...['pencil', 'eraser', 'feather', 'mega-eraser', 'pipette', 'drag', 'loop', 'magnet'].map(toolItem), 'history']);
     // Toonop's own colours, open: no window over the sheet.
     // …and nothing else: the brush, its thickness too, is behind its tool's key.
     expect(studio.right).toEqual(['colours']);

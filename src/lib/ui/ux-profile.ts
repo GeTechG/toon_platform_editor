@@ -28,7 +28,6 @@ const TOONOP_TOOLS: readonly string[] = [
   'bucket',
   'shapes',
   'drag',
-  'lasso',
   'loop',
   'magnet',
   'distort',

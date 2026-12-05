@@ -74,16 +74,7 @@ const TOOLS: Readonly<Record<string, PluginTool>> = {
   // the drag, the box picks the shape. On the shelf too (owner, 2026-11-16).
   shapes: { icon: 'shapes', title: t('tool.shapes.title'), label: t('tool.shapes.label'), key: 'T', cursor: 'crosshair' },
   drag: { icon: 'hand', title: t('tool.hand.title'), label: t('tool.hand.label'), key: 'D', help: true },
-  lasso: {
-    icon: 'transform',
-    title: t('tool.transform.title'),
-    label: t('tool.transform.label'),
-    key: 'Q',
-    help: true,
-  },
-  // The lasso proper. Its id is `loop`: `lasso` was taken by the transform
-  // before it had a loop to draw, and stored arrangements hold that name.
-  loop: { icon: 'lasso', title: t('tool.lasso.title'), label: t('tool.lasso.label'), key: 'R', help: true },
+  loop: { icon: 'lasso', title: t('tool.selection.title'), label: t('tool.selection.label'), key: 'R', help: true },
   distort: distortTool,
   // Drags the lines under its circle along with the cursor (owner,
   // 2026-11-11); the canvas runs it, its two numbers are the settings'.
@@ -151,7 +142,6 @@ const TOONOP_PRESET: PluginPreset = {
         'tool:pipette',
         // The bucket waits on the shelf, behind the «+» (owner, 2026-10-16).
         'tool:drag',
-        'tool:lasso',
         'tool:loop',
         'tool:magnet',
         'history',
@@ -185,5 +175,5 @@ export const RESERVED_KEYS: readonly string[] = [
   '+', '-', '=', '_', '`',
   'Enter', 'Escape', 'Delete', 'Backspace', 'F7', ' ',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-  'Ctrl+S', 'Ctrl+X', 'Alt+S', 'Alt+L',
+  'Ctrl+A', 'Ctrl+D', 'Ctrl+S', 'Ctrl+X', 'Alt+S', 'Alt+L',
 ];

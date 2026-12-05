@@ -21,6 +21,7 @@ const state = await Bun.file(new URL('./editor-state.svelte.ts', import.meta.url
  * on `this.doc` in place would leave the canvas showing the frame before it.
  */
 const READ_ONLY = new Set([
+  'rasterSheetSize', 'rasterReferenceStackKey',
   'frameCount',
   'frameHold',
   'frameFits',

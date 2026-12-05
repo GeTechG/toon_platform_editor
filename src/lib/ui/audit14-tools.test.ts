@@ -194,13 +194,14 @@ describe('the tool in hand does not outlive its plugin', () => {
   });
 });
 
-describe('a draft reopened with the transform in hand', () => {
+describe('a draft reopened with the selection tool in hand', () => {
   it('goes back to its frame first, and opens no transform', () => {
     // The lasso took the first frame on open; with the lock on, going to the
     // saved frame was then refused and the studio said «Сначала примени…».
     const restore = method('restoreState');
     expect(restore.indexOf('this.selectFrame(')).toBeLessThan(restore.indexOf('this.restoreTool('));
-    expect(restore).toContain("saved.tool !== 'lasso'");
+    expect(restore).toContain("saved.tool === 'lasso' ? 'loop'");
+    expect(restore).not.toContain('beginTransform(');
   });
 });
 

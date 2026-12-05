@@ -17,6 +17,7 @@
   import ToolKey from './ToolKey.svelte';
   import FloatWindow from './FloatWindow.svelte';
   import PanelArranger from './PanelArranger.svelte';
+  import SelectionModes from './SelectionModes.svelte';
   import TransformMenu from './TransformMenu.svelte';
   import ScaleMenu from './ScaleMenu.svelte';
   import ExportSheet from './ExportSheet.svelte';
@@ -1065,7 +1066,8 @@
       return;
     }
     // Enter and Esc are nobody's to change: they apply and cancel a transform.
-    if (editor.transform && (key === 'Enter' || key === 'Escape')) {
+    if ((editor.transform && key === 'Enter')
+      || ((editor.transform || editor.rasterSelectionLoading) && key === 'Escape')) {
       e.preventDefault();
       if (key === 'Enter') {
         editor.commitTransform();
@@ -1155,6 +1157,12 @@
         return;
       }
     }
+    // The outline is already on its way to becoming an artwork selection.
+    // Its commands must never fall through to editing whole timeline cells.
+    if (editor.rasterSelectionLoading && (
+      arrow || ['copy', 'cut', 'paste', 'delete-frame', 'delete-layer', 'undo', 'redo'].includes(command)
+    )) return;
+
     // An open transform owns the arrows, the turn, the size and its clipboard.
     // Without one those keys stay frame navigation and brush size.
     if (editor.transform) {
@@ -1225,6 +1233,12 @@
       return;
     }
     switch (command) {
+      case 'select-all':
+        editor.selectAllArtwork();
+        break;
+      case 'deselect':
+        editor.deselectArtwork();
+        break;
       case 'pipette-fill':
         if (!editor.gestureHeld) editor.selectTool('pipette', 'fill');
         break;
@@ -1839,18 +1853,21 @@
       const opened = editor.docOpens;
       return editor.settleRasterStrokes().then(() => opened === editor.docOpens ? (flushOnHide(track) ?? true) : false);
     }
-    const shown = editor.docWithTransform();
-    if (shown !== editor.doc) {
-      const write = saveNow(false, true, shown, false, track);
-      // The record is now ahead of the document. Dropped by Esc after the
-      // return, the move stayed in the draft: Save was dark, the clock had
-      // nothing to write and the tab closed unasked. Unsaved again — the
-      // clock puts the record right once the tab is back.
-      editor.touched = true;
-      dirty = true;
-      return write;
+    if (editor.hasRasterTransformEdit) {
+      const draft = currentLocalDraft();
+      return editor.withRasterTransformSnapshot((shown) =>
+        currentLocalDraft() === draft ? (saveVisibleTransform(shown, track) ?? Promise.resolve(true)) : Promise.resolve(false));
     }
-    return flushOnLeave(track);
+    return saveVisibleTransform(editor.docWithTransform(), track);
+  }
+
+  function saveVisibleTransform(shown: ToonDocument, track: DraftAudio | null): Promise<boolean> | undefined {
+    if (shown === editor.doc) return flushOnLeave(track);
+    const write = saveNow(false, true, shown, false, track);
+    // Keep the live document eligible to overwrite the snapshot after Esc.
+    editor.touched = true;
+    dirty = true;
+    return write;
   }
 
   /** The studio is gone: late answers from storage have nothing to update. */
@@ -2780,7 +2797,7 @@
     // moved and not applied is not in the document at all: it asks too (a
     // lasso only picked up has no step yet, and closes quietly).
     const unsaved = editor.rasterStrokePending ||
-      (editor.touched && (dirty || writing > 0) && !isEmptyDocument(editor.doc)) || editor.canUndoTransform;
+      (editor.touched && (dirty || writing > 0) && !isEmptyDocument(editor.doc)) || editor.canUndoTransform || editor.hasRasterTransformEdit;
     // With the move, as a hidden tab's: `pagehide` applies it and writes, but
     // a write begun there never lands — the page is gone before storage
     // answers — and a reload lost the move it had just asked about.
@@ -3188,7 +3205,7 @@
   {:else if id === 'paste'}
     <button
       class="key icon"
-      disabled={!editor.canPasteCells}
+      disabled={!editor.canPasteSelection}
       onclick={() => editor.pasteSelection()}
       data-key={menuKey('paste')?.label}
       aria-keyshortcuts={editor.keyAria('paste')}
@@ -3403,7 +3420,7 @@
     <!-- The reference's two floating tool windows: the transform fields while
          a selection is live, the zoom window while the hand is up. They sit
          over the canvas, not in the tool rail, which is only 8.4rem wide. -->
-    {#if editor.transform || pipetteUp || editor.pluginWindow}
+    {#if editor.transform || (editor.tool === 'loop' && !editor.playing) || pipetteUp || editor.pluginWindow}
       <!-- Raised by the press or the focus, as a floating window is. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="tool-windows" style:z-index={editor.toolsOnTop ? 'calc(var(--z-float) + 4)' : undefined} onpointerdowncapture={raiseTools} onfocusin={raiseTools}>
@@ -3417,6 +3434,8 @@
         {/if}
         {#if editor.transform}
           <TransformMenu {editor} />
+        {:else if editor.tool === 'loop' && !editor.playing}
+          <SelectionModes {editor} />
         {/if}
         {#if pipetteUp}
           <!-- Where the pipette reads from. It comes up with the pipette and

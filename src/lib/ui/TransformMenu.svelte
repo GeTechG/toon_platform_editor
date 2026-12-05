@@ -146,6 +146,7 @@
       <label for="tf-scale-y">{t('transform.scale_y')}</label>
       <input id="tf-scale-y" type="number" step="10" value={percent(session.scaleY)} oninput={(e) => set('scaleY', scaleFromField(e.currentTarget.valueAsNumber))} />
     </div>
+    {#if !editor.transform?.raster}
     <label class="check">
       <input
         type="checkbox"
@@ -154,6 +155,7 @@
       />
       {t('transform.width_with_scale')}
     </label>
+    {/if}
     </details>
 
     <div class="row">
@@ -166,7 +168,7 @@
     <!-- The selection's own clipboard, for a hand with no keyboard. -->
     <div class="row">
       <button class="key icon" onclick={() => editor.copySelected()} aria-keyshortcuts={editor.keyAria('copy')} aria-label={t('transform.copy')} title={editor.keyHint(t('transform.copy'), 'copy')}><Icon name="copy" /></button>
-      <button class="key icon" onclick={() => editor.pasteSelection()} disabled={!editor.copiedPart} aria-keyshortcuts={editor.keyAria('paste')} aria-label={t('transform.paste')} title={editor.keyHint(t('transform.paste'), 'paste')}><Icon name="paste" /></button>
+      <button class="key icon" onclick={() => editor.pasteSelection()} disabled={!editor.canPasteArtwork} aria-keyshortcuts={editor.keyAria('paste')} aria-label={t('transform.paste')} title={editor.keyHint(t('transform.paste'), 'paste')}><Icon name="paste" /></button>
       <button class="key icon" onclick={() => editor.deleteSelected()} aria-keyshortcuts={editor.keyAria('delete-frame')} aria-label={t('transform.delete')} title={editor.keyHint(t('transform.delete'), 'delete-frame')}><Icon name="trash" /></button>
     </div>
 

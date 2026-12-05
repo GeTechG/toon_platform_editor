@@ -472,3 +472,11 @@ describe('conservative low-tier budgets and 16 MiB workRect / bucket admission',
     expect(surfacesCreated).toBe(0);
   });
 });
+
+it('stores transformed raster pixels with exact hidden RGB inside the cel', async () => {
+  const pixels = new Uint8ClampedArray([15, 23, 40, 175, 9, 200, 201, 0, 1, 99, 180, 255]);
+  const result = await paintRasterPixels(pixels, 3, 1, undefined);
+  if (!result.changed || !result.blob) throw new Error('Expected a changed cel');
+  const decoded = await decodeWebp(await result.blob.arrayBuffer());
+  expect(Array.from(decoded.data)).toEqual([15, 23, 40, 175, 9, 200, 201, 0, 1, 99, 180, 255]);
+});

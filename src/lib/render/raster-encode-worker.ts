@@ -1,5 +1,4 @@
-import { webpStill } from '../export/webp';
-import { encodeRasterDab, type RasterDabPixelJob } from './raster-pixels';
+import { encodeRasterDab, encodeRasterEditWebp, type RasterDabPixelJob } from './raster-pixels';
 
 interface Request {
   id: number;
@@ -23,7 +22,7 @@ self.onmessage = async ({ data: request }: MessageEvent<Request | { id: number; 
     const pixels = typeof ImageData !== 'undefined'
       ? new ImageData(data, width, height)
       : ({ data, width, height } as ImageData);
-    const bytes = new Uint8Array(await webpStill(null, () => pixels, 1));
+    const bytes = await encodeRasterEditWebp(pixels);
     self.postMessage({ id, bytes }, { transfer: [bytes.buffer] });
   } catch (error) {
     self.postMessage({ id, error: error instanceof Error ? error.message : undefined });

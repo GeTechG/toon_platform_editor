@@ -4,27 +4,25 @@ import { toolKeyList, toolOrder } from './panels';
 import { plugins } from '../plugins';
 import { DEFAULT_PRESET, presetPanels, presetUx } from './presets';
 
-// The owner, 2026-10-11: «добавить инструмент ласо, суть его что ты выделяешь
-// область а потом можно трансформировать только выделенное» — a tool of its
-// own beside the transform, toonop's alone; a line the loop crosses is cut at
-// the loop when the selection is moved. The cut itself runs for real in
-// tools/lasso.test.ts; EditorState is a runes class, so it is read as source.
+// The cut itself runs in tools/lasso.test.ts. These checks cover tool registration
+// and where the editor opens the existing transform session.
 const state = await Bun.file(new URL('./editor-state.svelte.ts', import.meta.url)).text();
 const canvasView = await Bun.file(new URL('./CanvasView.svelte', import.meta.url)).text();
 const editorUi = await Bun.file(new URL('./Editor.svelte', import.meta.url)).text();
 
 function member(source: string, name: string): string {
-  const match = source.match(new RegExp(`(get )?${name}\\([^]*?\\n  }\\n`));
+  const match = source.match(new RegExp(`\n  (get )?${name}\\([^]*?\\n  }\\n`));
   if (!match) throw new Error(`missing ${name}`);
   return match[0];
 }
 
 describe('the lasso as a tool', () => {
-  it('is toonop’s own, on the R key, beside the transform', () => {
+  it('offers one selection tool on R', () => {
     expect(plugins.tool('loop')).toMatchObject({ key: 'R', help: true, icon: 'lasso' });
     expect(presetUx(DEFAULT_PRESET).tools).toContain('loop');
     const left = presetPanels(DEFAULT_PRESET).left;
-    expect(left.indexOf('tool:loop')).toBe(left.indexOf('tool:lasso') + 1);
+    expect(left).toContain('tool:loop');
+    expect(left).not.toContain('tool:lasso');
     const keys = buildKeymap(studioCommands(toolOrder().map((id) => ({ id, keys: toolKeyList(id) }))), {});
     expect(keys.resolve('r')).toBe('tool:loop');
     expect(keys.resolve('Shift+r')).toBe('tool:loop');
@@ -61,7 +59,7 @@ describe('the canvas under the lasso', () => {
   });
 
   it('a press outside an open selection applies it and starts the next loop', () => {
-    expect(canvasView).toMatch(/editor\.tool === 'loop'[^]*?editor\.leaveTransform\(\)[^]*?loopGesture = \[/);
+    expect(canvasView).toMatch(/editor\.tool === 'loop'[^]*?editor\.leaveTransform\(\)[^]*?selectionGesture = \{/);
     expect(canvasView).toContain('editor.beginLassoTransform(');
   });
 });

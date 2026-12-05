@@ -32,9 +32,9 @@ describe('modifiers reach the keymap', () => {
   });
 });
 
-describe('frames on Ctrl+A and F7', () => {
-  it('Ctrl+A and Ctrl+F7 insert a frame in front of the current one', () => {
-    expect(keys.resolve('Ctrl+a')).toBe('add-frame-before');
+describe('frame and artwork shortcuts', () => {
+  it('Ctrl+F7 inserts a frame before the current one and Ctrl+A selects artwork', () => {
+    expect(keys.resolve('Ctrl+a')).toBe('select-all');
     expect(keys.resolve('Ctrl+F7')).toBe('add-frame-before');
     expect(keys.resolve('a')).toBe('add-frame');
     expect(keys.resolve('F7')).toBe('add-frame');

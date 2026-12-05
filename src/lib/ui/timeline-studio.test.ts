@@ -178,7 +178,7 @@ describe('copy, paste and merge on the studio transport', () => {
     expect(editorUi).toContain('editor.pasteSelection()');
     expect(editorUi).toContain('editor.mergeSelection()');
     expect(editorUi).toContain('disabled={!editor.canPasteCells}');
-    expect(editorUi.match(/disabled=\{!editor\.canPasteCells\}/g)).toHaveLength(2);
+    expect(editorUi).toContain('disabled={!editor.canPasteSelection}');
   });
 
   it('C and V drive the cell selection; M is the palette where the preset has a quick one', () => {

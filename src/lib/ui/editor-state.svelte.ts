@@ -7,10 +7,17 @@ import { sessionErrors } from './error-log';
 import { AudioTrackState } from '../audio/state.svelte';
 import type { DraftState } from '../draft/store';
 import { keepRasterAsset, withRasterStorage } from '../draft/raster-store';
+import { rasterSheetSize } from '../format/studio-document';
+import {
+  bakeRasterSelection, copyRasterSelection, prepareRasterSelection, renderRasterSelection,
+  type RasterPiece, type RasterSelection,
+} from '../render/raster-selection';
+import { rasterReferenceStackKey } from '../render/raster-handoff';
 import type { BlendMode, Cell, Frame, Layer, RasterCel, Stroke, ToonDocument } from '../format/types';
 import { cellHasInk, keyOf, resolveCell } from '../model/cells';
 import {
   isRasterStrokeTool,
+  paintRasterPixels,
   RasterMemoryLimitError,
   type DabStrokeCommitPayload,
 } from '../render/raster-paint';
@@ -201,7 +208,7 @@ import { dropCells, placeBlock, repoint, restorableBlock, restoreStructure, stru
 import { eraseStrokes, strokesChanged } from '../tools/mega-eraser';
 import { MagnetSession } from '../tools/magnet';
 import type { Ruler } from '../tools/ruler';
-import type { LassoCut, TransformSession } from '../tools/lasso';
+import type { LassoCut, SelectionMode, TransformSession } from '../tools/lasso';
 import { copyPart, eraseSelected, pastePart, type CopiedPart } from '../tools/selection-clipboard';
 import {
   EMPTY_TRANSFORM,
@@ -209,6 +216,7 @@ import {
   nudged,
   sameSession,
   selectionBounds,
+  selectionLoopBounds,
   sessionMatrix,
 } from '../tools/lasso';
 import { bakeTransform, writeTransform } from '../tools/bake-transform';
@@ -235,6 +243,7 @@ export interface TransformState {
   widthWithScale: boolean;
   /** What a loop took of each of `layers`; absent — their whole cells. */
   picked?: LassoCut[];
+  raster?: RasterSelection;
   /** The picked pieces are a paste, not in the document yet: Enter writes them unmoved too. */
   pasted?: boolean;
   /** Steps inside the session, oldest first — the window's own undo. */
@@ -464,8 +473,11 @@ export class EditorState {
   megaEraserWarned = $state(false);
   /** The bucket's warning came up this session (or was due and is muted). */
   fillWarned = $state(false);
-  /** The open lasso/distort session; null when nothing is selected. */
-  transform = $state<TransformState | null>(null);
+  transform = $state.raw<TransformState | null>(null);
+  selectionMode = $state<SelectionMode>('freehand');
+  rasterSelectionLoading = $state(false);
+  private rasterSelectionSequence = 0;
+  private rasterSelectionWrite: Promise<void> | null = null;
   /**
    * A line the canvas shows in its live hint: why a tool did nothing. A fresh
    * object each time, so the same reason twice is said twice.
@@ -668,6 +680,7 @@ export class EditorState {
    * open selection. One clipboard — a copy of either empties the other.
    */
   copiedPart = $state.raw<CopiedPart | null>(null);
+  copiedRasterPart = $state.raw<RasterPiece | null>(null);
   /**
    * The cells the buffer was taken from, by identity, so the mark follows
    * them through inserts, deletes and layer moves; a cell drawn into leaves.
@@ -1666,11 +1679,6 @@ export class EditorState {
     if (!resolved || !this.leaveTransform()) {
       return;
     }
-    // The reference's lasso needs no gesture: picking it selects the frame on
-    // every selected layer at once. With nothing to take it stays unpicked.
-    if (resolved === 'lasso' && !this.beginTransform()) {
-      return;
-    }
     // A help tool is a detour, so the way back is kept — but only the first
     // one: hopping pipette → hand must not make the pipette the way back.
     if (isHelpTool(resolved) && !isHelpTool(this.tool)) {
@@ -2282,6 +2290,7 @@ export class EditorState {
    * two layers never share one however the stack is reordered.
    */
   addLayerAtActive(ctrlKey = false, kind?: Layer['kind']): void {
+    if (this.deferForRasterTransform(() => this.addLayerAtActive(ctrlKey, kind))) return;
     if (this.playing || this.doc.layers.length >= MAX_LAYERS || !this.leaveTransform()) {
       return;
     }
@@ -2320,6 +2329,7 @@ export class EditorState {
   }
 
   removeActiveLayer(): void {
+    if (this.deferForRasterTransform(() => this.removeActiveLayer())) return;
     if (this.playing || this.doc.layers.length <= 1 || !this.leaveTransform()) {
       return;
     }
@@ -2349,7 +2359,8 @@ export class EditorState {
    * began leaves none.
    */
   moveLayerTo(from: number, to: number, merge = false): void {
-    if (from === to || to < 0 || to >= this.doc.layers.length || !this.leaveTransform()) {
+    if (from === to || to < 0 || to >= this.doc.layers.length
+      || !this.leaveTransform() || this.rasterTransformPending) {
       return;
     }
     const top = this.edits[this.edits.length - 1];
@@ -2422,6 +2433,7 @@ export class EditorState {
 
   /** A change of a layer's look, filed as a structure step (the snapshot keeps every look). */
   #writeLook(change: (doc: ToonDocument) => void, merge = false): void {
+    if (this.deferForRasterTransform(() => this.#writeLook(change, merge))) return;
     if (this.playing || !this.leaveTransform()) {
       return;
     }
@@ -2800,13 +2812,10 @@ export class EditorState {
     this.layerLocks = normalizeLayerLocks(saved.layerLocks, this.doc.layers.length);
     this.selectFrame(saved.frame ?? 0);
     this.selectLayer(saved.layer ?? 0);
-    // The frame first, then the tool: the lasso takes the frame it is picked
-    // on, and a session is not something a reopened draft brings back — with
-    // the lock on, it also kept the studio from going to the saved frame.
-    if (saved.tool && saved.tool !== 'lasso') {
+    if (saved.tool) {
       // Put back, not picked afresh: a pipette picked opened the browser's
       // screen eyedropper over the draft that had just been opened.
-      this.restoreTool(saved.tool as Tool);
+      this.restoreTool(saved.tool === 'lasso' ? 'loop' : saved.tool as Tool);
     }
     if (typeof saved.rasterBrushId === 'string' && saved.rasterBrushId.trim().length > 0) {
       this.syncPluginsToRasterBrushes();
@@ -2887,7 +2896,8 @@ export class EditorState {
   replaceDoc(doc: ToonDocument): void {
     const wasRaster = this.activeLayerIsRaster;
     // A session open on the old drawing would be applied to this one.
-    this.transform = null;
+    this.cancelTransform();
+    this.rasterSelectionWrite = null;
     this.doc = doc;
     this.docOpens += 1;
     this.layerColors = defaultLayerColors(doc.layers.length);
@@ -2905,6 +2915,7 @@ export class EditorState {
     this.copiedCells = null;
     this.copiedMarks = new Set();
     this.copiedPart = null;
+    this.copiedRasterPart = null;
     this.syncToolForLayerKind(wasRaster);
   }
 
@@ -3003,6 +3014,7 @@ export class EditorState {
    * layers stand, but for a continuation more at the end when the film grows.
    */
   addFrameAfterActive(make?: (frames: readonly Cell[], i: number) => Cell): void {
+    if (this.deferForRasterTransform(() => this.addFrameAfterActive(make))) return;
     if (!make && this.columnsToKey) {
       this.keyPickedColumns();
       return;
@@ -3048,6 +3060,7 @@ export class EditorState {
    * cell stay; one step of undo, none when there is nothing to key.
    */
   keyPickedColumns(): void {
+    if (this.deferForRasterTransform(() => this.keyPickedColumns())) return;
     const reach = this.keyReach(true);
     if (reach && !reach.layers.length && !this.playing) {
       this.canvasHint = { text: t('canvas.locked_layer') };
@@ -3069,6 +3082,7 @@ export class EditorState {
    * of «+»; a block's copies push the tails of its layers and become the block.
    */
   duplicateActiveFrame(): void {
+    if (!this.canDuplicateFrames || this.deferForRasterTransform(() => this.duplicateActiveFrame())) return;
     this.afterRasterPaint(() => this.duplicateSelection());
   }
 
@@ -3093,6 +3107,7 @@ export class EditorState {
 
   /** Ctrl+«+»: an empty drawing in front of the current cell of the active layer, its tail pushed. */
   addFrameBeforeActive(): void {
+    if (this.deferForRasterTransform(() => this.addFrameBeforeActive())) return;
     if (this.playing || !this.canAddFrame || !this.leaveTransform()) {
       return;
     }
@@ -3130,6 +3145,7 @@ export class EditorState {
    * Asked only when a drawing with lines goes.
    */
   removeActiveFrame(): void {
+    if (this.deferForRasterTransform(() => this.removeActiveFrame())) return;
     if (this.playing || !this.leaveTransform()) {
       return;
     }
@@ -3165,6 +3181,7 @@ export class EditorState {
 
   /** «Удалить столбец»: the tick leaves every layer, the film a tick shorter. After one question that names the range. */
   removeColumns(): void {
+    if (this.deferForRasterTransform(() => this.removeColumns())) return;
     if (this.playing || !this.canRemoveColumn || !this.leaveTransform()) {
       return;
     }
@@ -3244,6 +3261,7 @@ export class EditorState {
 
   /** Both the edge handle and the menu commit one undoable layer edit. */
   setExposureDuration(duration: number): void {
+    if (this.deferForRasterTransform(() => this.setExposureDuration(duration))) return;
     if (this.playing || this.layerLocked(this.activeLayer) || !Number.isInteger(duration)) return;
     const range = this.activeExposure;
     if (duration < 1 || duration > range.maxDuration || duration === range.duration || !this.leaveTransform()) return;
@@ -3270,6 +3288,7 @@ export class EditorState {
    * drawings asks first, naming how many. One step of undo.
    */
   setFilmLength(cells: number): void {
+    if (this.deferForRasterTransform(() => this.setFilmLength(cells))) return;
     const to = Math.min(MAX_FRAMES, Math.max(1, Math.round(cells)));
     if (this.playing || !Number.isFinite(cells) || to === frameCount(this.doc) || !this.leaveTransform()) {
       return;
@@ -3291,7 +3310,8 @@ export class EditorState {
    * carry puts down afresh at every step (withdrawn first).
    */
   copyFramesTo(from: number, count: number, to: number): void {
-    if (this.playing || frameCount(this.doc) + count > MAX_FRAMES || !this.leaveTransform()) {
+    if (this.playing || frameCount(this.doc) + count > MAX_FRAMES
+      || !this.leaveTransform() || this.rasterTransformPending) {
       return;
     }
     const before = this.takeStructure();
@@ -3338,6 +3358,7 @@ export class EditorState {
 
   /** «Сдвинуть столбец влево/вправо»: the move a drag of the number makes, without the drag (WCAG 2.5.7). */
   shiftFrames(step: -1 | 1): void {
+    if (this.deferForRasterTransform(() => this.shiftFrames(step))) return;
     const { from, count } = this.framesToShift;
     if (this.canShiftFrames(step)) this.moveColumnsTo(from, count, from + step);
   }
@@ -3372,7 +3393,7 @@ export class EditorState {
 
   /** One step of a carry of cells: the drag's own step undone, then `write` from the start; the block and the active cell ride along. */
   private carryCells(merge: boolean, write: (doc: ToonDocument, layers: number[]) => number, from: number, count: number, target: 'cells' | 'columns' | 'clips' = 'cells'): number | null {
-    if (this.playing || !this.leaveTransform()) {
+    if (this.playing || !this.leaveTransform() || this.rasterTransformPending) {
       return null;
     }
     const folded = merge ? this.gestureTop() : undefined;
@@ -3413,7 +3434,7 @@ export class EditorState {
 
   /** The menu moves to the next complete clip boundary, as a drag does. */
   shiftCells(step: -1 | 1): void {
-    if (!this.canShiftCells(step)) return;
+    if (!this.canShiftCells(step) || this.deferForRasterTransform(() => this.shiftCells(step))) return;
     const pack = this.selectedPack;
     const home = pack.offsets.indexOf(0);
     this.moveCellsInLayer(pack, pack.offsets[home + step]);
@@ -3435,13 +3456,22 @@ export class EditorState {
    */
   copySelection(): void {
     const source = this.selection;
-    this.afterRasterPaint(() => this.copyCurrentSelection(source), false);
+    if (this.hasRasterTransformEdit) {
+      const flash = this.flashTick;
+      void this.withRasterTransformSnapshot(async (shown) => {
+        if (this.flashTick === flash) this.copyCurrentSelection(source, shown);
+        return true;
+      });
+      return;
+    }
+    this.afterRasterPaint(() => this.copyCurrentSelection(source, this.docWithTransform()), false);
   }
 
-  private copyCurrentSelection(source: CellSelection, doc = this.docWithTransform()): void {
+  private copyCurrentSelection(source: CellSelection, doc: ToonDocument): void {
     this.copiedCells = copyCells(doc, source);
     this.copiedMarks = copiedMarks(this.doc, source);
     this.copiedPart = null;
+    this.copiedRasterPart = null;
     this.flashTick++;
   }
 
@@ -3466,13 +3496,18 @@ export class EditorState {
   }
 
   get canPasteCells(): boolean {
-    return !this.playing && (this.copiedCells !== null || this.copiedPart !== null);
+    return !this.playing && this.copiedCells !== null;
+  }
+
+  get canPasteSelection(): boolean {
+    return !this.playing && (this.canPasteCells || this.canPasteArtwork);
   }
 
   /** V: the buffer replaces the cells it lands on — or, holding a part of a frame, floats it over the frame. */
   pasteSelection(): void {
     this.afterRasterPaint(() => {
-      if (this.copiedPart) this.pastePart();
+      if (this.copiedRasterPart) this.pasteRasterPart(this.copiedRasterPart);
+      else if (this.copiedPart) this.pastePart();
       else this.applyCopiedCells(replaceCells);
     });
   }
@@ -3493,6 +3528,7 @@ export class EditorState {
   }
 
   private applyCopiedCells(write: typeof replaceCells): void {
+    if (this.copiedCells && this.deferForRasterTransform(() => this.applyCopiedCells(write))) return;
     const buffer = this.copiedCells;
     if (!buffer) {
       return;
@@ -4223,28 +4259,32 @@ export class EditorState {
     this.pushEdit(snapshots);
   }
 
-  /**
-   * Lasso (Q/S): the reference takes the whole frame on every selected layer
-   * the moment the tool is picked — no polygon to trace. An empty selection
-   * opens nothing, so the caller can leave the tool where it was.
-   */
+  /** Select all artwork in view on the selected vector layers, or the raster sheet. */
+  selectAllArtwork(): void {
+    if (this.playing || !this.leaveTransform()) return;
+    if (this.availableTools.includes('loop') && this.tool !== 'loop') this.selectTool('loop');
+    this.beginTransform();
+  }
+
+  deselectArtwork(): void {
+    this.stopRasterSelection();
+    this.commitTransform();
+  }
+
   beginTransform(): boolean {
-    const layers = this.visibleSelectedLayers;
-    // Every layer it would move, not the active one alone: a locked one among
-    // them refuses now, not at Enter with the move already made.
-    if (!this.playing && !this.mayEdit([this.activeLayer, ...layers])) {
-      this.transform = null;
-      return false;
+    if (this.playing || !this.mayEdit()) return false;
+    if (this.activeLayerIsRaster) {
+      this.beginRasterTransform({ x: 0, y: 0, width: this.doc.width, height: this.doc.height });
+      return true;
     }
+    const layers = this.visibleSelectedLayers.filter((layer) => this.doc.layers[layer].kind !== 'raster');
+    if (!this.mayEdit(layers)) return false;
     const tools = this.doc.tools;
     const box = selectionBounds(layers.flatMap(
       (layer) => resolveCell(this.doc.layers[layer], this.activeFrame).strokes,
     ), null, (stroke) => markReach(tools[stroke.tool_id]));
-    if (this.playing || !box) {
-      this.transform = null;
-      if (!this.playing) {
-        this.canvasHint = { text: t('canvas.nothing_to_transform') };
-      }
+    if (!box) {
+      this.canvasHint = { text: t('canvas.nothing_to_transform') };
       return false;
     }
     this.selection = { frames: [this.activeFrame], layers: this.selection.layers };
@@ -4259,21 +4299,27 @@ export class EditorState {
     return true;
   }
 
-  /**
-   * The lasso proper (R): a loop closed on the canvas takes what it holds on
-   * every selected layer of the frame, a line it crosses cut at its edge.
-   * Nothing is written here — the cut lands with the applied move, and a
-   * selection let go untouched leaves every line whole.
-   */
+  /** Close the outline and lift what it encloses without editing the cel. */
   beginLassoTransform(loop: readonly number[]): boolean {
-    if (this.playing || !this.mayEdit([this.activeLayer, ...this.visibleSelectedLayers]) || !this.leaveTransform()) {
-      return false;
+    if (loop.length < 6 || this.playing || !this.mayEdit() || !this.leaveTransform()) return false;
+    const region = selectionLoopBounds(loop);
+    if (region.width <= 0 || region.height <= 0) return false;
+    if (this.activeLayerIsRaster) {
+      const x = Math.max(0, region.x);
+      const y = Math.max(0, region.y);
+      const width = Math.min(this.doc.width, region.x + region.width) - x;
+      const height = Math.min(this.doc.height, region.y + region.height) - y;
+      if (width <= 0 || height <= 0) return false;
+      this.beginRasterTransform({ x, y, width, height }, loop);
+      return true;
     }
     const frame = this.activeFrame;
     const tools = this.doc.tools;
+    const candidates = this.visibleSelectedLayers.filter((layer) => this.doc.layers[layer].kind !== 'raster');
+    if (!this.mayEdit(candidates)) return false;
     const layers: number[] = [];
     const picked: LassoCut[] = [];
-    for (const layer of this.visibleSelectedLayers) {
+    for (const layer of candidates) {
       const cut = lassoCut(resolveCell(this.doc.layers[layer], frame).strokes, loop, tools, (tool) =>
         plugins.tools().find((entry) => entry.stroke?.kind === tool.kind)?.stroke?.cut);
       if (cut) {
@@ -4311,6 +4357,132 @@ export class EditorState {
       future: [],
     };
     return true;
+  }
+
+  private beginRasterTransform(box: Box, loop?: readonly number[], paste?: RasterPiece): void {
+    const layer = this.activeLayer;
+    const frame = this.activeFrame;
+    const row = this.doc.layers[layer];
+    const opened = this.docOpens;
+    const ticket = ++this.rasterSelectionSequence;
+    this.rasterSelectionLoading = true;
+    const stillHere = () => ticket === this.rasterSelectionSequence
+      && opened === this.docOpens && this.doc.layers[layer] === row
+      && layer === this.activeLayer && frame === this.activeFrame && !this.playing;
+
+    void (async () => {
+      await this.settleRasterStrokes();
+      if (!stillHere() || !this.mayEdit([layer])) return;
+      const source = resolveCell(row, frame).raster;
+      const raster = await prepareRasterSelection(source, box, loop, paste);
+      if (!stillHere() || this.gestureHeld || this.pendingRasterOps.length
+        || !sameRasterCel(source, resolveCell(row, frame).raster) || !this.mayEdit([layer])) return;
+      this.selection = { frames: [frame], layers: this.selection.layers };
+      this.transform = {
+        layers: [layer], box, raster, session: { ...EMPTY_TRANSFORM },
+        widthWithScale: false, pasted: paste !== undefined, past: [], future: [],
+      };
+    })().catch((err) => {
+      if (stillHere()) this.reportRasterSelectionError(err);
+    }).finally(() => {
+      if (ticket === this.rasterSelectionSequence) this.rasterSelectionLoading = false;
+    });
+  }
+
+  private stopRasterSelection(): void {
+    this.rasterSelectionSequence++;
+    this.rasterSelectionLoading = false;
+  }
+
+  private reportRasterSelectionError(err: unknown): void {
+    console.warn('raster selection failed:', err);
+    this.canvasHint = { text: t(err instanceof RasterMemoryLimitError
+      ? 'canvas.raster_memory_limit' : 'canvas.raster_unavailable') };
+  }
+
+  private writeRasterSelection(open: TransformState, remove: boolean): boolean {
+    const raster = open.raster!;
+    if (!raster.lifted) return true;
+    const layer = open.layers[0];
+    const frame = this.activeFrame;
+    const row = this.doc.layers[layer];
+    if (!this.mayEdit([layer]) || !sameRasterCel(raster.source, resolveCell(row, frame).raster)) return false;
+    try {
+      const { image: preview, pixels, box: { width, height } } = renderRasterSelection(raster,
+        remove ? null : sessionMatrix(open.session, open.box), rasterSheetSize(this.doc));
+      const queued = this.rasterQueue.enqueue(row, frame, {
+        fill: {
+          preview,
+          sampledCel: raster.source,
+          referenceKey: rasterReferenceStackKey(this.doc, frame, false),
+          resolve: async (locate) => {
+            const target = locate();
+            return target && sameRasterCel(target.cel, raster.source)
+              ? { width, height, pixels, changed: true }
+              : null;
+          },
+        },
+      });
+      if (queued) {
+        const write = this.settleRasterStrokes();
+        this.rasterSelectionWrite = write;
+        void write.then(() => {
+          if (this.rasterSelectionWrite === write) this.rasterSelectionWrite = null;
+        });
+      }
+      return queued;
+    } catch (err) {
+      this.reportRasterSelectionError(err);
+      return false;
+    }
+  }
+
+  /** Structure snapshots must read the cel after any floating pixels have landed. */
+  private deferForRasterTransform(action: () => void): boolean {
+    if (this.hasRasterTransformEdit && !this.leaveTransform()) return true;
+    if (!this.rasterTransformPending) return false;
+    this.afterRasterPaint(action);
+    return true;
+  }
+
+  get rasterTransformPending(): boolean {
+    return this.rasterSelectionWrite !== null && this.rasterStrokePending;
+  }
+
+  get hasRasterTransformEdit(): boolean {
+    const open = this.transform;
+    return !!open?.raster?.lifted && (!!open.pasted || !sameSession(open.session, EMPTY_TRANSFORM));
+  }
+
+  /** Store the visible raster result for a draft or clipboard snapshot while the selection stays live. */
+  async withRasterTransformSnapshot(consume: (shown: ToonDocument) => Promise<boolean>): Promise<boolean> {
+    const open = this.transform;
+    const doc = this.doc;
+    const frame = this.activeFrame;
+    if (!open?.raster || !this.hasRasterTransformEdit) return consume(doc);
+    const [layer] = open.layers;
+    const stillHere = () => this.doc === doc && this.transform === open && this.activeFrame === frame;
+    try {
+      const { pixels, box: { width, height } } = bakeRasterSelection(open.raster,
+        sessionMatrix(open.session, open.box), rasterSheetSize(doc));
+      const painted = await paintRasterPixels(pixels, width, height, open.raster.source);
+      if (!stillHere()) return false;
+      if (!painted.changed) return consume(doc);
+      return await withRasterStorage(async () => {
+        if (!stillHere()) return false;
+        if (painted.cel && painted.blob) await keepRasterAsset(painted.cel.hash, painted.blob);
+        if (!stillHere()) return false;
+        const shown = {
+          ...doc,
+          layers: doc.layers.map((row, index) => index === layer ? { ...row, frames: [...row.frames] } : row),
+        };
+        replaceRasterCel(shown, layer, frame, painted.cel);
+        return consume(shown);
+      });
+    } catch (err) {
+      if (stillHere()) this.reportRasterSelectionError(err);
+      return false;
+    }
   }
 
   /**
@@ -4421,47 +4593,53 @@ export class EditorState {
    */
   docWithTransform(): ToonDocument {
     const open = this.transform;
-    if (!open || this.playing || !this.mayEdit(open.layers)) {
+    if (!open || open.raster || this.playing || !this.mayEdit(open.layers)) {
       return this.doc;
     }
     return bakeTransform(this.doc, this.activeFrame, open);
   }
 
   /** Enter / "apply": writes the open transform as one undo step and closes it. */
-  commitTransform(): void {
+  commitTransform(): boolean {
     const open = this.transform;
-    // Nothing is written while the preview plays: closed now, the session
-    // would be lost with nothing applied.
-    if (!open || this.playing) {
-      return;
-    }
+    if (!open) return true;
+    if (this.playing) return false;
+    const changed = open.pasted || !sameSession(open.session, EMPTY_TRANSFORM);
+    if (changed && open.raster && !this.writeRasterSelection(open, false)) return false;
     this.transform = null;
-    const { session } = open;
-    if (!open.pasted && session.dx === 0 && session.dy === 0 && session.rotate === 0
-      && session.scaleX === 1 && session.scaleY === 1) {
-      return;
+    if (changed && !open.raster) {
+      this.applyTransform(open.layers, (doc, layer, frame) => writeTransform(doc, layer, frame, open));
     }
-    this.applyTransform(open.layers, (doc, layer, frame) => writeTransform(doc, layer, frame, open));
+    return true;
   }
 
   /** Ctrl+C over an open selection: what it holds, as the canvas shows it, to the clipboard. */
-  copySelected(): void {
+  copySelected(): boolean {
     const open = this.transform;
-    if (!open || this.playing) {
-      return;
+    if (!open || this.playing) return false;
+    if (open.raster) {
+      try {
+        const part = copyRasterSelection(open.raster, sessionMatrix(open.session, open.box), rasterSheetSize(this.doc));
+        if (!part) return false;
+        this.copiedRasterPart = part;
+        this.copiedPart = null;
+      } catch (err) {
+        this.reportRasterSelectionError(err);
+        return false;
+      }
+    } else {
+      this.copiedPart = copyPart(this.doc, this.activeFrame, open);
+      this.copiedRasterPart = null;
     }
-    this.copiedPart = copyPart(this.doc, this.activeFrame, open);
     this.copiedCells = null;
     this.copiedMarks = new Set();
     this.flashTick++;
+    return true;
   }
 
   /** Ctrl+X over an open selection: copied, then taken away. */
   cutSelected(): void {
-    if (this.transform && !this.playing) {
-      this.copySelected();
-      this.deleteSelected();
-    }
+    if (this.copySelected()) this.deleteSelected();
   }
 
   /**
@@ -4474,10 +4652,24 @@ export class EditorState {
     if (!open || this.playing) {
       return;
     }
+    if (open.raster && !open.pasted && !this.writeRasterSelection(open, true)) return;
     this.transform = null;
-    if (!open.pasted) {
+    if (!open.raster && !open.pasted) {
       this.applyTransform(open.layers, (doc, layer, frame) => eraseSelected(doc, layer, frame, open));
     }
+  }
+
+  get canPasteArtwork(): boolean {
+    return this.activeLayerIsRaster ? this.copiedRasterPart !== null : this.copiedPart !== null;
+  }
+
+  private pasteRasterPart(part: RasterPiece): void {
+    if (this.playing || !this.activeLayerIsRaster || !this.mayEdit() || !this.leaveTransform()) return;
+    const { x, y, width, height } = part.box;
+    this.beginRasterTransform({
+      x: x * FIXED_POINT_SCALE, y: y * FIXED_POINT_SCALE,
+      width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE,
+    }, undefined, part);
   }
 
   /**
@@ -4488,11 +4680,12 @@ export class EditorState {
    */
   private pastePart(): void {
     const part = this.copiedPart;
-    if (this.playing || !part || !this.leaveTransform()) {
+    if (this.playing || this.activeLayerIsRaster || !part || !this.leaveTransform()) {
       return;
     }
     const layerFor = (layer: number) =>
-      this.doc.layers[layer] && !this.doc.layers[layer].hidden ? layer : this.activeLayer;
+      this.doc.layers[layer] && this.doc.layers[layer].kind !== 'raster' && !this.doc.layers[layer].hidden
+        ? layer : this.activeLayer;
     if (!this.mayEdit(part.map(({ layer }) => layerFor(layer)))) {
       return;
     }
@@ -4827,6 +5020,7 @@ export class EditorState {
    * returns false so the caller does nothing.
    */
   leaveTransform(): boolean {
+    this.stopRasterSelection();
     if (!this.transform) {
       return true;
     }
@@ -4834,12 +5028,12 @@ export class EditorState {
       this.canvasHint = { text: t('canvas.transform_locked') };
       return false;
     }
-    this.commitTransform();
-    return true;
+    return this.commitTransform();
   }
 
   /** Esc / "cancel": drops the session, leaving no undo entry behind. */
   cancelTransform(): void {
+    this.stopRasterSelection();
     this.transform = null;
   }
 

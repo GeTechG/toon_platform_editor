@@ -25,8 +25,7 @@
   // The register is no state: an updated plugin's icon and label are heard
   // through `pluginsVersion`, or the key kept the old ones until a reload.
   const spec = $derived((void editor.pluginsVersion, toolSpec(tool)));
-  // Both keys where a tool has two (the hand D or O, the lasso Q or S), each
-  // left out when single-letter keys are off.
+  // Single-letter shortcuts are omitted when the editor has disabled them.
   const command = $derived(toolCommand(tool));
   const keys = $derived(editor.keysOf(command).map(chordLabel));
   // A key is drawn wherever the arrangement puts it — the preset only decided

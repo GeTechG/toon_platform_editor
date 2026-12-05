@@ -324,8 +324,9 @@ export interface LassoCut {
 /** How finely a stroke is looked along for the loop's edge: half a sheet pixel. */
 const LOOP_STEP = FIXED_POINT_SCALE;
 
-/** The closed loop `[x0, y0, x1, y1, …]` as a region: even-odd, so a figure of eight has two halves. */
-function loopRegion(loop: readonly number[]): CutRegion {
+export type SelectionMode = 'freehand' | 'rect' | 'ellipse';
+
+export function selectionLoopBounds(loop: readonly number[]): Box {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -336,6 +337,14 @@ function loopRegion(loop: readonly number[]): CutRegion {
     minY = Math.min(minY, loop[i + 1]);
     maxY = Math.max(maxY, loop[i + 1]);
   }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/** The closed loop as an even-odd region, so a figure of eight has two halves. */
+function loopRegion(loop: readonly number[]): CutRegion {
+  const { x: minX, y: minY, width, height } = selectionLoopBounds(loop);
+  const maxX = minX + width;
+  const maxY = minY + height;
   return {
     radius: LOOP_STEP,
     contains(x, y) {

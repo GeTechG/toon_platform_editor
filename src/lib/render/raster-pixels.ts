@@ -123,8 +123,12 @@ export async function encodeRasterDab(job: RasterDabPixelJob): Promise<EncodedRa
   if (!crop) return { kind: 'empty' };
   const data = cropRgba(pixels, width, height, crop);
   const image = { data, width: crop.width, height: crop.height } as ImageData;
-  // Favor encode latency for edits while retaining the compression search:
-  // method 0 made some full-size airbrush cels more than 20 times larger.
-  const bytes = new Uint8Array(await encodeWebp(image, { lossless: 1, method: 2, quality: 30, exact: 1 }));
+  const bytes = await encodeRasterEditWebp(image);
   return { kind: 'cel', bounds: { ...crop, x: x + crop.x, y: y + crop.y }, bytes };
+}
+
+/** Store authoritative RGBA, including hidden RGB under fully transparent pixels. */
+export async function encodeRasterEditWebp(pixels: ImageData): Promise<Uint8Array<ArrayBuffer>> {
+  // Method 0 made some full-size airbrush cels more than 20 times larger.
+  return new Uint8Array(await encodeWebp(pixels, { lossless: 1, method: 2, quality: 30, exact: 1 }));
 }

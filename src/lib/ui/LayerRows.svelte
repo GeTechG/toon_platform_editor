@@ -277,6 +277,14 @@
       return;
     }
     const layer = editor.doc.layers[layerIndex];
+    if (editor.hasRasterTransformEdit && !editor.leaveTransform()) return;
+    if (editor.rasterTransformPending) {
+      const opened = editor.docOpens;
+      void editor.settleRasterStrokes().then(() => {
+        if (editor.docOpens === opened && editor.doc.layers[layerIndex] === layer) moveBy(layerIndex, delta);
+      });
+      return;
+    }
     editor.moveLayerTo(layerIndex, to);
     // A move the state refused (a locked transform) has no position to say.
     if (editor.doc.layers[to] !== layer) {
@@ -379,6 +387,8 @@
     rowPx: number;
     currentLayer: number;
     fromLayer: number;
+    waitingForRaster?: boolean;
+    released?: boolean;
   };
   let drag = $state<Drag | null>(null);
   const lostRelease = createLostRelease();
@@ -414,7 +424,7 @@
   }
 
   function onHandleMove(e: PointerEvent): void {
-    if (!drag || e.pointerId !== drag.pointerId) {
+    if (!drag || drag.released || e.pointerId !== drag.pointerId) {
       return;
     }
     // A release outside the window (Alt+Tab mid-drag) sends no pointerup:
@@ -441,7 +451,23 @@
     const count = editor.doc.layers.length;
     const targetRow = dragTargetIndex(drag.startRow, drag.lastY - drag.startY + scrolled, drag.rowPx, count);
     const targetLayer = count - 1 - targetRow;
-    if (targetLayer !== drag.currentLayer) {
+    if (targetLayer !== drag.currentLayer && !drag.waitingForRaster) {
+      if (editor.rasterTransformPending) {
+        const pending = drag;
+        const opened = editor.docOpens;
+        pending.waitingForRaster = true;
+        void editor.settleRasterStrokes().then(() => {
+          if (drag !== pending) return;
+          pending.waitingForRaster = false;
+          if (editor.docOpens !== opened || !listEl?.isConnected) {
+            finishDrag();
+            return;
+          }
+          updateTarget();
+          if (pending.released && !pending.waitingForRaster) finishDrag();
+        });
+        return;
+      }
       // Reorder for real on each index change: the canvas rebuilds once per
       // step, not once per pointermove.
       const moved = editor.doc.layers[drag.currentLayer];
@@ -488,6 +514,15 @@
       return; // another finger's pointerup must not finish this drag
     }
     stopAutoscroll();
+    if (drag.waitingForRaster) {
+      drag.released = true;
+      return;
+    }
+    finishDrag();
+  }
+
+  function finishDrag(): void {
+    if (!drag) return;
     // A press on the handle that moved nothing has nothing to say.
     if (drag.currentLayer !== drag.fromLayer) {
       announce(drag.currentLayer);
@@ -523,6 +558,7 @@
   // release this list will never hear.
   onDestroy(() => {
     if (drag) editor.gestureHeld = false;
+    drag = null;
   });
 </script>
 

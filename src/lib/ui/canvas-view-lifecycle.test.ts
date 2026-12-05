@@ -138,13 +138,11 @@ describe('transform tools on the canvas', () => {
     expect(down.indexOf('editor.transform')).toBeLessThan(down.indexOf('pointer.pointerDown'));
   });
 
-  it('a press with the lasso in hand takes the frame again instead of drawing', () => {
-    // Apply closes the session but leaves the tool selected; without this the
-    // canvas goes dead until the user switches tools and back.
+  it('a press with selection in hand starts an outline instead of drawing', () => {
     const down = handler('onPointerDown');
-    expect(down).toContain("editor.tool === 'lasso'");
-    expect(down).toContain('editor.beginTransform()');
-    expect(down.indexOf("editor.tool === 'lasso'")).toBeLessThan(down.indexOf('pointer.pointerDown'));
+    expect(down).toContain("editor.tool === 'loop'");
+    expect(down).toContain('selectionGesture = { mode: editor.selectionMode');
+    expect(down.indexOf("editor.tool === 'loop'")).toBeLessThan(down.indexOf('pointer.pointerDown'));
   });
 
   it('the pressed zone decides whether the drag moves, turns or scales', () => {

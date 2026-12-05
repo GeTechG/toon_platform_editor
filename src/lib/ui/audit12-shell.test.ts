@@ -93,13 +93,13 @@ describe('a chord the browser owns', () => {
   const press = (key: string) =>
     keyOwner({ key, target: body, defaultPrevented: false, ctrlKey: true, metaKey: false, modalOpen: false, letterKeys: true, bound: held(key, { ctrlKey: true }) });
 
-  it('stays the browser’s: Ctrl+L, P, F, D, H, J, O are not tools', () => {
+  it('stays the browser’s: Ctrl+L, P, F, H, J, O are not tools', () => {
     // Every Ctrl chord went down the hotkey table and was prevented: Ctrl+P
     // picked the pipette instead of printing, Ctrl+L took the address bar.
     // Ctrl+X is the studio's cut since the owner's twelfth answers. Ctrl +/−
     // zoom the sheet since 2026-10-15 (owner): the page's zoom stays in the
     // browser's menu and in a text field (key-owner.test.ts).
-    for (const key of ['l', 'p', 'f', 'd', 'h', 'j', 'o', 'b', 'k', 'e', ' ']) {
+    for (const key of ['l', 'p', 'f', 'h', 'j', 'o', 'b', 'k', 'e', ' ']) {
       expect(press(key)).toBe('control');
     }
   });

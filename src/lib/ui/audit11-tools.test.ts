@@ -36,7 +36,7 @@ describe('an open transform is left before anything rewrites the frames under it
   }
 
   it('a new document drops the session of the old one', () => {
-    expect(method('replaceDoc')).toContain('this.transform = null');
+    expect(method('replaceDoc')).toContain('this.cancelTransform()');
   });
 });
 
