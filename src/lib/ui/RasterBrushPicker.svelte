@@ -178,7 +178,7 @@
       width: live ? editor.brushSizeLogical : 6,
       smooth: editor.brushSmooth,
       minDistance: editor.brushMinDistance,
-    });
+    }, live ? editor.rasterStabilizerPct / 100 : 0);
   }
 
   const popoverWorks = typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;

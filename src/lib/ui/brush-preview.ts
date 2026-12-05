@@ -67,6 +67,7 @@ export function brushPreview(
   brush: string,
   widthLogical: number,
   tuning: BrushRecord,
+  stabilizerStrength = 0,
 ): BrushPreview {
   if (drawsNoLine(tool)) return { d: '', width: 0, fill: false };
   const stroke = plugins.tool(tool)?.stroke ?? PENCIL;
@@ -88,6 +89,7 @@ export function brushPreview(
     descriptor,
     rules,
     zoom: 1,
+    stabilizerStrength,
   }));
   for (let i = 0; i < PREVIEW_GESTURE.length; i += 2) {
     const sample = { pointerId: 1, isPrimary: true, x: PREVIEW_GESTURE[i], y: PREVIEW_GESTURE[i + 1] };

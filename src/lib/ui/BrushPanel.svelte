@@ -5,6 +5,7 @@
    * another (ColorPanel/PaletteBox).
    */
   import { brushOfType, brushTypesFor, hasBrushTypes } from '../plugins/brush-types';
+  import { MAX_STABILIZER_PERCENT } from '../tools/stabilizer';
   import { brushPreview, PREVIEW_BOX } from './brush-preview';
   import { SIZE_TRACK, positionOfSize, sizeAtPosition, sizeByKey } from './size-scale';
   import { tick } from 'svelte';
@@ -182,6 +183,10 @@
   // with them, and no blur comes for a removed key (nor for one Safari never
   // focused): coming back, the help stood open without a press.
   $effect(() => {
+    if (openNote === t('brush.stabilizer')) {
+      if (!showRasterPresets || rasterView !== 'settings') openNote = null;
+      return;
+    }
     if (!editor.brushSmooths && openNote !== t('brush.thickness') && openNote !== strength) openNote = null;
     // And the opacity's with a brush that does not paint.
     if (!editor.brushPaints && openNote === t('brush.opacity')) openNote = null;
@@ -331,13 +336,24 @@
     <RasterBrushPicker {editor} activeView={rasterView} onViewChange={(v) => (rasterView = v)} />
     {#if rasterView === 'settings'}
       <div class="raster-settings">
-        {#if activeDab}
-          <div class="setting-group">
+        <div class="setting-group">
+          {#if activeDab}
             {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
             {@render slider(t('brush.sizes_group'), activeDab.size.min, activeDab.size.max, editor.dabSize, (v) => editor.setDabSize(v), true)}
             {@render heading(strength, t(editor.tool === 'blur' ? 'brush.blur_strength_hint' : 'brush.opacity_hint'))}
             {@render slider(strength, 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
-          </div>
+          {:else}
+            {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
+            {@render slider(t('brush.sizes_group'), editor.brushRange.min, editor.brushSizeMax, editor.brushSizeLogical, (v) => (editor.brushSizeLogical = v), true)}
+            {#if editor.brushPaints}
+              {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
+              {@render slider(t('brush.opacity'), 1, 100, editor.brushOpacity, (v) => editor.setBrushOpacity(v))}
+            {/if}
+          {/if}
+          {@render heading(t('brush.stabilizer'), t('brush.stabilizer_hint'))}
+          {@render slider(t('brush.stabilizer'), 0, MAX_STABILIZER_PERCENT, editor.rasterStabilizerPct, (v) => editor.setRasterStabilizer(v))}
+        </div>
+        {#if activeDab}
           <div class="setting-group">
             {#if activeDab.tip.kind === 'procedural'}
               {@render heading(t('brush.hardness'), t('brush.hardness_hint'))}
@@ -349,14 +365,6 @@
             {@render slider(t('brush.spacing'), 2, 500, editor.dabSpacingPct, (v) => editor.setDabSpacing(v))}
           </div>
         {:else}
-          <div class="setting-group">
-            {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
-            {@render slider(t('brush.sizes_group'), editor.brushRange.min, editor.brushSizeMax, editor.brushSizeLogical, (v) => (editor.brushSizeLogical = v), true)}
-            {#if editor.brushPaints}
-              {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
-              {@render slider(t('brush.opacity'), 1, 100, editor.brushOpacity, (v) => editor.setBrushOpacity(v))}
-            {/if}
-          </div>
           {#if editor.brushSmooths || editor.brushPaints}
             <div class="setting-group">
               {#if editor.brushSmooths}

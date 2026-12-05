@@ -1,5 +1,6 @@
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { PointerSample } from '../tools/profiles';
+import { DEFAULT_STABILIZER_STRENGTH, MAX_STABILIZER_PERCENT, stabilizeCoordinate } from '../tools/stabilizer';
 import { MAX_RASTER_BRUSH_SIZE_LOGICAL } from './schema';
 import type {
   AdditiveDynamicsChannel,
@@ -868,9 +869,9 @@ export class StrokeInterpolator {
     let targetX = raw.x;
     let targetY = raw.y;
     if (this.preset.stroke.stabilizer === 'ema') {
-      const k = clamp(this.preset.stroke.stabilizerStrength ?? 0.35, 0, 0.95);
-      targetX = this.#prevX + (1 - k) * (raw.x - this.#prevX);
-      targetY = this.#prevY + (1 - k) * (raw.y - this.#prevY);
+      const strength = clamp(this.preset.stroke.stabilizerStrength ?? DEFAULT_STABILIZER_STRENGTH, 0, MAX_STABILIZER_PERCENT / 100);
+      targetX = stabilizeCoordinate(this.#prevX, raw.x, strength);
+      targetY = stabilizeCoordinate(this.#prevY, raw.y, strength);
     }
 
     const dx = targetX - this.#prevX;

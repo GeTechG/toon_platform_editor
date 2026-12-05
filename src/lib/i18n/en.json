@@ -98,6 +98,8 @@
     "thickness": "Size",
     "thickness_hint": "You can change size right on the canvas: hold Shift and drag right or up — bigger, left or down — smaller. +/− change size in steps. With a finger — use the slider at the canvas edge",
     "smooth": "Smoothing",
+    "stabilizer": "Stabilizer",
+    "stabilizer_hint": "Reduces small jitters. Higher values smooth the line more and make it trail the pointer. Set to 0 to turn it off.",
     "smooth_hint": "More — smoother line, but it lags further behind your hand",
     "simplify": "Simplify",
     "simplify_hint": "More — small details and sharp corners get cut off",

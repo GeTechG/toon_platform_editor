@@ -48,6 +48,26 @@ function hasCell(points: readonly number[], x: number, y: number): boolean {
 }
 
 describe('profile/session contract', () => {
+  it('steadies coalesced movement in both the live and committed stroke', () => {
+    const descriptor: ToolDescriptor = { ...pencil, geometry: 'line' };
+    const rules: profiles.StrokeRules = { capture: (_line, batch) => [...batch] };
+    const controller = new profiles.PointerStrokeController(() => ({
+      descriptor, rules, stabilizerStrength: 0.5,
+    }));
+
+    controller.pointerDown(sample(1, 0, 20));
+    controller.pointerMove({
+      ...sample(1, 48, 20),
+      coalesced: [sample(1, 16, 28), sample(1, 32, 12), sample(1, 48, 20)],
+    });
+    expect(profiles.previewStrokeSession(controller.session!)).toEqual([0, 20, 8, 24, 20, 18, 34, 19]);
+
+    controller.pointerUp(sample(1, 48, 20));
+    expect(controller.takeCommitted()?.points).toEqual([0, 20, 8, 24, 20, 18, 34, 19, 41, 20]);
+    controller.pointerDown(sample(1, 60, 40));
+    expect(profiles.previewStrokeSession(controller.session!)).toEqual([60, 40]);
+  });
+
   it('freezes the rules and the descriptor at begin', () => {
     const selected = { rules: coarse, descriptor: { ...pencil } };
     const session = profiles.beginStrokeSession(sample(1, 10.4, 20.6), selected.descriptor, selected.rules);

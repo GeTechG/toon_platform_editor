@@ -24,6 +24,7 @@ import { copyTool, pressureOf, type ResolvedStroke } from '../model/operations';
 import { SCHEMA_VERSION } from '../format/constants';
 import { validateDocument } from '../format/validate';
 import { t } from '../i18n';
+import { stabilizeCoordinate } from './stabilizer';
 
 export interface PointerSample {
   pointerId: number;
@@ -142,6 +143,8 @@ export interface StrokeSession {
   readonly rules: StrokeRules;
   /** Viewport zoom frozen at pointerdown — a brush's threshold may divide by it. */
   readonly zoom: number;
+  /** Position filter frozen at pointerdown, before the brush collects samples. */
+  readonly stabilizer?: { readonly strength: number; position?: { x: number; y: number } };
   /**
    * The pen's own samples `[x, y, p, …]`, before any brush rule saw them —
    * a brush thins and relays points by its own rules, so the pressure is laid
@@ -155,6 +158,7 @@ export function beginStrokeSession(
   descriptor: LineToolDescriptor,
   rules: StrokeRules,
   zoom = 1,
+  stabilizerStrength = 0,
 ): StrokeSession {
   const session: StrokeSession = {
     pointerId: event.pointerId,
@@ -163,6 +167,7 @@ export function beginStrokeSession(
     pressureSamples: [],
     rules,
     zoom: positive(zoom),
+    stabilizer: stabilizerStrength > 0 ? { strength: stabilizerStrength } : undefined,
   };
   collect(session, event, rules.capture);
   return session;
@@ -338,6 +343,7 @@ export class PointerStrokeController {
       descriptor: LineToolDescriptor;
       rules: StrokeRules;
       zoom?: number;
+      stabilizerStrength?: number;
     },
   ) {}
 
@@ -346,7 +352,7 @@ export class PointerStrokeController {
   pointerDown(event: PointerSample): boolean {
     if (!event.isPrimary || this.#session) return false;
     const selected = this.selection();
-    this.#session = beginStrokeSession(event, selected.descriptor, selected.rules, selected.zoom ?? 1);
+    this.#session = beginStrokeSession(event, selected.descriptor, selected.rules, selected.zoom, selected.stabilizerStrength);
     return true;
   }
 
@@ -449,12 +455,20 @@ function collect(
   event: PointerSample,
   take: NonNullable<StrokeRules['capture']>,
 ): void {
-  const coalesced = event.coalesced?.filter((sample) => sample.pointerId === session.pointerId);
-  const samples = coalesced && coalesced.length > 0 ? coalesced : [event];
+  const samples = unpackPointerSamples(event);
+  const stabilizer = session.stabilizer;
   const batch: number[] = [];
   for (const sample of samples) {
-    batch.push(sample.x, sample.y);
-    if (sample.pressure !== undefined) session.pressureSamples.push(sample.x, sample.y, sample.pressure);
+    let { x, y } = sample;
+    if (stabilizer) {
+      if (stabilizer.position) {
+        x = stabilizeCoordinate(stabilizer.position.x, x, stabilizer.strength);
+        y = stabilizeCoordinate(stabilizer.position.y, y, stabilizer.strength);
+      }
+      stabilizer.position = { x, y };
+    }
+    batch.push(x, y);
+    if (sample.pressure !== undefined) session.pressureSamples.push(x, y, sample.pressure);
   }
   const added = take(session.rawPoints, batch, session.descriptor.width);
   for (let i = 0; i < added.length; i++) {

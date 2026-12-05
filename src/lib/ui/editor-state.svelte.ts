@@ -230,6 +230,7 @@ import { isHelpTool, plugins } from '../plugins';
 import type { PluginBrush } from '../plugins/contract';
 import { toonopRules } from '../tools/brush';
 import type { StrokeRules } from '../tools/profiles';
+import { DEFAULT_STABILIZER_STRENGTH, MAX_STABILIZER_PERCENT } from '../tools/stabilizer';
 import { compareVersions, readCatalog, reviewed, type CatalogEntry } from '../plugins/catalog';
 import { installFromCatalog, installFromFile, loadInstalled, sessionPlugins, updateInstalled } from '../plugins/install';
 import { listInstalled, removeInstalled } from '../plugins/store';
@@ -350,7 +351,15 @@ import { whenYes, type Answer } from './ask';
  * traits instead of reading them off its name.
  */
 export type Tool = string;
-type DabOverrides = Record<string, { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }>;
+type DabOverride = {
+  size?: number;
+  opacity?: number;
+  flow?: number;
+  hardness?: number;
+  spacing?: number;
+  stabilizerStrength?: number;
+};
+type DabOverrides = Record<string, DabOverride>;
 
 /**
  * Steps kept inside one transform session. A drag writes one per pointermove,
@@ -448,9 +457,10 @@ export class EditorState {
   rasterBrushesVersion = $state(0);
   /** Reactive bump whenever decoded bitmap/pipe tips change. */
   rasterTipsVersion = $state(0);
-  /** Session-level quick slider overrides per dab preset ID (size, opacity, flow, hardness, spacing). */
+  /** Session-level quick slider overrides per dab preset ID. */
   private paintDabOverrides = $state<DabOverrides>({});
   private smudgeDabOverrides = $state<DabOverrides>({});
+  private geometryStabilizers = $state<Record<string, number>>({});
   private rasterBrushMemory: RasterBrushToolMemory = {
     lastPaintId: DEFAULT_RASTER_BRUSH_ID,
     lastEraseId: 'geometry:eraser',
@@ -1499,9 +1509,23 @@ export class EditorState {
     const tip = base.tip.kind === 'procedural' && ov.hardness !== undefined
       ? { ...base.tip, hardness: ov.hardness }
       : base.tip;
-    const stroke = ov.spacing !== undefined
-      ? { ...base.stroke, spacing: ov.spacing }
+    const stabilizer = ov.stabilizerStrength === undefined ? undefined : {
+      stabilizer: ov.stabilizerStrength === 0 ? 'none' as const : 'ema' as const,
+      stabilizerStrength: ov.stabilizerStrength,
+    };
+    const stroke = ov.spacing !== undefined || stabilizer
+      ? { ...base.stroke, spacing: ov.spacing ?? base.stroke.spacing, ...stabilizer }
       : base.stroke;
+    // Both tips must follow the same filtered path when the brush setting is overridden.
+    const maskingBrush = base.maskingBrush;
+    const maskingOverride = stabilizer && maskingBrush
+      ? {
+          maskingBrush: {
+            ...maskingBrush,
+            preset: { ...maskingBrush.preset, stroke: { ...maskingBrush.preset.stroke, ...stabilizer } },
+          },
+        }
+      : undefined;
     const paint = {
       ...base.paint,
       op: effectiveOp,
@@ -1514,6 +1538,7 @@ export class EditorState {
       tip,
       stroke,
       paint,
+      ...maskingOverride,
     };
   }
 
@@ -1542,6 +1567,18 @@ export class EditorState {
     return preset ? Math.round(preset.stroke.spacing * 100) : 12;
   }
 
+  get rasterStabilizerPct(): number {
+    if (this.tool !== 'pencil' && this.tool !== 'eraser' && this.tool !== 'blur') return 0;
+    const stroke = this.activeDabPreset?.stroke;
+    if (stroke) {
+      return stroke.stabilizer === 'ema'
+        ? Math.min(MAX_STABILIZER_PERCENT, Math.round((stroke.stabilizerStrength ?? DEFAULT_STABILIZER_STRENGTH) * 100))
+        : 0;
+    }
+    const entry = this.activeRasterBrush;
+    return entry?.hostOp === 'geometry' ? this.geometryStabilizers[entry.id] ?? 0 : 0;
+  }
+
   get hasDabOverrides(): boolean {
     const entry = this.activeDabEntry;
     if (!entry) return false;
@@ -1556,7 +1593,7 @@ export class EditorState {
     this.dabOverrides = rest;
   }
 
-  private editDabOverride(patch: { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }): void {
+  private editDabOverride(patch: DabOverride): void {
     const entry = this.activeDabEntry;
     if (!entry) return;
     this.dabOverrides = {
@@ -1590,6 +1627,17 @@ export class EditorState {
   setDabSpacing(pct: number): void {
     if (!Number.isFinite(pct)) return;
     this.editDabOverride({ spacing: Math.min(500, Math.max(2, Math.round(pct))) / 100 });
+  }
+
+  setRasterStabilizer(pct: number): void {
+    if (!Number.isFinite(pct)) return;
+    const value = Math.min(MAX_STABILIZER_PERCENT, Math.max(0, Math.round(pct)));
+    if (this.activeDabEntry) {
+      this.editDabOverride({ stabilizerStrength: value / 100 });
+      return;
+    }
+    const entry = this.activeRasterBrush;
+    if (entry?.hostOp === 'geometry') this.geometryStabilizers[entry.id] = value;
   }
 
   setBrushSmooth(value: number): void {

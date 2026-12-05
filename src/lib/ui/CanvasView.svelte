@@ -554,6 +554,7 @@
       ? activeDescriptor()
       : swapStrokeColours(activeDescriptor(), editor.fillColor),
     zoom: editor.view.zoom,
+    stabilizerStrength: editor.rasterStabilizerPct / 100,
   }));
   /**
    * Layer pinned at pointerdown — the object, not its index: a reorder during
