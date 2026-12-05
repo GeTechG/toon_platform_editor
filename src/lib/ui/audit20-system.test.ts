@@ -80,13 +80,11 @@ describe('the transform window does not scroll sideways', () => {
     expect(rule('\n  .row', transformUi)).not.toMatch(/flex-wrap/);
     expect(transformUi).toMatch(/@container transform \(width < 10rem\) \{\s*\.row \{\s*flex-wrap:\s*wrap/);
   });
-  // «Масштаб X, %» is 174 px there and does not wrap: its field was 14 px
-  // wide, past the window's edge.
-  it('the labels go over their fields where the window is narrow', () => {
+  it('the shared label goes above the two fields where the window is narrow', () => {
     expect(rule('\n  .transform-menu', transformUi)).toMatch(/container:\s*transform \/ inline-size/);
     const narrow = transformUi.slice(transformUi.indexOf('@container transform (width < 10rem)'));
-    expect(narrow.slice(0, 200)).toMatch(/\.fields \{\s*grid-template-columns:\s*minmax\(0, 1fr\)/);
-    expect(narrow.slice(0, 200)).toMatch(/white-space:\s*normal/);
+    expect(narrow.slice(0, 300)).toMatch(/\.fields \{\s*grid-template-columns:\s*minmax\(0, 1fr\) minmax\(0, 1fr\)/);
+    expect(narrow.slice(0, 300)).toMatch(/\.field-label,\s*\.angle \{\s*grid-column:\s*1 \/ -1/);
   });
   it('«Применить» and the box’s label stay inside it too', () => {
     const narrow = transformUi.slice(transformUi.indexOf('@container transform (width < 10rem) {\n    .row'));

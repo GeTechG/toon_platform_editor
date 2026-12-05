@@ -318,6 +318,9 @@
   let step = $state<LayoutStep>('full');
   /** A phone: toonop's desktop, its bar over the canvas cut to one row (small-screen.ts). */
   const compact = $derived(step !== 'full');
+  let transformDockHeld = $state(false);
+  let transformDockRect = $state<DOMRectReadOnly>();
+  const transformDocked = $derived(compact && (!!editor.transform || transformDockHeld));
   /** Whether a phone draws the tool's key: the hand is a cursor's tool — two fingers move the sheet (owner, 2026-10-07). */
   const toolDrawn = (tool: string): boolean => (tool !== 'pipette' || editor.pipetteOffered) && !(tool === 'drag' && touch);
   /** Arrangement filtered for the active layer kind (kept whole while arranging). */
@@ -666,7 +669,7 @@
    * under it by this much (`--stage-left`, `--stage-right`).
    */
   function sideTrack(id: SideId): number {
-    if (id === 'left' && railLies) return 0;
+    if (id === 'left' && (railLies || transformDocked)) return 0;
     if (!(sideDraws(id) || editor.arranging)) return 0;
     return sidePx[id] + (folded(id) ? 0 : SIDE_GAP * rem);
   }
@@ -716,7 +719,7 @@
    * is left under it: half of the rest.
    */
   const scaleUnder = $derived.by((): SideId | null => {
-    if (railLies) return null;
+    if (railLies || transformDocked) return null;
     const id = sideAt(true);
     return sideDraws(id) && !folded(id) && sideH[id] + (sideFixed(id) ? 2 : 1) * (SIDE_GAP + 5.5) * rem <= stageHeight ? id : null;
   });
@@ -2794,10 +2797,9 @@
     // Unsaved strokes on a sheet that has something on it: the write starts
     // now, and the browser's own dialog holds the tab while it may not have
     // landed yet — the last thing between them and a closed tab. A selection
-    // moved and not applied is not in the document at all: it asks too (a
-    // lasso only picked up has no step yet, and closes quietly).
+    // moved and not applied is not in the document at all: it asks too.
     const unsaved = editor.rasterStrokePending ||
-      (editor.touched && (dirty || writing > 0) && !isEmptyDocument(editor.doc)) || editor.canUndoTransform || editor.hasRasterTransformEdit;
+      (editor.touched && (dirty || writing > 0) && !isEmptyDocument(editor.doc)) || editor.hasTransformEdit;
     // With the move, as a hidden tab's: `pagehide` applies it and writes, but
     // a write begun there never lands — the page is gone before storage
     // answers — and a reload lost the move it had just asked about.
@@ -2911,7 +2913,7 @@
     <button
       class="key icon"
       onclick={saveByHand}
-      disabled={!dirty && !editor.canUndoTransform}
+      disabled={!dirty && !editor.hasTransformEdit}
       data-key={editor.keyLabel('save')}
       aria-keyshortcuts={editor.keyAria('save')}
       title={editor.keyHint(t('editor.save_title'), 'save')}
@@ -3382,7 +3384,7 @@
       {#if noteDue && noteInTop}<div class="top-note">{@render stageNote?.(!isEmptyDocument(editor.doc), frameCount(editor.doc), editor.playing, toolOpensBrush(panels, editor.tool))}</div>{/if}
     </div>
   {/if}
-  {#if sideDraws('left') || editor.arranging}
+  {#if !transformDocked && (sideDraws('left') || editor.arranging)}
     <aside
       class="left"
       class:collapsed={folded('left')}
@@ -3411,8 +3413,8 @@
     style:--scale-left={scaleUnder ? `${-sidePx[scaleUnder]}px` : undefined}
     style:--stage-left={sideTrack(sideAt(true)) ? `${sideTrack(sideAt(true))}px` : undefined}
     style:--stage-right={sideTrack(sideAt(false)) ? `${sideTrack(sideAt(false))}px` : undefined}
-    style:--stage-under={!panelFolded && !barBare && panels.rows.length > 0 ? `${panelBoxH + 1.2 * rem}px` : undefined}>
-    <CanvasView {editor} rail={stageRail} />
+    style:--stage-under={!(transformDocked && tall) && !panelFolded && !barBare && panels.rows.length > 0 ? `${panelBoxH + 1.2 * rem}px` : undefined}>
+    <CanvasView {editor} rail={stageRail && !transformDocked} bind:transformDockHeld />
     <!-- The host's note speaks of an empty sheet: not over a drawing, not
          under the hub — and not under a phone's «⋯» window either. Nor under
          the first visit's presets, which stand in the same place. -->
@@ -3420,7 +3422,7 @@
     <!-- The reference's two floating tool windows: the transform fields while
          a selection is live, the zoom window while the hand is up. They sit
          over the canvas, not in the tool rail, which is only 8.4rem wide. -->
-    {#if editor.transform || (editor.tool === 'loop' && !editor.playing) || pipetteUp || editor.pluginWindow}
+    {#if (!transformDocked && (editor.transform || (editor.tool === 'loop' && !editor.playing))) || pipetteUp || editor.pluginWindow}
       <!-- Raised by the press or the focus, as a floating window is. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="tool-windows" style:z-index={editor.toolsOnTop ? 'calc(var(--z-float) + 4)' : undefined} onpointerdowncapture={raiseTools} onfocusin={raiseTools}>
@@ -3433,7 +3435,7 @@
           </div>
         {/if}
         {#if editor.transform}
-          <TransformMenu {editor} />
+          {#if !transformDocked}<TransformMenu {editor} />{/if}
         {:else if editor.tool === 'loop' && !editor.playing}
           <SelectionModes {editor} />
         {/if}
@@ -3519,6 +3521,13 @@
       </p>
     {/if}
   </div>
+  {#if transformDocked}
+    <div class="transform-dock" class:beside={!tall} class:at-left={atLeft('left')}
+      bind:contentRect={transformDockRect}
+      style:min-height={tall && transformDockHeld && !editor.transform && transformDockRect ? `${transformDockRect.height}px` : undefined}>
+      <TransformMenu {editor} docked={tall ? 'bottom' : 'side'} />
+    </div>
+  {/if}
   {#if sideDraws('right') || editor.arranging}
     <aside
       class="right"
@@ -3543,7 +3552,8 @@
   {#if panels.rows.length > 0 || editor.arranging}
   <div
     class="panel"
-    data-over-sheet={panelFolded ? undefined : ''}
+    class:transform-hidden={transformDocked && tall}
+    data-over-sheet={panelFolded || (transformDocked && tall) ? undefined : ''}
     bind:offsetHeight={panelBoxH}
     class:collapsed={panelFolded}
     class:bare={barBare}
@@ -4303,6 +4313,33 @@
   .studio .panel {
     grid-column: 1 / -1;
     grid-row: 2;
+  }
+  .studio .panel.transform-hidden {
+    display: none;
+  }
+  .transform-dock {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    z-index: 1;
+    display: flex;
+    min-width: 0;
+    max-height: 42dvh;
+    margin: 0 0.6rem max(0.6rem, env(safe-area-inset-bottom));
+    --key-h: var(--tap);
+  }
+  .transform-dock.beside {
+    grid-column: 3;
+    grid-row: 1;
+    align-self: stretch;
+    width: min(30vw, 14rem);
+    min-height: 0;
+    max-height: none;
+    margin: 0.6rem 0.6rem 0.6rem 0;
+  }
+  .transform-dock.beside.at-left {
+    grid-column: 1;
+    grid-row: 1;
+    margin: 0.6rem 0 0.6rem 0.6rem;
   }
   /* The columns float as the bar under the canvas does (owner, 2026-10-05):
      a card as tall as what is in it, the table at its outer edge, the canvas

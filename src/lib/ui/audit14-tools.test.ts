@@ -85,8 +85,8 @@ describe('a thin selection can be dragged by its body', () => {
     // Height 0: every press on the line was the top handle, which scales
     // nothing — the line could only be moved from the keyboard.
     const box = { x: 0, y: 100, width: 800, height: 0 };
-    expect(hitMode(400, 100, box, EMPTY_TRANSFORM, zoom)).toBe('move');
-    expect(hitMode(400, 150, box, EMPTY_TRANSFORM, zoom)).toBe('move');
+    expect(hitMode(250, 100, box, EMPTY_TRANSFORM, zoom)).toBe('move');
+    expect(hitMode(250, 150, box, EMPTY_TRANSFORM, zoom)).toBe('move');
   });
 
   it('a single dot is moved', () => {
@@ -97,9 +97,9 @@ describe('a thin selection can be dragged by its body', () => {
   it('a line thinner than two handles is moved from inside and scaled from just outside', () => {
     // A hand-drawn line 40 units tall was all top handle.
     const box = { x: 0, y: 100, width: 800, height: 40 };
-    expect(hitMode(400, 120, box, EMPTY_TRANSFORM, zoom)).toBe('move');
-    expect(hitMode(400, 60, box, EMPTY_TRANSFORM, zoom)).toBe('scale-u');
-    expect(hitMode(400, 180, box, EMPTY_TRANSFORM, zoom)).toBe('scale-d');
+    expect(hitMode(250, 120, box, EMPTY_TRANSFORM, zoom)).toBe('move');
+    expect(hitMode(250, 60, box, EMPTY_TRANSFORM, zoom)).toBe('scale-u');
+    expect(hitMode(250, 180, box, EMPTY_TRANSFORM, zoom)).toBe('scale-d');
     expect(hitMode(0, 120, box, EMPTY_TRANSFORM, zoom)).toBe('scale-l');
   });
 
@@ -107,7 +107,7 @@ describe('a thin selection can be dragged by its body', () => {
     const box = { x: 0, y: 0, width: 800, height: 800 };
     expect(hitMode(400, 10, box, EMPTY_TRANSFORM, zoom)).toBe('scale-u');
     expect(hitMode(5, 5, box, EMPTY_TRANSFORM, zoom)).toBe('scale-ul');
-    expect(hitMode(400, 400, box, EMPTY_TRANSFORM, zoom)).toBe('move');
+    expect(hitMode(250, 400, box, EMPTY_TRANSFORM, zoom)).toBe('move');
   });
 });
 

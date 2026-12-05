@@ -153,7 +153,7 @@ describe('уход из студии с живой трансформацией'
 
   it('закрытие вкладки спрашивает, пока выделение сдвинуто и не применено', () => {
     const unload = editorUi.slice(editorUi.indexOf('onbeforeunload='), editorUi.indexOf('/>', editorUi.indexOf('onbeforeunload=')));
-    expect(unload).toMatch(/\|\| editor\.canUndoTransform \|\| editor\.hasRasterTransformEdit;/);
+    expect(unload).toMatch(/\|\| editor\.hasTransformEdit;/);
   });
 
   it('уход страницы (pagehide — Safari на iOS не шлёт beforeunload) применяет сдвиг и пишет', () => {

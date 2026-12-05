@@ -167,7 +167,7 @@ describe('a phone draws toonop’s desktop', () => {
     expect(editorUi).toContain('const barBare = $derived(compact && !tall && stripFolded && panels.rows.every((row) => row.includes(\'timeline\')));');
     expect(editorUi).toContain('class:bare={barBare}');
     // …and the sheet is fitted to the whole stage: no bar to keep clear of.
-    expect(editorUi).toContain('style:--stage-under={!panelFolded && !barBare && panels.rows.length > 0 ?');
+    expect(editorUi).toContain('style:--stage-under={!(transformDocked && tall) && !panelFolded && !barBare && panels.rows.length > 0 ?');
   });
 
   it('what is on the shelf stays there — but for saving, export, the drafts and the tools', () => {
@@ -481,9 +481,9 @@ describe('the thickness and undo are a widget of their own, standing or lying by
   });
 
   it('lying, it takes no column: the canvas has the width, and the zoom window the far top corner', () => {
-    expect(editorUi).toMatch(/function sideTrack\(id: SideId\): number \{\s*if \(id === 'left' && railLies\) return 0;/);
+    expect(editorUi).toMatch(/function sideTrack\(id: SideId\): number \{\s*if \(id === 'left' && \(railLies \|\| transformDocked\)\) return 0;/);
     expect(editorUi).toContain('class:zoom-corner={(compact && !scaleUnder) || railLies}');
-    expect(editorUi).toMatch(/const scaleUnder = \$derived\.by\(\(\): SideId \| null => \{\s*if \(railLies\) return null;/);
+    expect(editorUi).toMatch(/const scaleUnder = \$derived\.by\(\(\): SideId \| null => \{\s*if \(railLies \|\| transformDocked\) return null;/);
   });
 
   it('the slider lies with it: a lying range, the number before it, left and right are less and more', async () => {

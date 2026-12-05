@@ -21,7 +21,7 @@ it('does not count the first-visit note as keys of the top row', () => {
 it('opens the transform window where the hand left it', () => {
   expect(drag).toMatch(/export function draggable\(node: HTMLElement, remember\?: string\)/);
   expect(drag).toMatch(/remembered\.set\(remember,/);
-  expect(transform).toContain("use:draggable={'transform'}");
+  expect(transform).toContain("use:draggable={docked ? undefined : 'transform'}");
 });
 
 it('lets go of the frame-rate field on Enter and Escape', () => {

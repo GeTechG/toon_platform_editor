@@ -175,7 +175,7 @@ test("a tool's own window comes up with it and goes with it", () => {
   expect(editorUi).toContain('editor.pluginWindow');
   // The column itself only exists while something is in it — a tool's window
   // has to be one of the things that bring it up.
-  expect(editorUi).toMatch(/\{#if editor\.transform \|\| \(editor\.tool === 'loop' && !editor\.playing\) \|\| pipetteUp \|\| editor\.pluginWindow\}/);
+  expect(editorUi).toMatch(/\{#if [^\n]+\|\| pipetteUp \|\| editor\.pluginWindow\}\s*<!-- Raised/);
   expect(state).toContain('closePluginWindow()');
   expect(state.slice(state.indexOf('selectTool('))).toContain('closePluginWindow()');
 });

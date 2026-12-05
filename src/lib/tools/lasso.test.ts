@@ -9,13 +9,16 @@ import {
   keepsShape,
   lassoCut,
   movedBy,
+  moveOriginBy,
   nudged,
   rotatedTo,
+  sameSession,
   scaleFromField,
   scaledBy,
   selectionBounds,
   sessionMatrix,
   sessionWidthScale,
+  withRotation,
 } from './lasso';
 
 const strokes = [
@@ -128,13 +131,26 @@ const box = { x: 0, y: 0, width: 100, height: 50 };
 
 describe('hitMode', () => {
   test('the body moves, the edges and corners scale', () => {
-    expect(hitMode(50, 25, box, EMPTY_TRANSFORM, 1)).toBe('move');
+    expect(hitMode(30, 25, box, EMPTY_TRANSFORM, 1)).toBe('move');
     expect(hitMode(100, 25, box, EMPTY_TRANSFORM, 1)).toBe('scale-r');
     expect(hitMode(0, 25, box, EMPTY_TRANSFORM, 1)).toBe('scale-l');
     expect(hitMode(50, 0, box, EMPTY_TRANSFORM, 1)).toBe('scale-u');
     expect(hitMode(50, 50, box, EMPTY_TRANSFORM, 1)).toBe('scale-d');
     expect(hitMode(100, 50, box, EMPTY_TRANSFORM, 1)).toBe('scale-dr');
     expect(hitMode(0, 0, box, EMPTY_TRANSFORM, 1)).toBe('scale-ul');
+  });
+
+  test('the centre marker moves the origin, with room to move a single dot too', () => {
+    expect(hitMode(50, 25, box, EMPTY_TRANSFORM, 1)).toBe('origin');
+    const dot = { x: 50, y: 25, width: 0, height: 0 };
+    expect(hitMode(50, 25, dot, EMPTY_TRANSFORM, 1)).toBe('move');
+    expect(hitMode(57, 25, dot, EMPTY_TRANSFORM, 1)).toBe('origin');
+  });
+
+  test('a small box can be moved even when its only body target overlaps the origin', () => {
+    const small = { x: 0, y: 0, width: 24, height: 24 };
+    expect(hitMode(12, 12, small, EMPTY_TRANSFORM, 1)).toBe('move');
+    expect(hitMode(19, 12, small, EMPTY_TRANSFORM, 1)).toBe('origin');
   });
 
   test('just outside a corner turns instead of scaling', () => {
@@ -212,6 +228,27 @@ describe('rotatedTo', () => {
   test('the sweep adds to the angle the session already had', () => {
     const turned = rotatedTo({ ...EMPTY_TRANSFORM, rotate: 10 }, box, around(0), around(20), false);
     expect(turned.rotate).toBeCloseTo(30, 6);
+  });
+
+  test('a turn around the moved origin holds it still while the selection orbits it', () => {
+    const shifted = { ...EMPTY_TRANSFORM, dx: 100, originX: -50, originY: -25 };
+    const turned = rotatedTo(shifted, box, { x: 200, y: 0 }, { x: 100, y: 100 }, false);
+    const matrix = sessionMatrix(turned, box);
+    expect(applyMatrix(matrix, 0, 0)[0]).toBeCloseTo(100, 6);
+    expect(applyMatrix(matrix, 0, 0)[1]).toBeCloseTo(0, 6);
+    expect(applyMatrix(matrix, 100, 0)[0]).toBeCloseTo(100, 6);
+    expect(applyMatrix(matrix, 100, 0)[1]).toBeCloseTo(100, 6);
+  });
+
+  test('moving the origin after a turn leaves the artwork still and moves the rotation handle', () => {
+    const base = { ...EMPTY_TRANSFORM, dx: 100, rotate: 90, scaleX: -2 };
+    const moved = moveOriginBy(base, { x: 152, y: 25 }, { x: 202, y: 0 });
+    expect(sessionMatrix(moved, box)).toEqual(sessionMatrix(base, box));
+    expect(hitMode(200, 0, box, moved, 1)).toBe('origin');
+    const turned = rotatedTo(moved, box, { x: 300, y: 0 }, { x: 200, y: 100 }, false);
+    const [x, y] = applyMatrix(sessionMatrix(turned, box), 50, 25);
+    expect(x).toBeCloseTo(175, 6);
+    expect(y).toBeCloseTo(-50, 6);
   });
 });
 
@@ -320,6 +357,28 @@ describe('a lasso selection applied', () => {
     const cut = lassoCut(doc.layers[0].frames[0]!.strokes, [40, -10, 60, -10, 60, 10, 40, 10], doc.tools)!;
     const open = { layers: [0], box: { x: 40, y: 0, width: 20, height: 0 }, session: { ...EMPTY_TRANSFORM }, widthWithScale: false, picked: [cut] };
     expect(bakeTransform(doc, 0, open)).toBe(doc);
+  });
+
+  test('moving the origin changes the session but leaves a selection cut unapplied', () => {
+    const doc = createDocument();
+    addStroke(doc, 0, 0, { points: [0, 0, 100, 0], width: 8, color: '#000000' });
+    const cut = lassoCut(doc.layers[0].frames[0]!.strokes, [40, -10, 60, -10, 60, 10, 40, 10], doc.tools)!;
+    const session = moveOriginBy(EMPTY_TRANSFORM, { x: 50, y: 0 }, { x: 40, y: 0 });
+    expect(sameSession(session, EMPTY_TRANSFORM)).toBe(false);
+    expect(bakeTransform(doc, 0, {
+      layers: [0], box: { x: 40, y: 0, width: 20, height: 0 }, session, widthWithScale: false, picked: [cut],
+    })).toBe(doc);
+  });
+
+  test('returning to the original angle around an off-centre origin does not split strokes', () => {
+    const doc = createDocument();
+    addStroke(doc, 0, 0, { points: [0, 0, 400, 0], width: 8, color: '#000000' });
+    const cut = lassoCut(doc.layers[0].frames[0]!.strokes, [40, -10, 360, -10, 360, 10, 40, 10], doc.tools)!;
+    let session = moveOriginBy(EMPTY_TRANSFORM, { x: 200, y: 0 }, { x: 280, y: 0 });
+    for (const angle of [90, 180, 0]) session = withRotation(session, angle);
+    expect(bakeTransform(doc, 0, {
+      layers: [0], box: { x: 40, y: 0, width: 320, height: 0 }, session, widthWithScale: false, picked: [cut],
+    })).toBe(doc);
   });
 });
 

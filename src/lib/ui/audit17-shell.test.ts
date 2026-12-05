@@ -56,7 +56,7 @@ describe('сохранение рукой при живой трансформа
   });
 
   it('кнопка не гаснет, пока сдвиг ещё не в документе: Ctrl+S его пишет, а кнопка молчала', () => {
-    expect(item('save')).toMatch(/disabled=\{!dirty && !editor\.canUndoTransform\}/);
+    expect(item('save')).toMatch(/disabled=\{!dirty && !editor\.hasTransformEdit\}/);
   });
 });
 

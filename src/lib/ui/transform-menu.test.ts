@@ -7,9 +7,9 @@ const editorUi = await Bun.file(new URL('./Editor.svelte', import.meta.url)).tex
 
 describe('TransformMenu', () => {
   it('offers a numeric field per transform parameter', () => {
-    expect(menu).toContain('>X</label>');
-    expect(menu).toContain('>Y</label>');
-    for (const key of ['transform.rotate', 'transform.scale_x', 'transform.scale_y']) {
+    expect(menu).toContain("aria-label={t('transform.move') + ' X'}");
+    expect(menu).toContain("aria-label={t('transform.move') + ' Y'}");
+    for (const key of ['transform.rotate', 'transform.origin', 'transform.scale', 'transform.scale_x', 'transform.scale_y']) {
       expect(menu).toContain(`t('${key}')`);
       expect(t(key)).not.toBe(key);
     }
@@ -92,8 +92,8 @@ describe('where the tool windows live', () => {
     expect(editorUi).toContain('.tool-windows');
   });
 
-  it('gives each field its label on the same line, so nothing wraps', () => {
-    expect(menu).toContain('grid-template-columns: auto 1fr');
+  it('keeps X and Y values beside one shared label when the window has room', () => {
+    expect(menu).toContain('grid-template-columns: auto repeat(2, minmax(0, 1fr))');
   });
 });
 
@@ -179,18 +179,10 @@ describe('tenth audit — tools', () => {
 
 });
 
-describe('owner after the tenth audit: zoom inside the transform window on a phone', () => {
-  it('carries the zoom window\'s three keys, with its actions and names', () => {
-    expect(menu).toContain('class="row zoom"');
-    expect(menu).toContain('editor.zoomBy(zoomDelta(editor.view.zoom, -1))');
-    expect(menu).toContain('editor.zoomBy(zoomDelta(editor.view.zoom, 1))');
-    expect(menu).toContain('editor.resetView()');
-    for (const key of ['scale.out', 'scale.in', 'scale.reset']) expect(menu).toContain(`t('${key}')`);
-  });
-
-  it('shows them only where the zoom window gives up its row', () => {
-    expect(menu).toMatch(/\.zoom \{[^}]*display: none/);
-    expect(menu).toMatch(/:global\(:where\(\.studio\.compact\)\) \.row\.zoom \{[^}]*display: flex/);
+describe('zoom while transforming on a phone', () => {
+  it('uses the zoom controls on the stage', () => {
+    expect(editorUi).toContain('<ScaleMenu {editor} />');
+    expect(menu).not.toContain("t('scale.group')");
   });
 });
 

@@ -27,20 +27,33 @@ export interface TransformSession {
   rotate: number;
   scaleX: number;
   scaleY: number;
+  /** Rotation origin offset from the centre, in the displayed frame's unturned axes. */
+  originX?: number;
+  originY?: number;
 }
 
 export const EMPTY_TRANSFORM: TransformSession = { dx: 0, dy: 0, rotate: 0, scaleX: 1, scaleY: 1 };
 
+// Orbiting the origin can leave a floating-point remainder far below the document grid.
+const PLACEMENT_EPSILON = 1e-7;
+
 /** Whether two sessions put the selection in the same place. */
-export function sameSession(a: TransformSession, b: TransformSession): boolean {
-  return a.dx === b.dx && a.dy === b.dy && a.rotate === b.rotate
+export function samePlacement(a: TransformSession, b: TransformSession): boolean {
+  return Math.abs(a.dx - b.dx) < PLACEMENT_EPSILON && Math.abs(a.dy - b.dy) < PLACEMENT_EPSILON
+    && a.rotate === b.rotate
     && a.scaleX === b.scaleX && a.scaleY === b.scaleY;
+}
+
+export function sameSession(a: TransformSession, b: TransformSession): boolean {
+  return samePlacement(a, b)
+    && (a.originX ?? 0) === (b.originX ?? 0) && (a.originY ?? 0) === (b.originY ?? 0);
 }
 
 /** What the pointer is over: which handle, the body, the turning ring, or nothing. */
 export type HitMode =
   | 'move'
   | 'rotate'
+  | 'origin'
   | 'scale-u'
   | 'scale-d'
   | 'scale-l'
@@ -67,6 +80,7 @@ const SCALE_STEP_SHIFT = 0.05;
 const SCALE_MIN = 0.01;
 /** Reference hit thresholds, in screen pixels: handles, and the ring outside a corner. */
 const HANDLE_PX = 10;
+const ORIGIN_PX = 8;
 const ROTATE_PX = 50;
 /** Ctrl while turning snaps to this many degrees. */
 const ROTATE_SNAP = 15;
@@ -151,8 +165,8 @@ function toLocal(x: number, y: number, cx: number, cy: number, rotate: number): 
 /**
  * What a press at (x, y) would do. `zoom` is screen pixels per document unit,
  * so the reference's 10 px handles and 50 px turning ring stay the same size
- * on screen at any magnification. Checked in the reference's order: handles,
- * then the body, then the ring outside a corner.
+ * on screen at any magnification. The origin can also be grabbed beyond the
+ * frame. When the whole frame is tiny, keep its centre available to move it.
  */
 export function hitMode(
   x: number,
@@ -162,8 +176,14 @@ export function hitMode(
   zoom: number,
 ): HitMode {
   const { cx, cy, hw, hh } = frameGeometry(box, session);
-  const [lx, ly] = toLocal(x, y, cx, cy, session.rotate);
+  const [ox, oy] = sessionOrigin(box, session);
   const handle = HANDLE_PX / zoom;
+  const originRadius = ORIGIN_PX / zoom;
+  if (Math.hypot(x - ox, y - oy) <= originRadius) {
+    const smallFrame = hw <= handle + originRadius && hh <= handle + originRadius;
+    return smallFrame && Math.hypot(x - cx, y - cy) <= originRadius / 2 ? 'move' : 'origin';
+  }
+  const [lx, ly] = toLocal(x, y, cx, cy, session.rotate);
   if (Math.abs(lx) <= hw + handle && Math.abs(ly) <= hh + handle) {
     // A side with no extent has nothing to scale, and a frame thinner than
     // two handles would be all handle: there the body wins inside the frame
@@ -214,7 +234,34 @@ export function movedBy(
   return { session: { ...base, dx: base.dx + dx, dy: base.dy + dy }, axis: lock };
 }
 
-/** The angle the pointer swept about the frame's centre; ctrl snaps it to 15°. */
+/** The rotation origin in document coordinates, after moving and turning the frame. */
+export function sessionOrigin(box: Box, session: TransformSession): [number, number] {
+  const { cx, cy } = frameGeometry(box, session);
+  const [x, y] = toLocal(session.originX ?? 0, session.originY ?? 0, 0, 0, -session.rotate);
+  return [cx + x, cy + y];
+}
+
+/** Drag the origin along the pointer without changing the artwork's placement. */
+export function moveOriginBy(
+  base: TransformSession,
+  start: { x: number; y: number },
+  pos: { x: number; y: number },
+): TransformSession {
+  const [x, y] = toLocal(pos.x, pos.y, start.x, start.y, base.rotate);
+  return { ...base, originX: (base.originX ?? 0) + x, originY: (base.originY ?? 0) + y };
+}
+
+/** Turn the frame and move its centre so the rotation origin stays under the same point. */
+export function withRotation(base: TransformSession, rotate: number): TransformSession {
+  const x = base.originX ?? 0;
+  const y = base.originY ?? 0;
+  if (x === 0 && y === 0) return { ...base, rotate };
+  const [fromX, fromY] = toLocal(x, y, 0, 0, -base.rotate);
+  const [toX, toY] = toLocal(x, y, 0, 0, -rotate);
+  return { ...base, rotate, dx: base.dx + (fromX - toX), dy: base.dy + (fromY - toY) };
+}
+
+/** The angle the pointer swept about the rotation origin; ctrl snaps it to 15°. */
 export function rotatedTo(
   base: TransformSession,
   box: Box,
@@ -222,11 +269,11 @@ export function rotatedTo(
   pos: { x: number; y: number },
   ctrl: boolean,
 ): TransformSession {
-  const { cx, cy } = frameGeometry(box, base);
+  const [cx, cy] = sessionOrigin(box, base);
   const swept =
     Math.atan2(pos.y - cy, pos.x - cx) - Math.atan2(start.y - cy, start.x - cx);
   const rotate = base.rotate + (swept * 180) / Math.PI;
-  return { ...base, rotate: ctrl ? ROTATE_SNAP * Math.trunc(rotate / ROTATE_SNAP) : rotate };
+  return withRotation(base, ctrl ? ROTATE_SNAP * Math.trunc(rotate / ROTATE_SNAP) : rotate);
 }
 
 /**
@@ -299,7 +346,7 @@ export function nudged(
       return axis === 'x' ? { ...session, dx: session.dx + step } : { ...session, dy: session.dy + step };
     }
     case 'rotate':
-      return { ...session, rotate: session.rotate + dir * (shift ? ROTATE_STEP_SHIFT : ROTATE_STEP) };
+      return withRotation(session, session.rotate + dir * (shift ? ROTATE_STEP_SHIFT : ROTATE_STEP));
     case 'scale': {
       // The reference steps the larger axis and drags the other along in
       // proportion, so 200/100 % plus one step is 201/100.5 %.

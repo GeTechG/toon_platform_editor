@@ -214,6 +214,7 @@ import {
   EMPTY_TRANSFORM,
   lassoCut,
   nudged,
+  samePlacement,
   sameSession,
   selectionBounds,
   selectionLoopBounds,
@@ -4451,7 +4452,12 @@ export class EditorState {
 
   get hasRasterTransformEdit(): boolean {
     const open = this.transform;
-    return !!open?.raster?.lifted && (!!open.pasted || !sameSession(open.session, EMPTY_TRANSFORM));
+    return !!open?.raster?.lifted && this.hasTransformEdit;
+  }
+
+  get hasTransformEdit(): boolean {
+    const open = this.transform;
+    return !!open && (!!open.pasted || !samePlacement(open.session, EMPTY_TRANSFORM));
   }
 
   /** Store the visible raster result for a draft or clipboard snapshot while the selection stays live. */
@@ -4604,7 +4610,7 @@ export class EditorState {
     const open = this.transform;
     if (!open) return true;
     if (this.playing) return false;
-    const changed = open.pasted || !sameSession(open.session, EMPTY_TRANSFORM);
+    const changed = this.hasTransformEdit;
     if (changed && open.raster && !this.writeRasterSelection(open, false)) return false;
     this.transform = null;
     if (changed && !open.raster) {

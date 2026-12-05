@@ -21,7 +21,7 @@ describe('перезагрузка с живой трансформацией', 
     // применял и писал, но страницы уже нет — чтение-запись IndexedDB не
     // доходит. Под вопросом браузера запись успевает лечь.
     const unload = editorUi.slice(editorUi.indexOf('onbeforeunload='), editorUi.indexOf('/>', editorUi.indexOf('onbeforeunload=')));
-    expect(unload).toMatch(/const unsaved = [^;]*editor\.canUndoTransform \|\| editor\.hasRasterTransformEdit;\s*(?:\/\/.*\s*)*flushOnHide\(\);\s*if \(unsaved\)/);
+    expect(unload).toMatch(/const unsaved = [^;]*editor\.hasTransformEdit;\s*(?:\/\/.*\s*)*flushOnHide\(\);\s*if \(unsaved\)/);
   });
 });
 

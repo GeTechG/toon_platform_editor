@@ -226,7 +226,7 @@ describe('persistent storage', () => {
 
   it('the Toonio rail has a save key, dimmed while there is nothing to save', () => {
     expect(editorUi).toContain('onclick={saveByHand}');
-    expect(editorUi).toContain('disabled={!dirty && !editor.canUndoTransform}');
+    expect(editorUi).toContain('disabled={!dirty && !editor.hasTransformEdit}');
     expect(editorUi).toContain('dirty');
   });
 });

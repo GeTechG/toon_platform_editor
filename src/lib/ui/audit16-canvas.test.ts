@@ -3,11 +3,11 @@ import { describe, expect, it } from 'bun:test';
 // Sixteenth audit, the canvas and the view: the drawing surface, the sheet on
 // its table, zoom and pan, pointer/pen/touch input, the pipette's read-back,
 // the thickness rail over the stage and a plugin tool's gesture on the sheet.
-// CanvasView and TransformMenu are runes components, so what they must do is
+// CanvasView and ScaleMenu are runes components, so what they must do is
 // asserted on their source.
 
 const source = await Bun.file(new URL('./CanvasView.svelte', import.meta.url)).text();
-const transformMenu = await Bun.file(new URL('./TransformMenu.svelte', import.meta.url)).text();
+const scaleMenu = await Bun.file(new URL('./ScaleMenu.svelte', import.meta.url)).text();
 
 function handler(name: string): string {
   const match = source.match(new RegExp(`function ${name}\\([^]*?\\n  }`));
@@ -60,14 +60,14 @@ describe('образец пипетки у курсора в контрастн�
   });
 });
 
-describe('клавиши зума в окне трансформации', () => {
+describe('клавиши зума на сцене', () => {
   it('на пределе остаются в фокусе (aria-disabled), а не роняют его на body, как disabled', () => {
-    const row = transformMenu.slice(transformMenu.indexOf('class="row zoom"'));
+    const row = scaleMenu.slice(scaleMenu.indexOf('class="scale-menu"'));
     const keys = row.slice(0, row.indexOf('</div>'));
     expect(keys).not.toMatch(/\sdisabled=\{/);
-    expect(keys).toContain('aria-disabled={editor.view.zoom <= ZOOM_MIN}');
-    expect(keys).toContain('aria-disabled={editor.view.zoom >= ZOOM_MAX}');
-    expect(transformMenu).toMatch(/\[aria-disabled='true'\]\s*\{[^}]*opacity/);
+    expect(keys).toContain('aria-disabled={atMin}');
+    expect(keys).toContain('aria-disabled={atMax}');
+    expect(scaleMenu).toMatch(/\[aria-disabled='true'\]\s*\{[^}]*opacity/);
   });
 });
 

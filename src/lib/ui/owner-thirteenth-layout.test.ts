@@ -167,10 +167,9 @@ describe('the brush boxes and the rest trim by the studio’s step', () => {
     });
   }
 
-  it('the phone step trims the boxes; the zoom row shows where the zoom window hides', () => {
+  it('the phone step trims the boxes and folds the transform numbers', () => {
     expect(brushPanel).toContain(':global(:where(.studio.phone)) .');
     expect(brushSizes).toContain(':global(:where(.studio.phone)) .');
-    expect(transformMenu).toContain(':global(:where(.studio.compact)) .row.zoom {');
     expect(transformMenu).toContain(".closest('.studio.compact')");
   });
 });

@@ -59,12 +59,14 @@
   import {
     hitMode,
     movedBy,
+    moveOriginBy,
     rotatedTo,
     scaledBy,
     EMPTY_TRANSFORM,
-    sameSession,
+    samePlacement,
     keepsShape,
     sessionMatrix,
+    sessionOrigin,
     sessionWidthScale,
     type HitMode,
     type SelectionMode,
@@ -132,7 +134,9 @@
   import { createSideButtonGuard } from './side-buttons';
 
   /** `rail`: the stage's own thickness rail — off where a panel already holds the slider (panels.ts). */
-  let { editor, rail = true }: { editor: EditorState; rail?: boolean } = $props();
+  let {
+    editor, rail = true, transformDockHeld = $bindable(false),
+  }: { editor: EditorState; rail?: boolean; transformDockHeld?: boolean } = $props();
 
   // The visible context needs a few more members than the pure Canvas2DLike/
   // BlitTarget seam (alpha compositing, clearing). It is a real 2D context.
@@ -174,6 +178,25 @@
 
   function capturePointer(pointerId: number): void {
     (captureStageEl ?? canvasEl).setPointerCapture(pointerId);
+  }
+
+  let transformDockPointer: number | null = null;
+  function onCanvasPress(e: PointerEvent): void {
+    const hadTransform = editor.transform !== null;
+    onPointerDown(e);
+    // An outside press applies the old selection and can start a new gesture
+    // on the same press. Keep the sheet's fit until that pointer has finished.
+    if (hadTransform && !editor.transform && captureStageEl.hasPointerCapture(e.pointerId)) {
+      transformDockPointer = e.pointerId;
+      transformDockHeld = true;
+    }
+  }
+
+  function releaseTransformDock(pointerId: number): void {
+    if (transformDockPointer === pointerId) {
+      transformDockPointer = null;
+      transformDockHeld = false;
+    }
   }
 
   function retireWebGL(reason: RenderBackendReason, loseContext = true): void {
@@ -813,6 +836,7 @@
   const CURSOR_BY_MODE: Record<HitMode, string> = {
     move: 'move',
     rotate: 'crosshair',
+    origin: 'grab',
     'scale-u': 'ns-resize',
     'scale-d': 'ns-resize',
     'scale-l': 'ew-resize',
@@ -1273,7 +1297,7 @@
     const live = liveLine(drawViewport);
     const open = editor.transform;
     const pendingLayerOps = !editor.playing && open?.raster?.lifted
-      && open.layers[0] === editor.activeLayer && (open.pasted || !sameSession(open.session, EMPTY_TRANSFORM))
+      && open.layers[0] === editor.activeLayer && editor.hasRasterTransformEdit
       ? [rasterSelectionPreview(open.raster, drawViewport)]
       : !editor.playing && handoff.pendingOps.length > 0
         ? buildPendingLayerOps(handoff.pendingOps, drawViewport)
@@ -1505,7 +1529,7 @@
     // A loop's cut shows once the selection has moved, as it is written: until
     // then every line is whole, and drawn whole. A paste shows at once.
     const cut = open.picked?.[open.layers.indexOf(layer)];
-    if (cut && !open.pasted && sameSession(open.session, EMPTY_TRANSFORM)) {
+    if (cut && !open.pasted && samePlacement(open.session, EMPTY_TRANSFORM)) {
       return cell;
     }
     const indices = cut && new Set(cut.indices);
@@ -1564,6 +1588,11 @@
   function toScreen(x: number, y: number): [number, number] {
     return toWorkspace(x, y, { width: sheetWidth, height: sheetHeight }, editor.doc, editor.view);
   }
+
+  const displayedOrigin = $derived.by(() => {
+    const open = editor.transform;
+    return open ? toScreen(...sessionOrigin(open.box, open.session)) : null;
+  });
 
   /** Flat document polygon → an SVG `points` string in CSS pixels. */
   function screenPoints(polygon: readonly number[]): string {
@@ -3561,6 +3590,7 @@
   }
 
   function onPointerUp(e: PointerEvent): void {
+    releaseTransformDock(e.pointerId);
     penLift = null;
     if (stopOnLift === e.pointerId) {
       stopOnLift = null;
@@ -3844,6 +3874,8 @@
       next = moved.session;
     } else if (grab.mode === 'rotate') {
       next = rotatedTo(grab.base, open.box, start, pos, e.ctrlKey || e.metaKey);
+    } else if (grab.mode === 'origin') {
+      next = moveOriginBy(grab.base, start, pos);
     } else {
       next = scaledBy(grab.base, open.box, grab.mode, start, pos, e.shiftKey);
     }
@@ -3874,6 +3906,7 @@
   }
 
   function onPointerCancel(e: PointerEvent): void {
+    releaseTransformDock(e.pointerId);
     stopOnLift = null;
     penLift = null;
     queueMicrotask(settleCovers);
@@ -3987,7 +4020,7 @@
     aria-label={canvasLabel}
     style:width="{stage.width}px"
     style:height="{stage.height}px"
-    onpointerdown={onPointerDown}
+    onpointerdown={onCanvasPress}
     onpointermove={onPointerMove}
     oncontextmenu={(e) => e.preventDefault()}
     onpointerup={onPointerUp}
@@ -4055,6 +4088,12 @@
         {@const [hx, hy] = toScreen(displayedHandles[handle * 2], displayedHandles[handle * 2 + 1])}
         <rect class="handle" x={hx - 5} y={hy - 5} width="10" height="10" />
       {/each}
+      {#if displayedOrigin}
+        <g class="rotation-origin" transform="translate({displayedOrigin[0]} {displayedOrigin[1]})">
+          <circle r="7" />
+          <path d="M-4 0H4 M0-4V4" />
+        </g>
+      {/if}
     </svg>
   {/if}
   {#if selectionGesture}
@@ -4266,7 +4305,8 @@
     stroke-width: 1;
     stroke-dasharray: 5 3;
   }
-  .overlay .handle {
+  .overlay .handle,
+  .rotation-origin {
     fill: var(--canvas);
     stroke: var(--accent);
     stroke-width: 2;

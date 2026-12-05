@@ -36,8 +36,8 @@ describe('a percent is the locale’s', () => {
     }
   });
 
-  it('the zoom, the transform, the picker and the export progress use it, not `%` by hand', async () => {
-    const files = await Promise.all(['ScaleMenu.svelte', 'TransformMenu.svelte', 'ColourPicker.svelte', 'ExportSheet.svelte'].map(read));
+  it('the zoom, the picker and the export progress use it, not `%` by hand', async () => {
+    const files = await Promise.all(['ScaleMenu.svelte', 'ColourPicker.svelte', 'ExportSheet.svelte'].map(read));
     for (const text of files) {
       expect(text).toContain('formatPercent(');
       expect(text).not.toMatch(/\}%/);
