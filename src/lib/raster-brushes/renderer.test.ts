@@ -302,15 +302,27 @@ it.each([false, true])('keeps a single-color pressure wash consistent with textu
   });
   const dabs = makeDabBuffer([
     { x: 7.5, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
-    { x: 8, y: 7.5, size: 9, opacity: 0.65, flow: 0.7 },
+    { x: 8, y: 7.5, size: 9, opacity: 0.41, flow: 0.7 },
   ]);
-  const preview = buildLiveDabIncremental({ preset, dabs, count: 2, color: '#0026ff', texturePixels }, {
-    scale: 1 / FIXED_POINT_SCALE, dpr: 1,
-  });
+  const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
+  const input = { preset, dabs, count: 2, color: '#0026ff', texturePixels };
+  const preview = buildLiveDabIncremental(input, viewport);
   preview.paintRange(ctx, 0, 1);
   expect(pixels[noisy + 3]).toBeGreaterThan(0);
-  preview.paintRange(ctx, 1, 2);
+  const appended = new Proxy(dabs.slice(), {
+    get(target, key) {
+      if (key === String(DAB_OPACITY)) throw new Error('an append reread the preceding opacity sample');
+      return Reflect.get(target, key, target);
+    },
+  });
+  buildLiveDabIncremental({ ...input, dabs: appended }, {
+    scale: 1 / FIXED_POINT_SCALE, dpr: 1,
+  }).paintRange(ctx, 1, 2);
   expect([...pixels.subarray(noisy, noisy + 3)]).toEqual([0, 38, 255]);
+  const incremental = pixels.slice();
+  pixels.fill(0);
+  buildLiveDabIncremental({ ...input, rebuildVersion: 1 }, viewport).paintRange(ctx, 0, 2);
+  expect(pixels).toEqual(incremental);
 });
 
 it('keeps a 2px blur visible in live and queued previews at half resolution', () => {

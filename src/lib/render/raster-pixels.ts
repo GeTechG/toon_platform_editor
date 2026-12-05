@@ -1,5 +1,5 @@
 import decodeWebp from '@jsquash/webp/decode';
-import { webpStill } from '../export/webp';
+import encodeWebp from '@jsquash/webp/encode';
 import { dabStreamBounds, minDabHeightPx, renderBlurDabsToRgba, renderDabsToRgba } from '../raster-brushes/renderer';
 import type { DabStrokeCommitPayload, Rect } from './raster-paint';
 
@@ -109,6 +109,9 @@ export async function encodeRasterDab(job: RasterDabPixelJob): Promise<EncodedRa
   const crop = alphaBounds({ data: pixels, width, height });
   if (!crop) return { kind: 'empty' };
   const data = cropRgba(pixels, width, height, crop);
-  const bytes = new Uint8Array(await webpStill(null, () => ({ data, width: crop.width, height: crop.height }), 1));
+  const image = { data, width: crop.width, height: crop.height } as ImageData;
+  // Favor encode latency for edits while retaining the compression search:
+  // method 0 made some full-size airbrush cels more than 20 times larger.
+  const bytes = new Uint8Array(await encodeWebp(image, { lossless: 1, method: 2, quality: 30, exact: 1 }));
   return { kind: 'cel', bounds: { ...crop, x: x + crop.x, y: y + crop.y }, bytes };
 }

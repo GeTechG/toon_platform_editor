@@ -4,6 +4,7 @@ import { releaseLiveBlurBuffer } from '../raster-brushes/blur';
 import {
   dabRangeBounds,
   hasDynamicWashOpacity,
+  minDabHeightPx,
   releaseMaskedLiveScratch,
   renderDabsToCanvas2D,
   type DabCanvasTarget,
@@ -264,6 +265,7 @@ export function buildLiveDabIncremental(
         offsetY,
         scale: logicalScale,
         margin: 2,
+        minHeightPx: minDabHeightPx(input.preset),
       });
       const maskBounds = hasMaskingStream && input.maskingDabs
         ? dabRangeBounds(
@@ -303,6 +305,7 @@ export function buildLiveDabIncremental(
           resolveStamp: input.resolveStamp,
           maskMode,
           retainBlurWork: blur,
+          retainWashOpacity: wash,
           offsetX,
           offsetY,
           scale: logicalScale,

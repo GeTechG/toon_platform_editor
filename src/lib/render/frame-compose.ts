@@ -155,7 +155,11 @@ export interface FrameScene {
   /** A cell as it should be drawn, where that is not the cell in the document. */
   readonly cellAt?: (layer: number, frame: number) => Frame | undefined;
   /** Ghost frames, and the layers each of them is flattened from. */
-  readonly ghosts?: { readonly frames: readonly GhostFrame[]; readonly layers: readonly number[] };
+  readonly ghosts?: {
+    readonly frames: readonly GhostFrame[];
+    readonly layers: readonly number[];
+    readonly raster?: Viewport['raster'];
+  };
   /** Ordered pending layer operations replayed before `live` and layer look. */
   readonly pendingOps?: readonly PendingLayerOp[];
   readonly live?: LiveLine | null;
@@ -1077,6 +1081,7 @@ export class FrameComposer {
     width: number,
     height: number,
   ): { buffer: ComposeBuffer; key: string } | null {
+    const raster = scene.ghosts?.raster ?? scene.viewport.raster;
     const cells: Frame[] = [];
     const keys: string[] = [];
     for (const index of layers) {
@@ -1087,7 +1092,7 @@ export class FrameComposer {
         // The first and the last stroke too: undo one line and draw another,
         // and the cell and its count are what they were. A transform writes
         // fresh strokes (operations.ts `mapStrokes`), so it shows here as well.
-        const image = cell.raster && scene.viewport.raster?.(cell.raster);
+        const image = cell.raster && raster?.(cell.raster);
         const ink = cell.raster
           ? `${nodeId(cell.raster)}:${image ? nodeId(image) : ''}`
           : `${cell.strokes.length}:${nodeId(cell.strokes[0])}:${nodeId(cell.strokes[cell.strokes.length - 1])}`;
@@ -1097,7 +1102,7 @@ export class FrameComposer {
     if (cells.length === 0) {
       return null;
     }
-    const { viewport } = scene;
+    const viewport = { ...scene.viewport, raster };
     const key = keys.join('|')
       + `:${width}x${height}@${viewport.scale}:${viewport.panX}:${viewport.panY}:${tint ?? ''}`;
     const { buffer, fresh } = this.#ghosts.take(key);
@@ -1106,7 +1111,7 @@ export class FrameComposer {
     }
     // Layer by layer through the scratch, as the stack is: an eraser on one
     // layer must not cut the line of the layer under it in the ghost either.
-    this.#paint(buffer, cells, { ...scene, tools: scene.doc.tools }, width, height, true);
+    this.#paint(buffer, cells, { ...scene, viewport, tools: scene.doc.tools }, width, height, true);
     if (tint) {
       // Over what is there only: the lines take the colour and keep their alpha.
       const ctx = buffer.ctx;

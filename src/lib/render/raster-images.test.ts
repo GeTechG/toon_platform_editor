@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test';
-import { rasterImages, rasterPrefetchFits } from './raster-images';
+import { rasterImages } from './raster-images';
 
 it('decodes two small foreground raster cells together under a bounded memory budget', async () => {
   const original = globalThis.createImageBitmap;
@@ -104,9 +104,51 @@ it('serializes resized decodes when their fallback surfaces would exceed the mem
   expect(started).toEqual(hashes);
 });
 
-it('does not prefetch a second full working set, while allowing shared held cells', () => {
-  const cel = 12 * 1024 * 1024;
-  const current = new Map([['held', cel], ['current-detail', 1024 * 1024]]);
-  expect(rasterPrefetchFits(current, new Map([['held', cel], ['next-detail', 1024 * 1024]]))).toBe(true);
-  expect(rasterPrefetchFits(current, new Map([['another-full-cel', cel]]))).toBe(false);
+it('a small current frame can finish while a background onion bitmap is still decoding', async () => {
+  const original = globalThis.createImageBitmap;
+  let finishGhost!: () => void;
+  const ghostGate = new Promise<void>((resolve) => { finishGhost = resolve; });
+  const started: number[] = [];
+  globalThis.createImageBitmap = (async () => ({ width: 128, height: 128, close() {} })) as typeof createImageBitmap;
+  const request = (id: number) => rasterImages([{ hash: `raster-onion-priority-${id}`, x: 0, y: 0, width: 128, height: 128 }],
+    { scale: 1 / 8, dpr: 1 }, 1, async () => {
+      started.push(id);
+      if (id === 1) await ghostGate;
+      return new Blob();
+    });
+  const ghost = request(1).load({ priority: 0 });
+  let frame: Promise<void> | undefined;
+  try {
+    await Bun.sleep(0);
+    frame = request(2).load({ priority: 2 });
+    await Bun.sleep(0);
+    expect(started).toEqual([1, 2]);
+    expect(request(2).ready).toBe(true);
+    expect(request(1).ready).toBe(false);
+  } finally {
+    finishGhost();
+    await Promise.all([ghost, frame]);
+    globalThis.createImageBitmap = original;
+  }
+});
+
+it('publishes healthy onion bitmaps even when a sibling asset fails first', async () => {
+  const original = globalThis.createImageBitmap;
+  const missing = { hash: 'raster-missing-ghost', x: 0, y: 0, width: 64, height: 64 };
+  const healthy = { ...missing, hash: 'raster-healthy-ghost' };
+  const bitmap = { width: 64, height: 64, close() {} } as ImageBitmap;
+  globalThis.createImageBitmap = (async () => bitmap) as typeof createImageBitmap;
+  try {
+    const images = rasterImages([missing, healthy], { scale: 1 / 8, dpr: 1 }, 1, async (hash) => {
+      if (hash === missing.hash) throw new Error('ghost asset missing');
+      return new Blob();
+    });
+    const shown: (CanvasImageSource | undefined)[] = [];
+    await expect(images.load({ onImageReady: () => shown.push(images.viewport.raster?.(healthy)) }))
+      .rejects.toThrow('ghost asset missing');
+    expect(shown).toEqual([bitmap]);
+    expect(images.viewport.raster?.(missing)).toBeUndefined();
+  } finally {
+    globalThis.createImageBitmap = original;
+  }
 });

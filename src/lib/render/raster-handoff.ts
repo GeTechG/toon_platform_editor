@@ -20,6 +20,7 @@ export interface DisplayHandoffSyncInput {
   readonly frame: number;
   readonly liveCel: RasterCel | undefined;
   readonly imagesReady: boolean;
+  readonly imagesFailed?: boolean;
   readonly viewport: Viewport;
   readonly retainViewport?: () => RetainedViewport;
   readonly activePendingOps: readonly PendingRasterOp[];
@@ -43,8 +44,8 @@ interface CommittedEntry {
  * Separates display readiness (`displayBase` + committed-but-not-yet-decoded
  * prefix) from commit authority (`queueRasterJob`).
  *
- * - While a newly committed `RasterCel` bitmap (or full visible scene +
- *   onion-skin) is still decoding in `rasterImages`, display continues showing
+ * - While a newly committed `RasterCel` bitmap (or the current frame's visible
+ *   layers) is still decoding in `rasterImages`, display continues showing
  *   the last ready `displayBase` with its ready `viewport`, plus the ordered
  *   prefix of committed-unloaded ops followed by still-queued ops.
  * - Once `imagesReady` turns true, `displayBase` atomically advances to the
@@ -155,7 +156,8 @@ export class RasterDisplayHandoff {
       };
     }
 
-    if (this.#decodeError) {
+    if (input.imagesFailed || this.#decodeError) {
+      this.#clearCommitted();
       return {
         displayBase: this.#displayBase,
         viewport: this.#readyViewport ?? input.viewport,

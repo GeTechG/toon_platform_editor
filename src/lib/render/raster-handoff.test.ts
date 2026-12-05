@@ -43,6 +43,17 @@ function makeDabOp(id: number, op: 'normal' | 'erase'): PendingRasterOp {
 }
 
 describe('RasterDisplayHandoff (displayBase separated from commit authority)', () => {
+  it('keeps failed-key fallback available across exposures that share the missing drawing', () => {
+    const layer = createDocument().layers[0];
+    const liveCel: RasterCel = { hash: 'a'.repeat(64), x: 0, y: 0, width: 10, height: 10 };
+    const viewport: Viewport = { scale: 1 / 8, dpr: 1 };
+    const handoff = new RasterDisplayHandoff();
+    const request = { layer, liveCel, viewport, activePendingOps: [], imagesReady: false, imagesFailed: true };
+    expect(handoff.sync({ ...request, frame: 0 }).fallback).toBe(true);
+    expect(handoff.sync({ ...request, frame: 1 }).fallback).toBe(true);
+    expect(handoff.sync({ ...request, frame: 2, imagesFailed: false }).fallback).toBe(false);
+  });
+
   it('holds displayBase C0 and committed-unloaded prefix across paint -> erase -> paint until new bitmap is ready', () => {
     const doc = createDocument();
     doc.layers[0].kind = 'raster';

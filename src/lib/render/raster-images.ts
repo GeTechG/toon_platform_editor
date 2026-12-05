@@ -83,7 +83,7 @@ const compressed = new RasterCache<Blob>(COMPRESSED_BUDGET);
 const decoded = new RasterCache<ImageBitmap>(DECODED_BUDGET, (image) => image.close());
 
 type RasterRequest = { key: string; cel: RasterCel; width: number; height: number; read?: (hash: string) => Promise<Blob> };
-type LoadOptions = { priority?: number; signal?: AbortSignal };
+type LoadOptions = { priority?: number; signal?: AbortSignal; onImageReady?: () => void };
 type DecodeJob = {
   request: RasterRequest;
   consumers: LoadOptions[];
@@ -92,7 +92,7 @@ type DecodeJob = {
   reject: (reason: unknown) => void;
 };
 const jobs = new Map<string, DecodeJob>();
-const runningDecodes = new Map<DecodeJob, { bytes: number; foreground: boolean }>();
+const runningDecodes = new Map<DecodeJob, number>();
 let decodeScheduled = false;
 
 async function rasterBlob(hash: string): Promise<Blob> {
@@ -188,12 +188,11 @@ function drainDecodes(): void {
     const next = nextDecode();
     if (!next) return;
     const bytes = decodeBytes(next.job.request);
-    const foreground = next.priority >= 2;
     const current = runningDecodes.values().next().value;
     // A running decode keeps its reservation until it actually returns,
     // including when its frame has been abandoned.
-    if (current && (!foreground || !current.foreground || bytes + current.bytes > DECODED_BUDGET)) return;
-    runningDecodes.set(next.job, { bytes, foreground });
+    if (current !== undefined && (next.priority < 2 || bytes + current > DECODED_BUDGET)) return;
+    runningDecodes.set(next.job, bytes);
     void runDecode(next.job);
   }
 }
@@ -240,25 +239,17 @@ export function visibleRasterCells(doc: ToonDocument, frame: number, layers?: re
   return result;
 }
 
-export function rasterPrefetchFits(current: ReadonlyMap<string, number>, next: ReadonlyMap<string, number>): boolean {
-  let bytes = 0;
-  for (const count of current.values()) bytes += count;
-  for (const [key, count] of next) {
-    if (!current.has(key)) bytes += count;
-  }
-  return bytes <= DECODED_BUDGET;
-}
-
 export function rasterImages(
   cells: readonly RasterCel[],
   viewport: Viewport,
   sampleScale = displayScale(viewport),
   read?: (hash: string) => Promise<Blob>,
+  maxBytes = DECODED_BUDGET,
 ): {
   viewport: Viewport;
   key: string;
   ready: boolean;
-  bitmapBytes: ReadonlyMap<string, number>;
+  bitmapBytes: number;
   load: (options?: LoadOptions) => Promise<void>;
   /**
    * Snapshots and pins the currently decoded bitmaps for this visible set so
@@ -271,7 +262,7 @@ export function rasterImages(
       viewport,
       key: '',
       ready: true,
-      bitmapBytes: new Map(),
+      bitmapBytes: 0,
       load: () => Promise.resolve(),
       retain: () => ({ viewport, release: () => {} }),
     };
@@ -279,18 +270,18 @@ export function rasterImages(
   const unique = new Map(cells.map((cel) => [cel.hash, cel]));
   let pixels = 0;
   for (const cel of unique.values()) pixels += cel.width * cel.height;
-  const scale = Math.min(sampleScale, Math.sqrt(DECODED_BUDGET / (pixels * 4)));
+  const scale = Math.min(sampleScale, Math.sqrt(maxBytes / (pixels * 4)));
   const requests = new Map<string, RasterRequest>();
+  let bitmapBytes = 0;
   for (const cel of unique.values()) {
     const { width, height } = imageSize(cel, scale);
     requests.set(cel.hash, { key: `${cel.hash}:${width}x${height}`, cel, width, height, read });
+    bitmapBytes += width * height * 4;
   }
   const pending = [...requests.values()].filter(({ key }) => !decoded.get(key));
   return {
     key: [...requests.values()].map(({ key }) => key).join(','),
-    get bitmapBytes() {
-      return new Map([...requests.values()].map(({ key, width, height }) => [key, width * height * 4]));
-    },
+    bitmapBytes,
     viewport: {
       ...viewport,
       raster: (cel) => {
@@ -300,7 +291,19 @@ export function rasterImages(
     },
     ready: pending.length === 0,
     load: async (options = {}) => {
-      await Promise.all(pending.map((request) => load(request, options)));
+      const { onImageReady, ...interest } = options;
+      if (!onImageReady) {
+        await Promise.all(pending.map((request) => load(request, interest)));
+        return;
+      }
+      // Keep this request cancellable until all of its images settle. A missing
+      // onion drawing can fail independently while its siblings become visible.
+      const results = await Promise.allSettled(pending.map(async (request) => {
+        await load(request, interest);
+        if (!interest.signal?.aborted && decoded.get(request.key)) onImageReady();
+      }));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
     },
     retain: () => {
       const snapshot = new Map<string, ImageBitmap>();

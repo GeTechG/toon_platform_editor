@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'bun:test';
-import { PlaybackFrames, playbackKeeps } from './playback-frames';
+import { mixedPlaybackRaster, PlaybackFrames, playbackKeeps } from './playback-frames';
+
+it('fits eight reduced mixed playback frames into the low-memory still budget', () => {
+  const raster = mixedPlaybackRaster({ width: 1920, height: 1920, level: 1 }, 1, 8, 8 << 20);
+  expect(raster).toEqual({ width: 480, height: 480, level: 0.25 });
+  expect(mixedPlaybackRaster({ width: 320, height: 180, level: 1 }, 2, 8, 8 << 20))
+    .toEqual({ width: 320, height: 180, level: 1 });
+});
 
 describe('frames of a playback', () => {
   const doc = {};

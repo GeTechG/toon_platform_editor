@@ -145,6 +145,8 @@ export interface Canvas2DDabRenderOptions {
   readonly scale?: number;
   /** Keep fractional blur pixels for the following live range on this context. */
   readonly retainBlurWork?: boolean;
+  /** Carry the pressure wash average between consecutive live ranges on this context. */
+  readonly retainWashOpacity?: boolean;
 }
 
 export function parseHexColor(color: string): readonly [number, number, number] {
@@ -1033,7 +1035,7 @@ function stampDabsIntoRgba(
   mode: 'build-up' | 'wash-accumulate' | 'wash-alpha-darken',
   erase: boolean,
   transform?: StampDabTransform,
-): void {
+): number {
   const fgR = fgRgb[0] / 255;
   const fgG = fgRgb[1] / 255;
   const fgB = fgRgb[2] / 255;
@@ -1273,6 +1275,7 @@ function stampDabsIntoRgba(
       }
     }
   }
+  return avgOpacity;
 }
 
 function renderMaskedStrokePass(
@@ -2469,6 +2472,8 @@ export function renderBlurDabsToCanvas2D(
 
 type DabMaskMode = NonNullable<Canvas2DDabRenderOptions['maskMode']>;
 
+const liveWashOpacity = new WeakMap<DabCanvasTarget, { count: number; average: number }>();
+
 function canvasDabPixelFlags(preset: RasterBrushPresetBodyV1, maskMode: DabMaskMode, hasTexture: boolean, hasMasking: boolean) {
   const needsPixelDynWash = (maskMode === 'wash-scratch' || maskMode === 'stroke-scratch') && hasDynamicWashOpacity(preset);
   const needsPixelMaxWash = maskMode === 'wash-scratch' && preset.paint.washAccumulation === 'max';
@@ -2601,14 +2606,18 @@ export function renderDabsToCanvas2D(
     const y1 = Math.min(maxH, Math.ceil(dirty.y + dirty.height));
     const rw = x1 - x0;
     const rh = y1 - y0;
-    if (rw <= 0 || rh <= 0) return;
-
     let initialAvgOpacity = -1;
+    const keepOpacity = options.retainWashOpacity && needsPixelDynWash && maskMode === 'wash-scratch';
     if (needsPixelDynWash) {
-      for (let k = 0; k < effFromIndex; k++) {
-        const opK = clamp01(dabs[k * DAB_STRIDE + DAB_OPACITY]);
-        initialAvgOpacity = initialAvgOpacity < 0 ? opK : initialAvgOpacity + 0.5 * (opK - initialAvgOpacity);
+      const previous = keepOpacity && effFromIndex > 0 ? liveWashOpacity.get(ctx) : undefined;
+      initialAvgOpacity = previous?.count === effFromIndex
+        ? previous.average : advanceAvgOpacity(dabs, 0, effFromIndex, -1, 1);
+    }
+    if (rw <= 0 || rh <= 0) {
+      if (keepOpacity) {
+        liveWashOpacity.set(ctx, { count: toIndex, average: advanceAvgOpacity(dabs, effFromIndex, toIndex, initialAvgOpacity, 1) });
       }
+      return;
     }
 
     const img = ctx.getImageData(x0, y0, rw, rh);
@@ -2676,7 +2685,7 @@ export function renderDabsToCanvas2D(
         ? (needsPixelDynWash ? 'wash-alpha-darken' : 'wash-accumulate')
         : 'build-up';
 
-    stampDabsIntoRgba(
+    const average = stampDabsIntoRgba(
       img.data,
       rw,
       rh,
@@ -2701,6 +2710,7 @@ export function renderDabsToCanvas2D(
       }
     }
     ctx.putImageData(img, x0, y0);
+    if (keepOpacity) liveWashOpacity.set(ctx, { count: toIndex, average });
   }
 
   if (!hasPrimaryDelta) return;

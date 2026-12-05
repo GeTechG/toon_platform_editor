@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import decodeWebp from '@jsquash/webp/decode';
+import encodeWebp from '@jsquash/webp/encode';
 import { FIXED_POINT_SCALE } from '../format/constants';
 import { BUILTIN_DAB_PRESETS } from '../raster-brushes/builtins';
 import { encodeLosslessWebp } from '../raster-brushes/import/webp-codec';
@@ -36,6 +37,28 @@ function fakeImageData(w: number, h: number): ImageData {
     colorSpace: 'srgb',
   } as unknown as ImageData;
 }
+
+it('preserves the original RGBA samples through a lossless dab commit', async () => {
+  const width = 64, height = 32;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([39, 71, 110, 137], i);
+  const hiddenPixel = (16 * width + 51) * 4;
+  pixels.set([231, 17, 181, 0], hiddenPixel);
+  const source = new Blob([await encodeWebp({ width, height, data: pixels } as ImageData, { lossless: 1, exact: 1 })]);
+  const cel = { x: 0, y: 0, width, height, hash: 'a'.repeat(64) };
+  const preset = BUILTIN_DAB_PRESETS.find((brush) => brush.id === 'dab-soft-round')!;
+  const dabs = new Float32Array(DAB_STRIDE);
+  dabs[DAB_X] = dabs[DAB_Y] = 10;
+  dabs[DAB_SIZE] = 8;
+  dabs[DAB_OPACITY] = dabs[DAB_FLOW] = dabs[DAB_HARDNESS] = 1;
+  const result = await paintRasterDabs(
+    { width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE }, cel,
+    { preset, dabs, count: 1, color: '#d000ee' }, 2, async () => source,
+  );
+  if (!result.changed || !result.blob) throw new Error('Expected a changed cel');
+  const decoded = await decodeWebp(await result.blob.arrayBuffer());
+  expect([...decoded.data.subarray(hiddenPixel, hiddenPixel + 8)]).toEqual([231, 17, 181, 0, 39, 71, 110, 137]);
+});
 
 it('keeps an off-stroke translucent pixel byte-for-byte when saving a blur stroke', async () => {
   const width = 48;

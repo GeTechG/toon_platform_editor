@@ -15,6 +15,21 @@ interface Sheet {
   readonly height: number;
 }
 
+/** Use integer subdivisions of the editing bitmap so a zoom near a threshold reuses its peers. */
+export function mixedPlaybackRaster(
+  sheet: Sheet & { level: number }, displayScale: number, total: number, bytes: number,
+): { width: number; height: number; level: number } {
+  const frames = Math.max(1, Math.min(8, total));
+  const memoryScale = Math.sqrt(bytes / (frames * sheet.width * sheet.height * 4));
+  const scale = Math.max(1 / 16, Math.min(1, displayScale / sheet.level, memoryScale));
+  const step = 2 ** Math.ceil(Math.log2(1 / scale));
+  return {
+    width: Math.max(1, Math.round(sheet.width / step)),
+    height: Math.max(1, Math.round(sheet.height / step)),
+    level: sheet.level / step,
+  };
+}
+
 /**
  * What a played frame is kept as: a bitmap, laid with one `drawImage`, where
  * the browser makes them; pixels in Safari and on an iPhone (every browser

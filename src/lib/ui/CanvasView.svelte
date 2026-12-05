@@ -6,18 +6,19 @@
   import { PENCIL } from '../plugins';
   import type { EditorState, Tool } from './editor-state.svelte';
   import { BACKGROUND_COLOR, CANVAS_LOGICAL_WIDTH, FIXED_POINT_SCALE, ONION_BLEND_ALPHA } from '../format/constants';
-  import type { Cell, Frame, Layer, RasterCel } from '../format/types';
+  import type { Cell, Frame, Layer, RasterCel, ToonDocument } from '../format/types';
   import { hasRasterLayers } from '../format/studio-document';
   import { resolveCell } from '../model/cells';
   import { nextStill, stillStart } from '../model/stills';
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
-  import { rasterImages, rasterPrefetchFits, visibleRasterCells } from '../render/raster-images';
+  import { rasterImages, visibleRasterCells } from '../render/raster-images';
   import { readRasterFillBuffers } from '../render/raster-paint';
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
   import { canPreviewBlur } from '../raster-brushes/blur-readback';
   import { docSampleToDabSample, StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
+  import { rasterMemoryBudgets } from '../raster-brushes/memory-tier';
   import { createPinnedRasterStroke, type PinnedRasterStroke } from '../raster-brushes/pinning';
   import type { DabTipPixels } from '../raster-brushes/renderer';
   import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
@@ -46,7 +47,7 @@
   } from '../render/webgl/probe';
   import { WebGL2SheetComposer } from '../render/webgl/composer';
   import { studioVramBudget } from '../render/webgl/vram-budget';
-  import { PlaybackFrames, playbackKeeps } from './playback-frames';
+  import { mixedPlaybackRaster, PlaybackFrames, playbackKeeps } from './playback-frames';
   import { playbackWindow } from '../render/playback-window';
   import { CellWarmer } from '../render/cell-warm';
   import { cellCrew } from '../render/cell-crew';
@@ -329,7 +330,8 @@
   // pipette, a hint or a zoom end on a canvas that is gone.
   onDestroy(() => {
     cancelRasterLoad?.abort();
-    resetRasterPrefetch();
+    cancelOnionLoad?.abort();
+    resetMixedPlayback();
     cancelHold();
     clearTimeout(hintTimer);
     clearTimeout(wheelZoomTimer);
@@ -565,9 +567,12 @@
     sheet.height,
   );
   /** The frames of the playback under way, composed once each (playback-frames.ts). */
+  const mixedStillBytes = rasterMemoryBudgets().decodedRasterBytes / 2;
   const played = new PlaybackFrames<ImageData | ImageBitmap>((pixels) => {
     if ('close' in pixels) pixels.close();
-  }, playWindow);
+  }, (sheet) => mixedPlayback
+    ? Math.floor(mixedStillBytes / (sheet.width * sheet.height * 4))
+    : playWindow(sheet));
   /** What a played frame is kept as, by the browser (playback-frames.ts). */
   const keepAs = playbackKeeps(navigator.userAgent, typeof createImageBitmap === 'function');
   /**
@@ -580,10 +585,13 @@
       get: (doc, width, height, key) => played.get(doc, { width, height }, key),
       keep: (doc, width, height, key, total, sheetCanvas, sheetCtx) => {
         const gen = backendGeneration;
+        const mixedWork = mixedPlayback;
+        const mixedJob = mixedWork?.pending;
         const size = { width, height };
         if (keepAs === 'bitmap') {
-          createImageBitmap(sheetCanvas).then((bitmap) => {
-            if (gen === backendGeneration && editor.playing && editor.doc === doc) {
+          return createImageBitmap(sheetCanvas).then((bitmap) => {
+            if (!destroyed && gen === backendGeneration && editor.playing && editor.doc === doc
+                && mixedPlayback === mixedWork && mixedPlayback?.pending === mixedJob) {
               played.keep(doc, size, key, bitmap, total);
             } else {
               bitmap.close();
@@ -962,16 +970,102 @@
 
   const rasterDecodeGate = new RasterDecodeGate();
   let cancelRasterLoad: AbortController | undefined;
-  let rasterPrefetchPlan = '';
-  let rasterPrefetch: { key: string; controller: AbortController } | undefined;
-  function resetRasterPrefetch(): void {
-    rasterPrefetch?.controller.abort();
-    rasterPrefetch = undefined;
-    rasterPrefetchPlan = '';
+  const onionDecodeGate = new RasterDecodeGate();
+  let cancelOnionLoad: AbortController | undefined;
+  let mixedPlayback: {
+    doc: ToonDocument;
+    raster: SheetRaster;
+    failed: Set<number>;
+    failedImages: Set<string>;
+    pending?: { key: number; speculative: boolean; controller: AbortController };
+    unavailable: boolean;
+  } | undefined;
+  function resetMixedPlayback(): void {
+    mixedPlayback?.pending?.controller.abort();
+    mixedPlayback = undefined;
   }
-  $effect(() => {
-    if (!editor.playing) resetRasterPrefetch();
-  });
+
+  function drawMixedPlayback(frame: number, raster: SheetRaster, present: StagePresentParams): boolean {
+    const doc = editor.doc;
+    if (!mixedPlayback || mixedPlayback.doc !== doc || mixedPlayback.raster.level !== raster.level) {
+      resetMixedPlayback();
+      cancelRasterLoad?.abort();
+      cancelOnionLoad?.abort();
+      rasterDecodeGate.abortPending();
+      onionDecodeGate.reset();
+      rasterHandoff.reset();
+      rasterHandoffBase = null;
+      warmer.stop();
+      mixedPlayback = { doc, raster, failed: new Set(), failedImages: new Set(), unavailable: false };
+    }
+    const work = mixedPlayback;
+    if (work.unavailable) return false;
+    const total = frameCount(doc);
+    const key = { doc, key: stillStart(doc, frame), total };
+    if (work.failed.has(key.key)) return false;
+    const shown = composer.presentPlaybackStill(raster.width, raster.height, key, present);
+    if (work.pending) {
+      if (shown || !work.pending.speculative || work.pending.key === key.key) return true;
+      work.pending.controller.abort();
+      work.pending = undefined;
+    }
+
+    const wanted = shown ? nextStill(doc, frame) : key.key;
+    const target = { doc, key: wanted, total };
+    if (work.failed.has(wanted) || composer.hasPlaybackStill(raster.width, raster.height, target)) return shown;
+    const activeLayer = editor.activeLayer;
+    const camera = { ...editor.view };
+    const preparedStage = stage;
+    const deviceDpr = window.devicePixelRatio;
+    const images = rasterImages(visibleRasterCells(doc, wanted), { scale: raster.level / FIXED_POINT_SCALE, dpr: 1 },
+      raster.level, undefined, mixedStillBytes);
+    if (work.failedImages.has(images.key)) {
+      work.failed.add(wanted);
+      return shown;
+    }
+    const pending = { key: wanted, speculative: shown, controller: new AbortController() };
+    const signal = pending.controller.signal;
+    const current = () => !signal.aborted && !destroyed && editor.playing && !editor.showOnionSkin && editor.doc === doc;
+    work.pending = pending;
+    void (async () => {
+      try {
+        await images.load({ signal, priority: shown ? 1 : 2 }).catch((error) => {
+          if (current()) work.failedImages.add(images.key);
+          throw error;
+        });
+        if (!current()) return;
+        if (visibleRasterCells(doc, wanted).some((cel) => !images.viewport.raster?.(cel))) {
+          work.unavailable = true;
+          return;
+        }
+        const kept = await composer.preparePlaybackStill(raster.width, raster.height, {
+          doc, frame: wanted, activeLayer, viewport: images.viewport, tools: doc.tools, paper: BACKGROUND_COLOR,
+        }, target);
+        if (!current()) return;
+        if (!kept || !composer.hasPlaybackStill(raster.width, raster.height, target)) {
+          work.unavailable = true;
+          return;
+        }
+        const view = editor.view;
+        if (stillStart(doc, editor.displayedFrame) === wanted && stage === preparedStage && window.devicePixelRatio === deviceDpr
+            && view.panX === camera.panX && view.panY === camera.panY && view.zoom === camera.zoom && view.angle === camera.angle) {
+          composer.presentPlaybackStill(raster.width, raster.height, target, present);
+        }
+      } catch (err) {
+        if (!current()) return;
+        work.failed.add(wanted);
+        console.warn('raster frame unavailable:', err);
+        editor.canvasHint = { text: t('canvas.raster_unavailable') };
+      } finally {
+        const redraw = current();
+        // A rejected image may leave other requests from this exposure in flight.
+        pending.controller.abort();
+        if (work.pending === pending) work.pending = undefined;
+        if (redraw) scheduleDraw();
+      }
+    })();
+    return true;
+  }
   const rasterHandoff = new RasterDisplayHandoff();
   let rasterHandoffBase: { layer: number; frame: number; cel: RasterCel | undefined } | null = null;
   let activeDabSession: {
@@ -1022,7 +1116,9 @@
       }
       rasterHandoff.reset();
       rasterDecodeGate.reset();
-      resetRasterPrefetch();
+      cancelOnionLoad?.abort();
+      onionDecodeGate.reset();
+      resetMixedPlayback();
       rasterHandoffBase = null;
     };
   });
@@ -1085,13 +1181,45 @@
       ? { frames: editor.onionSkinLayers, layers: editor.onionHistoryLayerIndices }
       : undefined;
     const mixed = hasRasterLayers(editor.doc);
+    const present: StagePresentParams = {
+      stageWidth: pxWidth,
+      stageHeight: pxHeight,
+      sheetX: sheet.x,
+      sheetY: sheet.y,
+      sheetW: sheet.w,
+      sheetH: sheet.h,
+      angle: editor.view.angle,
+      stretch,
+      paper: BACKGROUND_COLOR,
+      gridStep: toolSpec(editor.brushTool)?.stroke?.grid && !editor.playing ? cursorDiameter * dpr : 0,
+    };
+    if (mixed && editor.playing && !ghosts) {
+      const preview = mixedPlaybackRaster(raster, perPixel, frameCount(editor.doc), mixedStillBytes);
+      if (drawMixedPlayback(frame, preview, { ...present, stretch: perPixel / preview.level })) {
+        webglVisible = false;
+        if (editor.settings.hardwareRender && editor.renderBackend.reason !== 'raster-layers') {
+          editor.renderBackend = { active: 'canvas2d', reason: 'raster-layers', isSoftwareBrowser: false };
+        }
+        return;
+      }
+    } else if (mixedPlayback) {
+      resetMixedPlayback();
+      composer.clearPlayback();
+    }
     const sampleScale = editor.playing ? Math.min(raster.level, perPixel) : raster.level;
-    const images = rasterImages(mixed
-      ? [
-        ...visibleRasterCells(editor.doc, frame),
-        ...(ghosts?.frames.flatMap((ghost) => visibleRasterCells(editor.doc, ghost.index, ghosts.layers)) ?? []),
-      ]
-      : [], viewport, sampleScale);
+    const visible = mixed ? visibleRasterCells(editor.doc, frame) : [];
+    const visibleHashes = new Set(visible.map((cel) => cel.hash));
+    const ghostCells = mixed && ghosts ? ghosts.frames.flatMap((ghost) =>
+      visibleRasterCells(editor.doc, ghost.index, ghosts.layers).filter((cel) => !visibleHashes.has(cel.hash))) : [];
+    const decodedBytes = mixedStillBytes * 2;
+    const reserveGhost = ghostCells.length ? decodedBytes / 16 : 0;
+    const images = rasterImages(visible, viewport, sampleScale, undefined, decodedBytes - reserveGhost);
+    const ghostBytes = Math.min(decodedBytes / 4, decodedBytes - images.bitmapBytes);
+    const ghostImages = rasterImages(ghostCells, viewport, sampleScale / 2, undefined, ghostBytes);
+    if (onionDecodeGate.pendingKey && onionDecodeGate.pendingKey !== ghostImages.key) {
+      cancelOnionLoad?.abort();
+      onionDecodeGate.abortPending();
+    }
     if (rasterDecodeGate.pendingKey && rasterDecodeGate.pendingKey !== images.key) {
       cancelRasterLoad?.abort();
       rasterDecodeGate.abortPending();
@@ -1108,7 +1236,6 @@
       }, (err) => {
         if (controller.signal.aborted || destroyed) return;
         rasterDecodeGate.markFailed(loadKey);
-        rasterHandoff.markDecodeError();
         console.warn('raster frame unavailable:', err);
         editor.canvasHint = { text: t('canvas.raster_unavailable') };
         redrawLoadedRaster();
@@ -1123,32 +1250,26 @@
       frame,
       liveCel: activeLiveCel,
       imagesReady: images.ready,
+      imagesFailed: !images.ready && rasterDecodeGate.failedKey === images.key,
       viewport: images.viewport,
       retainViewport: images.retain,
       activePendingOps: editor.playing ? [] : editor.pendingRasterOps,
     });
-    if (mixed && editor.playing && images.ready && !ghosts) {
-      const plan = `${nodeId(editor.doc)}:${drawFrame}:${images.key}:${sampleScale}`;
-      if (plan !== rasterPrefetchPlan) {
-        rasterPrefetchPlan = plan;
-        const nextFrame = nextStill(editor.doc, frame);
-        const next = rasterImages(visibleRasterCells(editor.doc, nextFrame), viewport, sampleScale);
-        const fits = !next.ready && rasterPrefetchFits(images.bitmapBytes, next.bitmapBytes);
-        if (next.key !== rasterPrefetch?.key || !fits) {
-          rasterPrefetch?.controller.abort();
-          rasterPrefetch = undefined;
-          if (fits) {
-            const controller = new AbortController();
-            rasterPrefetch = { key: next.key, controller };
-            void next.load({ signal: controller.signal }).catch(() => {});
-          }
-        }
-      }
-    } else {
-      resetRasterPrefetch();
-    }
     if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0) return;
     const drawViewport = images.ready ? images.viewport : handoff.viewport;
+    if (images.ready && onionDecodeGate.shouldLoad(ghostImages.key, ghostImages.ready)) {
+      const controller = new AbortController();
+      cancelOnionLoad = controller;
+      const key = ghostImages.key;
+      onionDecodeGate.beginLoad(key);
+      void ghostImages.load({ signal: controller.signal, priority: 0, onImageReady: scheduleDraw }).then(() => {
+        if (controller.signal.aborted || destroyed) return;
+        onionDecodeGate.markSucceeded(key);
+      }, () => {
+        if (controller.signal.aborted || destroyed) return;
+        onionDecodeGate.markFailed(key);
+      });
+    }
     rasterHandoffBase = !images.ready && activeRow?.kind === 'raster'
       ? { layer: editor.activeLayer, frame, cel: handoff.displayBase.kind === 'cel' ? handoff.displayBase.cel : undefined }
       : null;
@@ -1165,24 +1286,13 @@
       viewport: drawViewport,
       tools: previewTools,
       cellAt: stackCell,
-      ghosts,
+      ghosts: ghosts && { ...ghosts, raster: (cel) => drawViewport.raster?.(cel)
+        ?? ghostImages.viewport.raster?.(cel) },
       pendingOps: pendingLayerOps,
       live,
       alpha: editor.playing ? 1 : editor.onionBlends ? ONION_BLEND_ALPHA : editor.ux.activeFrameAlpha,
       blend: editor.onionBlends,
       paper: BACKGROUND_COLOR,
-    };
-    const present: StagePresentParams = {
-      stageWidth: pxWidth,
-      stageHeight: pxHeight,
-      sheetX: sheet.x,
-      sheetY: sheet.y,
-      sheetW: sheet.w,
-      sheetH: sheet.h,
-      angle: editor.view.angle,
-      stretch,
-      paper: BACKGROUND_COLOR,
-      gridStep: toolSpec(editor.brushTool)?.stroke?.grid && !editor.playing ? cursorDiameter * dpr : 0,
     };
     const playArg = still && !mixed ? { doc: editor.doc, key: playKey, total: frameCount(editor.doc) } : undefined;
 
@@ -1836,7 +1946,9 @@
   // The frames kept for a playback go when it stops.
   $effect(() => {
     if (!editor.playing) {
-      played.release();
+      resetMixedPlayback();
+      composer.clearPlayback();
+      composer.invalidate();
       glComposer?.clearPlayback();
     }
   });
