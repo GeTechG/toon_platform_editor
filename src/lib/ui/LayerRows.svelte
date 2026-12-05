@@ -161,7 +161,7 @@
   function onRowDown(e: PointerEvent, layerIndex: number): void {
     cancelRowHold();
     // A mouse has the double click; the row's own keys are presses of their own.
-    if (e.pointerType === 'mouse' || !e.isPrimary || (e.target as HTMLElement).closest('button:not(.name), .handle, .pop-plate')) {
+    if (e.pointerType === 'mouse' || e.button !== 0 || !e.isPrimary || (e.target as HTMLElement).closest('button:not(.name), .handle, .pop-plate')) {
       return;
     }
     rowHold = window.setTimeout(() => {
@@ -306,6 +306,15 @@
     // A refused delete leaves the row, and the bin under the keyboard, where they were.
     if (editor.doc.layers.length < count) {
       focusName(editor.activeLayer);
+    }
+  }
+
+  async function mergeDown(button: HTMLButtonElement, layerIndex: number): Promise<void> {
+    if (await editor.mergeLayerDown(layerIndex)) {
+      announcement = t('layer.merged', { name: editor.layerLabel(editor.activeLayer) });
+      if (document.activeElement === button || document.activeElement === document.body) {
+        await focusName(editor.activeLayer);
+      }
     }
   }
 
@@ -655,6 +664,7 @@
   onkeydown={onGridKey}
 >
     {#each rows as layerIndex (editor.doc.layers[layerIndex])}
+      {@const settings = { current: undefined as ReturnType<typeof PopKey> | undefined }}
       <!-- A click anywhere on the row picks the layer, as the reference does;
            the keyboard's way to the same thing is the arrows. -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -669,6 +679,12 @@
         role="row"
         data-layer={layerIndex}
         onclick={() => editor.selectLayer(layerIndex)}
+        oncontextmenu={(e) => {
+          if (e.defaultPrevented || e.button !== 2 || drag || ('pointerType' in e && e.pointerType === 'touch')
+            || (e.target as Element).closest('.pop-plate, .rename')) return;
+          e.preventDefault();
+          settings.current?.focusAndOpen();
+        }}
         ondblclick={(e) => startRename(e, layerIndex)}
         onpointerdown={(e) => onRowDown(e, layerIndex)}
         onpointerup={(e) => onRowUp(e, layerIndex)}
@@ -743,6 +759,7 @@
 
         <span class="cell set" role="gridcell">
         <PopKey
+          bind:this={() => settings.current, (component) => (settings.current = component)}
           label={settingsLabel(layerIndex)}
           title={t('layer.settings_title')}
           attrs={{ 'data-col': String(SETTINGS_COL), tabindex: stop(layerIndex, SETTINGS_COL) }}
@@ -787,6 +804,22 @@
               />
               <span>{t('layer.lock')}</span>
             </label>
+            {#if layerIndex > 0}
+              {@const refusal = editor.layerMergeRefusal(layerIndex)}
+              <button
+                type="button"
+                class="key merge-layer"
+                aria-disabled={!!refusal || editor.playing || editor.layerMergePending}
+                aria-describedby={refusal ? `layer-merge-reason-${layerIndex}` : undefined}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void mergeDown(e.currentTarget, layerIndex);
+                }}
+              >{t(editor.layerMergePending ? 'layer.merging' : 'layer.merge_down')}</button>
+              {#if refusal}
+                <p class="merge-reason" id="layer-merge-reason-{layerIndex}">{t(`layer.merge_${refusal}`)}</p>
+              {/if}
+            {/if}
           </div>
         </PopKey>
         </span>
@@ -1168,6 +1201,27 @@
     align-items: center;
     gap: 0.5rem;
     cursor: pointer;
+  }
+  .merge-layer,
+  .merge-reason {
+    grid-column: 1 / -1;
+  }
+  .layer-box .key.merge-layer {
+    height: auto;
+    min-height: var(--key-h, 2.75rem);
+    padding: 0.35rem 0.5rem;
+    background: var(--sub);
+    font-size: 0.875rem;
+  }
+  @media (hover: hover) {
+    .layer-box .key.merge-layer:hover:not([aria-disabled='true']) {
+      background: color-mix(in oklab, var(--sub), var(--text) 8%);
+    }
+  }
+  .merge-reason {
+    margin: -4px 0 0;
+    color: var(--ink-2);
+    font-size: 0.8125rem;
   }
   .kill {
     display: grid;

@@ -13,8 +13,10 @@ import {
   type RasterPiece, type RasterSelection,
 } from '../render/raster-selection';
 import { rasterReferenceStackKey } from '../render/raster-handoff';
+import { rasterizeLayerMerge } from '../render/raster-layer-merge';
 import type { BlendMode, Cell, Frame, Layer, RasterCel, Stroke, ToonDocument } from '../format/types';
 import { cellHasInk, keyOf, resolveCell } from '../model/cells';
+import { mergeLayerDown, planLayerMerge } from '../model/layer-merge';
 import {
   isRasterStrokeTool,
   paintRasterPixels,
@@ -554,6 +556,7 @@ export class EditorState {
   /** Layer the next stroke goes into; UI state, not part of the document. */
   activeLayer = $state(0);
   playing = $state(false);
+  layerMergePending = $state(false);
   /** Frame shown while playback is running. */
   playbackFrame = $state(0);
   /**
@@ -2346,6 +2349,66 @@ export class EditorState {
       this.pushStructure(before);
       this.syncToolForLayerKind(wasRaster);
     }, t('ask.delete'));
+  }
+
+  layerMergeRefusal(upperIndex: number): 'hidden' | 'locked' | 'blend' | null {
+    const lowerIndex = upperIndex - 1;
+    return editRefusal(this.doc, this.layerLocks, [lowerIndex, upperIndex])
+      ?? (this.doc.layers[lowerIndex]?.blend || this.doc.layers[upperIndex]?.blend ? 'blend' : null);
+  }
+
+  async mergeLayerDown(upperIndex: number): Promise<boolean> {
+    const rows = this.doc.layers;
+    const upper = rows[upperIndex];
+    const lower = rows[upperIndex - 1];
+    const available = () => !this.playing && !this.gestureHeld && !this.layerMergeRefusal(upperIndex);
+    if (!upper || !lower || this.layerMergePending || !available() || !this.leaveTransform()) return false;
+    const opened = this.docOpens;
+    const revision = this.timelineRevision;
+    this.layerMergePending = true;
+    try {
+      if (this.rasterStrokePending) await this.settleRasterStrokes();
+      const doc = this.doc;
+      const current = () => this.doc === doc && this.docOpens === opened && this.timelineRevision === revision
+        && doc.layers[upperIndex] === upper && doc.layers[upperIndex - 1] === lower
+        && !this.transform && !this.rasterStrokePending && available();
+      if (!current()) return false;
+      const plan = planLayerMerge(doc, upperIndex);
+      if (plan.kind === 'vector') {
+        this.applyLayerMerge(upperIndex, plan.frames);
+        return true;
+      }
+      return await withRasterStorage(async (writeAssets) => {
+        if (!current()) return false;
+        const frames = await rasterizeLayerMerge(doc, upperIndex, plan.frames,
+          (hash, blob) => writeAssets(new Map([[hash, blob]])), current);
+        if (!frames || !current()) return false;
+        this.applyLayerMerge(upperIndex, frames, 'raster');
+        return true;
+      });
+    } catch (error) {
+      if (this.docOpens === opened) {
+        console.warn('layer merge failed:', error);
+        this.canvasHint = { text: t(error instanceof RasterMemoryLimitError
+          ? 'canvas.raster_memory_limit' : 'layer.merge_failed') };
+      }
+      return false;
+    } finally {
+      this.layerMergePending = false;
+    }
+  }
+
+  private applyLayerMerge(upperIndex: number, frames: Cell[], kind?: Layer['kind']): void {
+    const wasRaster = this.activeLayerIsRaster;
+    const before = this.takeStructure();
+    this.#write((doc) => mergeLayerDown(doc, upperIndex, frames, kind));
+    this.layerColors.splice(upperIndex, 1);
+    this.layerLocks.splice(upperIndex, 1);
+    this.activeLayer = upperIndex - 1;
+    this.collapseSelection();
+    before.redo = this.takeStructure();
+    this.pushStructure(before);
+    this.syncToolForLayerKind(wasRaster);
   }
 
   /**

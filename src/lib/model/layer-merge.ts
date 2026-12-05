@@ -1,0 +1,53 @@
+import { MAX_STROKES_PER_FRAME } from '../format/constants';
+import type { Cell, Frame, Layer, ToonDocument } from '../format/types';
+import { isEraserTool, sameFlatPaint } from '../render/dispatch';
+
+type FramePair = readonly [lower: Frame, upper: Frame];
+
+type LayerMergePlan =
+  | { kind: 'vector'; frames: Cell[] }
+  | { kind: 'raster'; frames: (FramePair | null)[] };
+
+/** Plan a merge of two visible, normal-blend layers at each change of drawing. */
+export function planLayerMerge(doc: ToonDocument, upperIndex: number): LayerMergePlan {
+  const lower = doc.layers[upperIndex - 1];
+  const upper = doc.layers[upperIndex];
+  let lowerFrame = lower.frames[0]!;
+  let upperFrame = upper.frames[0]!;
+  let needsRaster = Boolean(lower.kind || upper.kind || lower.opacity !== undefined || upper.opacity !== undefined);
+  const pairs = lower.frames.map((cell, frame): FramePair | null => {
+    const upperCell = upper.frames[frame];
+    if (cell === null && upperCell === null) return null;
+    lowerFrame = cell ?? lowerFrame;
+    upperFrame = upperCell ?? upperFrame;
+    if (!needsRaster && !canJoinStrokes(lowerFrame, upperFrame, doc.tools)) needsRaster = true;
+    return [lowerFrame, upperFrame];
+  });
+  if (needsRaster) return { kind: 'raster', frames: pairs };
+  return {
+    kind: 'vector',
+    frames: pairs.map((pair) => pair && { strokes: [...pair[0].strokes, ...pair[1].strokes] }),
+  };
+}
+
+function canJoinStrokes(lower: Frame, upper: Frame, tools: ToonDocument['tools']): boolean {
+  if (lower.strokes.length + upper.strokes.length > MAX_STROKES_PER_FRAME) return false;
+  const bottomStroke = lower.strokes.at(-1);
+  const topStroke = upper.strokes[0];
+  if (!bottomStroke || !topStroke) return true;
+  // An eraser must stay within its own layer. A translucent coat must also
+  // stay separate when the same paint touches both sides of the layer boundary.
+  return !sameFlatPaint(tools[bottomStroke.tool_id], tools[topStroke.tool_id])
+    && !upper.strokes.some((stroke) => isEraserTool(tools[stroke.tool_id]));
+}
+
+/** Install the prepared cells together, retaining the lower layer's name. */
+export function mergeLayerDown(doc: ToonDocument, upperIndex: number, frames: Cell[], kind?: Layer['kind']): void {
+  const { name } = doc.layers[upperIndex - 1];
+  doc.layers.splice(upperIndex - 1, 2, {
+    hidden: false,
+    frames,
+    ...(kind && { kind }),
+    ...(name !== undefined && { name }),
+  });
+}

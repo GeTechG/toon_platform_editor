@@ -60,6 +60,12 @@
     if (open) menuItems().at(last ? -1 : 0)?.focus();
   }
 
+  export function focusAndOpen(): void {
+    if (attrs['aria-disabled'] === true) return;
+    key?.focus({ preventScroll: true });
+    open = true;
+  }
+
   /**
    * Under its key, right edges flush, inside the window; over it where the
    * key sits nearer the bottom (the bar dragged to a bottom row).

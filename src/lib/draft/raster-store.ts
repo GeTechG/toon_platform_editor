@@ -21,10 +21,10 @@ const WORKSPACES = Symbol.for('toonop.raster.workspaces');
 const realm = globalThis as typeof globalThis & { [WORKSPACES]?: Map<string, () => Iterable<string>> };
 const workspaces = realm[WORKSPACES] ??= new Map();
 
-/** Keeps asset commits and the records that refer to them outside a sweep. */
-export async function withRasterStorage<T>(work: () => Promise<T>): Promise<T> {
+/** Keeps asset commits and their references outside a sweep, with a writer under the same lock. */
+export async function withRasterStorage<T>(work: (writeAssets: typeof writeRasterAssets) => Promise<T>): Promise<T> {
   const locks = globalThis.navigator?.locks;
-  return locks ? await locks.request(STORAGE_LOCK, { mode: 'shared' }, work) : work();
+  return locks ? await locks.request(STORAGE_LOCK, { mode: 'shared' }, () => work(writeRasterAssets)) : work(writeRasterAssets);
 }
 
 /** Publish this workspace's presence before it can acquire raster files. */
@@ -197,7 +197,7 @@ export async function assertRasterAssets(hashes: readonly string[]): Promise<voi
 /** Commit immutable image bytes before the draft can refer to them. Avoid IndexedDB Blob writes in WebKit. */
 export async function storeRasterAssets(assets: ReadonlyMap<string, Blob>): Promise<void> {
   if (!assets.size) return;
-  await withRasterStorage(() => writeRasterAssets(assets));
+  await withRasterStorage((writeAssets) => writeAssets(assets));
 }
 
 async function writeRasterAssets(assets: ReadonlyMap<string, Blob>): Promise<void> {

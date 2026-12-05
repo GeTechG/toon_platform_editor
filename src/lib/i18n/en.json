@@ -527,6 +527,13 @@
     "blend": "Blend mode",
     "lock": "Lock",
     "locked_mark": "locked",
+    "merge_down": "Merge down",
+    "merging": "Merging layers...",
+    "merged": "Layers merged into “{{name}}”",
+    "merge_hidden": "Show both layers to merge them.",
+    "merge_locked": "Unlock both layers to merge them.",
+    "merge_blend": "Set both layers to Normal blending to merge them.",
+    "merge_failed": "Couldn’t merge the layers. Try again.",
     "blend_name": {
       "normal": "Normal",
       "multiply": "Multiply",
