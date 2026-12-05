@@ -687,7 +687,7 @@
   <header class="sheet-head">
     <h2 id="brush-import-title">{t('brush.import_dialog_title')}</h2>
     <button
-      class="icon"
+      class="key icon"
       type="button"
       aria-label={t('brush.import_close')}
       onclick={() => dialogEl?.close()}
@@ -1142,10 +1142,6 @@
     margin-bottom: 0.5rem;
   }
   .import-controls .key {
-    min-height: var(--key-h);
-  }
-  .sheet-head .icon {
-    min-width: var(--key-h);
     min-height: var(--key-h);
   }
   .png-mode-bar {
