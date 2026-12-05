@@ -1,11 +1,33 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  acquireStudioWebGL2,
   classifyRenderCapabilities,
   MIN_WEBGL2_DIMENSION,
   runWebGL2SmokeTest,
   validateWebGL2Candidate,
   type ProbeSnapshot,
 } from './probe';
+
+it('reuses the software classification when strict WebGL2 is refused repeatedly', () => {
+  const documentBefore = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  let looseContexts = 0;
+  const canvas = { getContext: () => null } as unknown as HTMLCanvasElement;
+  try {
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+      createElement: () => ({ getContext: () => {
+        looseContexts++;
+        return { getExtension: () => null, getParameter: () => 'llvmpipe' };
+      } }),
+    } });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(acquireStudioWebGL2(canvas)).toMatchObject({ gl: null, capability: { reason: 'software-browser' } });
+    }
+    expect(looseContexts).toBe(1);
+  } finally {
+    if (documentBefore) Object.defineProperty(globalThis, 'document', documentBefore);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
 
 describe('WebGL2 eligibility and software-browser classification matrix', () => {
   it('enables WebGL2 and does not flag software browser when strict hardware WebGL2 succeeds', () => {

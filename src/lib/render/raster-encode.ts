@@ -30,7 +30,12 @@ function encoder(): Worker | null {
     return null;
   }
   try {
-    const created = new Worker(new URL('./raster-encode-worker.ts', import.meta.url), { type: 'module' });
+    // Bypass responses cached with the old worker CSP while keeping the
+    // original URL available to tabs that loaded the previous release.
+    const created = new Worker(
+      new URL('./raster-encode-worker.ts', import.meta.url).href + (import.meta.env.PROD ? '?wasm-csp=1' : ''),
+      { type: 'module' },
+    );
     created.onmessage = ({ data }: MessageEvent<Reply>) => {
       const request = requests.get(data.id);
       requests.delete(data.id);

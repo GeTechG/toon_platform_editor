@@ -6,7 +6,7 @@
  * we never call WEBGL_lose_context on a passing candidate.
  */
 
-import { drawsInSoftware, isSoftwareRendererName } from '../../ui/software-render';
+import { drawsInSoftware, isSoftwareRendererName, readRendererName, webglProbe } from '../../ui/software-render';
 
 /** Minimum texture, renderbuffer, and viewport dimension accepted for WebGL2. */
 export const MIN_WEBGL2_DIMENSION = 2048;
@@ -109,16 +109,6 @@ export function classifyRenderCapabilities(snapshot: ProbeSnapshot): RenderCapab
     reason: 'webgl2',
     fboFormats: gl2.fboFormats,
   };
-}
-
-/** Reads the unmasked WebGL renderer string when exposed, else gl.RENDERER. */
-export function readRendererName(gl: WebGLRenderingContext | WebGL2RenderingContext): string {
-  try {
-    const info = gl.getExtension('WEBGL_debug_renderer_info');
-    return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
-  } catch {
-    return '';
-  }
 }
 
 /** Checks texture, renderbuffer, and viewport limits against `minDim`. */
@@ -454,37 +444,12 @@ export const WEBGL2_CONTEXT_ATTRIBUTES: WebGLContextAttributes = {
   failIfMajorPerformanceCaveat: true,
 };
 
-/**
- * Probes WebGL1 solely to distinguish "browser has no hardware GPU" from
- * "hardware GPU exists but WebGL2 is unavailable". Immediately releases its
- * temporary context.
- */
-export function probeWebGL1Software(): WebGL1SoftwareProbe | null {
-  if (typeof document === 'undefined') return null;
-  const take = (attrs?: WebGLContextAttributes): WebGLRenderingContext | null => {
-    try {
-      return document.createElement('canvas').getContext('webgl', attrs) as WebGLRenderingContext | null;
-    } catch {
-      return null;
-    }
-  };
-  const lose = (ctx: WebGLRenderingContext | null): void => {
-    ctx?.getExtension('WEBGL_lose_context')?.loseContext();
-  };
-  const gl = take();
-  if (!gl) return null;
-  const renderer = readRendererName(gl);
-  lose(gl);
-  const strict = take({ failIfMajorPerformanceCaveat: true });
-  const caveat = strict === null;
-  lose(strict);
-  return { renderer, caveat };
-}
-
 export interface AcquireWebGL2Result {
   readonly gl: WebGL2RenderingContext | null;
   readonly capability: RenderCapabilityResult;
 }
+
+let hasLooseWebGL2 = false;
 
 /**
  * Attempts to acquire and validate a hardware WebGL2 context directly on
@@ -524,19 +489,20 @@ export function acquireStudioWebGL2(
 
   // Strict WebGL2 returned null: distinguish performance-caveat refusal from
   // missing WebGL2 (e.g. older hardware WebGL1-only browser).
-  let loose: WebGL2RenderingContext | null = null;
-  try {
-    loose = document.createElement('canvas').getContext('webgl2');
-  } catch {
-    loose = null;
+  if (!hasLooseWebGL2) {
+    try {
+      const probe = document.createElement('canvas');
+      probe.width = probe.height = 1;
+      hasLooseWebGL2 = probe.getContext('webgl2') !== null;
+    } catch {
+      // Some browsers refuse context creation by throwing.
+    }
   }
-  if (loose) {
-    const renderer = readRendererName(loose);
-    loose.getExtension('WEBGL_lose_context')?.loseContext();
+  if (hasLooseWebGL2) {
     const capability = classifyRenderCapabilities({
       webgl2: {
         available: false,
-        renderer,
+        renderer: null,
         caveat: true,
         limitsOk: false,
         fboFormats: null,
@@ -547,7 +513,6 @@ export function acquireStudioWebGL2(
     return { gl: null, capability };
   }
 
-  const webgl1 = probeWebGL1Software();
-  const capability = classifyRenderCapabilities({ webgl2: null, webgl1 });
+  const capability = classifyRenderCapabilities({ webgl2: null, webgl1: webglProbe() });
   return { gl: null, capability };
 }

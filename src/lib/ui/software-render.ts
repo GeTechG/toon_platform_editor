@@ -33,38 +33,36 @@ export function drawsInSoftware(renderer: string | null, caveat = false): boolea
   return renderer === null || caveat || SOFTWARE.test(renderer);
 }
 
-/**
- * The WebGL renderer's name (null where there is no WebGL), and whether the
- * browser refused a context with the performance caveat. Contexts are given
- * back at once.
- */
-export function webglProbe(): { renderer: string | null; caveat: boolean } {
-  const take = (attributes?: WebGLContextAttributes): WebGLRenderingContext | null => {
-    try {
-      return document.createElement('canvas').getContext('webgl', attributes) as WebGLRenderingContext | null;
-    } catch {
-      return null;
-    }
-  };
-  const lose = (gl: WebGLRenderingContext | null): void => {
-    gl?.getExtension('WEBGL_lose_context')?.loseContext();
-  };
-  const gl = take();
-  if (!gl) {
-    return { renderer: null, caveat: false };
-  }
-  let renderer: string | null = null;
+/** Gecko deprecates the debug extension. Its strict context check still
+ * detects performance caveats. Chromium can grant strict software contexts,
+ * so keep checking the unmasked name where the extension is supported. */
+export function readRendererName(gl: WebGLRenderingContext | WebGL2RenderingContext): string {
   try {
-    const info = gl.getExtension('WEBGL_debug_renderer_info');
-    renderer = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    const info = /\bGecko\//.test(globalThis.navigator?.userAgent ?? '')
+      ? null
+      : gl.getExtension('WEBGL_debug_renderer_info');
+    return String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
   } catch {
-    renderer = '';
+    return '';
   }
-  lose(gl);
-  const strict = take({ failIfMajorPerformanceCaveat: true });
-  const caveat = strict === null;
-  lose(strict);
-  return { renderer, caveat };
+}
+
+let webgl1: { renderer: string | null; caveat: boolean } | undefined;
+
+/** Memoize the WebGL1 software check so only one tiny detached canvas is
+ * needed per page. Its context can be collected with the canvas. */
+export function webglProbe(): { renderer: string | null; caveat: boolean } {
+  if (webgl1) return webgl1;
+  if (typeof document === 'undefined') return { renderer: null, caveat: false };
+  let gl: WebGLRenderingContext | null = null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    gl = canvas.getContext('webgl', { failIfMajorPerformanceCaveat: true });
+  } catch {
+    // Some browsers refuse context creation by throwing.
+  }
+  return webgl1 = { renderer: gl ? readRendererName(gl) : null, caveat: gl === null };
 }
 
 const HINT_KEY = 'toon-editor:software-render-hint';

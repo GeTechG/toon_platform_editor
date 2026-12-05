@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { drawsInSoftware, softwareHintDue } from './software-render';
+import { drawsInSoftware, softwareHintDue, webglProbe } from './software-render';
 
 describe('a browser that draws without the video card', () => {
   it('is told by its WebGL renderer, or by having no WebGL at all', () => {
@@ -15,6 +15,31 @@ describe('a browser that draws without the video card', () => {
   it('a video card is not', () => {
     expect(drawsInSoftware('ANGLE (AMD, AMD Radeon R7 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)')).toBe(false);
     expect(drawsInSoftware('Apple GPU')).toBe(false);
+  });
+
+  it('classifies hardware in Gecko without triggering WebGL console warnings', () => {
+    const restore = ['document', 'navigator'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+    const extensions: string[] = [];
+    const gl = {
+      RENDERER: 0x1f01,
+      getParameter: () => 'Gecko',
+      getExtension(name: string) {
+        extensions.push(name);
+        return null;
+      },
+    };
+    try {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Mozilla/5.0 Gecko/20100101 Firefox/140.0' } });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => ({ getContext: () => gl }) } });
+      const { renderer, caveat } = webglProbe();
+      expect(drawsInSoftware(renderer, caveat)).toBe(false);
+      expect(extensions).toEqual([]);
+    } finally {
+      for (const [key, descriptor] of restore) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
   });
 });
 
