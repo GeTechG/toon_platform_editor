@@ -1,5 +1,5 @@
 import type { BrushType } from '../plugins/brush-types';
-import { DEFAULT_RASTER_BRUSH_ID } from './builtins';
+import { BASIC_RASTER_BRUSH_IDS, DEFAULT_RASTER_BRUSH_ID, DEFAULT_SMUDGE_BRUSH_ID } from './builtins';
 import type { DabRasterBrushEntry, RasterBrushEntry, RasterBrushRegistry } from './registry';
 
 type Tool = string;
@@ -7,10 +7,19 @@ type Tool = string;
 export interface RasterBrushToolMemory {
   lastPaintId: string;
   lastEraseId: string;
+  lastBlurId?: string;
 }
 
 const GEOMETRY_ERASER_TOOLS = new Set(['eraser', 'multator-eraser', 'oldschool-eraser']);
 const GEOMETRY_PAINT_TOOLS = new Set(['pencil', 'multator-pencil', 'oldschool']);
+
+function isPureBlurBrush(entry: RasterBrushEntry | null | undefined): boolean {
+  return entry?.hostOp === 'dab' && entry.preset.paint.op === 'blur' && !entry.preset.paint.blurColor;
+}
+
+export function isLegacyBuiltinBlurBrush(entry: RasterBrushEntry): boolean {
+  return entry.builtin && entry.id === BASIC_RASTER_BRUSH_IDS.blur;
+}
 
 export function isGeometryEraserToolId(toolId: string): boolean {
   return GEOMETRY_ERASER_TOOLS.has(toolId);
@@ -57,6 +66,11 @@ export function rememberRasterBrushSelection(
   memory: RasterBrushToolMemory,
   activeTool?: Tool,
 ): void {
+  if (activeTool === 'blur') {
+    if (isDabEntryCompatibleWithTool(entry, 'blur')) memory.lastBlurId = entry.id;
+    return;
+  }
+  if (isPureBlurBrush(entry)) return;
   if (activeTool === 'eraser') {
     memory.lastEraseId = entry.id;
     return;
@@ -93,7 +107,7 @@ export function syncRasterBrushForToolChange(
   prevTool?: Tool,
 ): string {
   const current = registry.resolve(currentBrushId, DEFAULT_RASTER_BRUSH_ID);
-  const leavingDrawingTool = prevTool === 'pencil' || prevTool === 'eraser';
+  const leavingDrawingTool = prevTool === 'pencil' || prevTool === 'eraser' || prevTool === 'blur';
   const leavingOtherTool = prevTool !== undefined && !leavingDrawingTool;
   if (current && !leavingOtherTool) {
     rememberRasterBrushSelection(
@@ -102,8 +116,12 @@ export function syncRasterBrushForToolChange(
       leavingDrawingTool ? prevTool : undefined,
     );
   }
+  if (tool === 'blur') {
+    const remembered = memory.lastBlurId === undefined ? undefined : registry.get(memory.lastBlurId);
+    return isDabEntryCompatibleWithTool(remembered, tool) ? remembered.id : DEFAULT_SMUDGE_BRUSH_ID;
+  }
   if (tool === 'eraser') {
-    if (prevTool !== 'pencil') {
+    if (prevTool !== 'pencil' && prevTool !== 'blur') {
       const alreadyErase = current !== undefined && (
         (current.hostOp === 'dab' && current.preset.paint.op !== 'blur' && (
           current.id === memory.lastEraseId
@@ -123,9 +141,9 @@ export function syncRasterBrushForToolChange(
     return registry.resolve(fallbackEraser, 'geometry:eraser')?.id ?? 'geometry:eraser';
   }
   if (tool === 'pencil') {
-    if (prevTool !== 'eraser') {
+    if (prevTool !== 'eraser' && prevTool !== 'blur') {
       const alreadyPaint = current !== undefined && (
-        (current.hostOp === 'dab' && (
+        (current.hostOp === 'dab' && !isPureBlurBrush(current) && (
           current.id === memory.lastPaintId
           || (!leavingOtherTool && !current.erase)
         ))
@@ -133,7 +151,8 @@ export function syncRasterBrushForToolChange(
       );
       if (alreadyPaint) return current.id;
     }
-    return registry.resolve(memory.lastPaintId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
+    const remembered = registry.get(memory.lastPaintId);
+    return remembered && !isPureBlurBrush(remembered) ? remembered.id : DEFAULT_RASTER_BRUSH_ID;
   }
   const geometryId = `geometry:${tool}`;
   if (registry.get(geometryId)) {
@@ -216,7 +235,7 @@ export function planRasterBrushActivation(
   isEligibleRasterTool: (tool: string) => boolean,
 ): { ok: true; tool: Tool; brushType?: BrushType } | { ok: false } {
   if (entry.hostOp === 'dab') {
-    const tool: Tool = entry.erase ? 'eraser' : 'pencil';
+    const tool: Tool = isPureBlurBrush(entry) ? 'blur' : entry.erase ? 'eraser' : 'pencil';
     return isEligibleRasterTool(tool) ? { ok: true, tool } : { ok: false };
   }
   const mapped = mapGeometryToolSelection(entry.toolId);
@@ -236,9 +255,8 @@ export function planRasterBrushFormActivation(
   activeTool: Tool,
   isEligibleRasterTool: (tool: string) => boolean,
 ): { ok: true; tool: Tool; brushType?: BrushType } | { ok: false } {
-  if (entry.hostOp === 'dab') {
-    const tool: Tool = activeTool === 'eraser' && entry.preset.paint.op !== 'blur' ? 'eraser' : 'pencil';
-    return isEligibleRasterTool(tool) ? { ok: true, tool } : { ok: false };
+  if (isDabEntryCompatibleWithTool(entry, activeTool)) {
+    return isEligibleRasterTool(activeTool) ? { ok: true, tool: activeTool } : { ok: false };
   }
   return planRasterBrushActivation(entry, isEligibleRasterTool);
 }
@@ -269,25 +287,32 @@ export function planRestoredRasterBrush(
   readonly activateTool?: Tool;
   readonly brushType?: BrushType;
 } {
-  const restored = resolveRestoredRasterBrushId(savedBrushId, registry, hydrated, fallbackId);
+  const fallback = isRasterLayer && savedTool === 'blur' ? DEFAULT_SMUDGE_BRUSH_ID : fallbackId;
+  const restored = resolveRestoredRasterBrushId(savedBrushId, registry, hydrated, fallback);
   if (!isRasterLayer || restored.pendingHydrationId !== null) {
     return restored;
   }
   if (savedTool && NON_BRUSH_RASTER_TOOLS.has(savedTool)) {
     return restored;
   }
-  const entry = registry.get(restored.brushId);
+  const restoredEntry = registry.get(restored.brushId);
+  const targetTool = isPureBlurBrush(restoredEntry) ? 'blur' : savedTool;
+  const brushId = targetTool === 'blur' && !isDabEntryCompatibleWithTool(restoredEntry, 'blur')
+    ? DEFAULT_SMUDGE_BRUSH_ID
+    : restored.brushId;
+  const entry = registry.get(brushId);
   if (!entry) {
     return restored;
   }
-  const plan = savedTool === 'pencil' || savedTool === 'eraser'
-    ? planRasterBrushFormActivation(entry, savedTool, isEligibleRasterTool)
+  const plan = targetTool === 'pencil' || targetTool === 'eraser' || targetTool === 'blur'
+    ? planRasterBrushFormActivation(entry, targetTool, isEligibleRasterTool)
     : planRasterBrushActivation(entry, isEligibleRasterTool);
   if (!plan.ok) {
     return restored;
   }
   return {
     ...restored,
+    brushId,
     activateTool: plan.tool,
     brushType: plan.brushType,
   };
@@ -414,7 +439,7 @@ export function nextPendingHydratedPreferredTool(params: {
   if (params.wasRaster) {
     return params.currentPreferredTool;
   }
-  return params.prevLastRasterTool === 'pencil' || params.prevLastRasterTool === 'eraser'
+  return params.prevLastRasterTool === 'pencil' || params.prevLastRasterTool === 'eraser' || params.prevLastRasterTool === 'blur'
     ? params.prevLastRasterTool
     : null;
 }
@@ -432,7 +457,7 @@ export function shouldActivateHydratedRasterBrush(
   if (pendingFallbackTool !== null) {
     return currentTool === pendingFallbackTool;
   }
-  return currentTool === 'pencil' || currentTool === 'eraser';
+  return currentTool === 'pencil' || currentTool === 'eraser' || currentTool === 'blur';
 }
 
 /**
@@ -455,7 +480,8 @@ export function planHydratedRasterBrushActivation(params: {
   if (!shouldActivateHydratedRasterBrush(params.isRasterLayer, params.currentTool, params.pendingFallbackTool)) {
     return { activate: false, memoryTool: undefined };
   }
-  const hasPreferred = params.pendingPreferredTool === 'pencil' || params.pendingPreferredTool === 'eraser';
+  const hasPreferred = params.pendingPreferredTool === 'pencil' || params.pendingPreferredTool === 'eraser'
+    || params.pendingPreferredTool === 'blur';
   const plan = hasPreferred
     ? planRasterBrushFormActivation(params.entry, params.pendingPreferredTool, params.isEligibleRasterTool)
     : planRasterBrushActivation(params.entry, params.isEligibleRasterTool);
@@ -470,12 +496,14 @@ export function planHydratedRasterBrushActivation(params: {
 }
 
 /**
- * Regular dab forms can paint or erase on a raster layer. Blur is a paint-side effect.
+ * Smudge uses the same dab tips as Paint. The old filter preset is migrated on restore.
  */
 export function isDabEntryCompatibleWithTool(
   entry: RasterBrushEntry | null | undefined,
   tool: Tool,
 ): entry is DabRasterBrushEntry {
   if (!entry || entry.hostOp !== 'dab') return false;
-  return tool === 'pencil' || (tool === 'eraser' && entry.preset.paint.op !== 'blur');
+  if (tool === 'blur') return !isLegacyBuiltinBlurBrush(entry);
+  if (tool === 'pencil') return !isPureBlurBrush(entry);
+  return tool === 'eraser' && entry.preset.paint.op !== 'blur';
 }

@@ -25,9 +25,8 @@ interface PremultipliedBlurArea extends BlurArea {
 interface BlurSurface {
   readonly width: number;
   readonly height: number;
-  readonly clipWrites?: boolean;
   read(rect: Rect): Uint8ClampedArray | undefined;
-  write(rect: Rect, data: Uint8ClampedArray, dirtyRows?: DirtyRows): void;
+  write(rect: Rect, data: Uint8ClampedArray, dirtyRows: DirtyRows): void;
 }
 
 interface BlurStrokeBuffer {
@@ -51,19 +50,29 @@ export function releaseLiveBlurBuffer(ctx: object): void {
   }
 }
 
-interface BlurDab {
-  readonly x: number;
-  readonly y: number;
-  readonly brushRadius: number;
+interface BlurDabBounds {
   readonly kernelRadius: number;
-  readonly hardness: number;
-  readonly strength: number;
-  readonly colorAmount: number;
   readonly left: number;
   readonly top: number;
   readonly right: number;
   readonly bottom: number;
 }
+
+interface RoundBlurDab extends BlurDabBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly brushRadius: number;
+  readonly hardness: number;
+  readonly strength: number;
+  readonly colorAmount: number;
+}
+
+export interface MaskedBlurDab extends BlurDabBounds {
+  readonly mask: Rect;
+  coverage(): Float32Array;
+}
+
+type BlurDab = RoundBlurDab | MaskedBlurDab;
 
 type BlurTransform = Pick<Canvas2DDabRenderOptions, 'offsetX' | 'offsetY' | 'scale'>;
 
@@ -81,11 +90,16 @@ function nearestPixelDistance(center: number, radius: number, extent: number): n
   return start < end ? (start + end) * 0.5 - center : Infinity;
 }
 
+export function blurKernelRadius(size: number, scale: number): number {
+  const radius = Math.min(MAX_BLUR_KERNEL_RADIUS, Math.max(1, Math.floor(size / 8)));
+  return Math.max(1, Math.round(radius * scale));
+}
+
 function* blurDabs(
   width: number, height: number, dabs: Float32Array, from: number, to: number,
   transform: BlurTransform,
   deposit?: BlurColorDeposit,
-): Generator<BlurDab> {
+): Generator<RoundBlurDab> {
   const { scale = 1, offsetX = 0, offsetY = 0 } = transform;
   for (let i = from; i < to; i++) {
     const o = i * DAB_STRIDE;
@@ -99,8 +113,7 @@ function* blurDabs(
     const dx = nearestPixelDistance(x, brushRadius, width);
     const dy = nearestPixelDistance(y, brushRadius, height);
     if (dx * dx + dy * dy >= brushRadius * brushRadius) continue;
-    const logicalKernelRadius = Math.min(MAX_BLUR_KERNEL_RADIUS, Math.max(1, Math.floor(size / 8)));
-    const kernelRadius = Math.max(1, Math.round(logicalKernelRadius * scale));
+    const kernelRadius = blurKernelRadius(size, scale);
     const extent = brushRadius + kernelRadius;
     const left = Math.max(0, Math.floor(x - extent));
     const top = Math.max(0, Math.floor(y - extent));
@@ -170,18 +183,26 @@ function recordDirtySpan(rows: DirtyRows, y: number, left: number, right: number
   } else spans.splice(first, end - first, { left, right });
 }
 
-/** Box-filter a snapshot in premultiplied RGBA and mix it through a soft circular dab. */
+/** Box-filter a snapshot in premultiplied RGBA and mix it through the dab mask. */
 function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColorDeposit | undefined, work: BlurStrokeBuffer): boolean {
-  const { left, top, brushRadius, kernelRadius, hardness, strength, colorAmount } = dab;
-  const cx = dab.x - left;
-  const cy = dab.y - top;
+  const { left, top, kernelRadius } = dab;
+  const masked = 'mask' in dab ? dab : undefined;
+  const round = 'brushRadius' in dab ? dab : undefined;
+  const brushRadius = round?.brushRadius ?? 0;
+  const hardness = round?.hardness ?? 0;
+  const strength = round?.strength ?? 1;
+  const colorAmount = round?.colorAmount ?? 0;
+  const cx = round ? round.x - left : 0;
+  const cy = round ? round.y - top : 0;
   const width = dab.right - left;
   const height = dab.bottom - top;
-  const firstY = Math.max(0, Math.floor(cy - brushRadius));
-  const lastY = Math.min(height, Math.ceil(cy + brushRadius));
-  const firstX = Math.max(0, Math.floor(cx - brushRadius));
-  const lastX = Math.min(width, Math.ceil(cx + brushRadius));
-  const subpixel = brushRadius < 1;
+  const firstY = masked ? masked.mask.y - top : Math.max(0, Math.floor(cy - brushRadius));
+  const lastY = masked ? firstY + masked.mask.height : Math.min(height, Math.ceil(cy + brushRadius));
+  const firstX = masked ? masked.mask.x - left : Math.max(0, Math.floor(cx - brushRadius));
+  const lastX = masked ? firstX + masked.mask.width : Math.min(width, Math.ceil(cx + brushRadius));
+  const maskCoverage = masked?.coverage();
+  const maskWidth = lastX - firstX;
+  const subpixel = Boolean(round && brushRadius < 1);
   const radiusSquared = brushRadius * brushRadius;
   const hardRadiusSquared = radiusSquared * hardness * hardness;
   const rect = { x: left, y: top, width, height };
@@ -203,8 +224,8 @@ function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColo
 
   let changed = false;
   for (let y = firstY; y < lastY; y++) {
-    let dirtyLeft = lastX;
-    let dirtyRight = firstX;
+    let dirtyLeft = -1;
+    let dirtyRight = -1;
     const enteringY = y + kernelRadius;
     const leavingY = y - kernelRadius - 1;
     if (enteringY < height) addRow(columns, source, enteringY, 1);
@@ -216,10 +237,16 @@ function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColo
     const sampleBottom = subpixel ? Math.min(y + 1, cy + brushRadius) : y + 1;
     const dy = (sampleTop + sampleBottom) * 0.5 - cy;
     const dySquared = dy * dy;
-    if (dySquared >= radiusSquared) continue;
-    const rowRadius = Math.sqrt(radiusSquared - dySquared);
-    const start = subpixel ? firstX : Math.max(firstX, Math.ceil(cx - rowRadius - 0.5));
-    const end = subpixel ? lastX : Math.min(lastX, Math.floor(cx + rowRadius - 0.5) + 1);
+    let start = firstX;
+    let end = lastX;
+    if (round) {
+      if (dySquared >= radiusSquared) continue;
+      if (!subpixel) {
+        const rowRadius = Math.sqrt(radiusSquared - dySquared);
+        start = Math.max(firstX, Math.ceil(cx - rowRadius - 0.5));
+        end = Math.min(lastX, Math.floor(cx + rowRadius - 0.5) + 1);
+      }
+    }
     let red = 0, green = 0, blue = 0, opacity = 0;
     for (let x = Math.max(0, start - kernelRadius); x < Math.min(width, start + kernelRadius); x++) {
       const col = x * 4;
@@ -246,15 +273,21 @@ function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColo
         blue -= columns[col + 2];
         opacity -= columns[col + 3];
       }
-      const sampleLeft = subpixel ? Math.max(x, cx - brushRadius) : x;
-      const sampleRight = subpixel ? Math.min(x + 1, cx + brushRadius) : x + 1;
-      const dx = (sampleLeft + sampleRight) * 0.5 - cx;
-      const distanceSquared = dx * dx + dySquared;
-      if (distanceSquared >= radiusSquared) continue;
-      const edge = distanceSquared <= hardRadiusSquared
-        ? 0 : (Math.sqrt(distanceSquared) / brushRadius - hardness) / (1 - hardness);
-      const coverage = (sampleRight - sampleLeft) * (sampleBottom - sampleTop);
-      const mix = coverage * strength * (1 - edge * edge * (3 - 2 * edge));
+      let mix: number;
+      if (maskCoverage) {
+        mix = maskCoverage[(y - firstY) * maskWidth + x - firstX];
+      } else {
+        const sampleLeft = subpixel ? Math.max(x, cx - brushRadius) : x;
+        const sampleRight = subpixel ? Math.min(x + 1, cx + brushRadius) : x + 1;
+        const dx = (sampleLeft + sampleRight) * 0.5 - cx;
+        const distanceSquared = dx * dx + dySquared;
+        if (distanceSquared >= radiusSquared) continue;
+        const edge = distanceSquared <= hardRadiusSquared
+          ? 0 : (Math.sqrt(distanceSquared) / brushRadius - hardness) / (1 - hardness);
+        const coverage = (sampleRight - sampleLeft) * (sampleBottom - sampleTop);
+        mix = coverage * strength * (1 - edge * edge * (3 - 2 * edge));
+      }
+      if (!(mix > 0)) continue;
       const cols = Math.min(width, enteringX + 1) - Math.max(0, leavingX + 1);
       const kernelWeight = mix / (rows * cols);
       const i = (y * width + x) * 4;
@@ -274,12 +307,15 @@ function blurRegion(area: PremultipliedBlurArea, dab: BlurDab, deposit: BlurColo
         || pixels[dst + 1] !== source[i + 1] || pixels[dst + 2] !== source[i + 2]) {
         changed = true;
         if (dirtyRows) {
-          dirtyLeft = Math.min(dirtyLeft, x);
+          if (x !== dirtyRight) {
+            if (dirtyLeft >= 0) recordDirtySpan(dirtyRows, y + top, dirtyLeft + left, dirtyRight + left);
+            dirtyLeft = x;
+          }
           dirtyRight = x + 1;
         }
       }
     }
-    if (dirtyRows && dirtyLeft < dirtyRight) {
+    if (dirtyRows && dirtyLeft >= 0) {
       recordDirtySpan(dirtyRows, y + top, dirtyLeft + left, dirtyRight + left);
     }
   }
@@ -384,7 +420,7 @@ function loadPremultipliedArea(surface: BlurSurface, rect: Rect, previous?: Prem
 }
 
 function flushBlurBuffer(surface: BlurSurface, work: BlurStrokeBuffer): void {
-  if (!work.area || !work.dirty) return;
+  if (!work.area || !work.dirty || !work.dirtyRows) return;
   const rect = work.dirty;
   const data = new Uint8ClampedArray(rect.width * rect.height * 4);
   const area = work.area;
@@ -403,14 +439,14 @@ function flushBlurBuffer(surface: BlurSurface, work: BlurStrokeBuffer): void {
   }
   surface.write(rect, data, work.dirtyRows);
   work.dirty = undefined;
-  work.dirtyRows?.clear();
+  work.dirtyRows.clear();
 }
 
 /** Keep fractional colors between nearby dabs, including across live paint ranges. */
 function paintBlurDabs(
   surface: BlurSurface, dabs: Iterable<BlurDab>, deposit: BlurColorDeposit | undefined, work: BlurStrokeBuffer,
 ): boolean {
-  if (surface.clipWrites) work.dirtyRows ??= new Map();
+  work.dirtyRows ??= new Map();
   let changed = false;
   for (const dab of dabs) {
     const rect = dabSampleRect(dab);
@@ -510,8 +546,8 @@ function writeBlurCanvasPatch(ctx: DabCanvasTarget, rect: Rect, data: Uint8Clamp
   }
 }
 
-export function blurCanvasDabs(
-  ctx: DabCanvasTarget, dabs: Float32Array, from: number, to: number, transform: BlurTransform,
+export function blurCanvasSamples(
+  ctx: DabCanvasTarget, stream: Iterable<BlurDab>, from: number, to: number,
   deposit?: BlurColorDeposit, retainWork = false,
 ): boolean {
   const { canvas } = ctx;
@@ -521,11 +557,9 @@ export function blurCanvasDabs(
   const surface: BlurSurface = {
     width: canvas.width,
     height: canvas.height,
-    clipWrites: true,
     read: ({ x, y, width, height }) => readBlurPixels(ctx, x, y, width, height)?.data,
-    write: (rect, data, rows) => { if (rows) writeBlurCanvasPatch(ctx, rect, data, rows); },
+    write: (rect, data, rows) => writeBlurCanvasPatch(ctx, rect, data, rows),
   };
-  const stream = blurDabs(canvas.width, canvas.height, dabs, from, to, transform, deposit);
   let samples: Iterable<BlurDab> = stream;
   if (retainWork && to - from <= BLUR_PREREAD_MAX_DABS && (to - from > 1 || work.area)) {
     const batch = [...stream];
@@ -537,9 +571,18 @@ export function blurCanvasDabs(
   return changed;
 }
 
-export function blurRgbaDabs(
-  target: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, from: number, to: number,
-  deposit?: BlurColorDeposit, transform: BlurTransform = {},
+export function blurCanvasDabs(
+  ctx: DabCanvasTarget, dabs: Float32Array, from: number, to: number, transform: BlurTransform,
+  deposit?: BlurColorDeposit, retainWork = false,
+): boolean {
+  const { canvas } = ctx;
+  if (!canvas) return false;
+  const stream = blurDabs(canvas.width, canvas.height, dabs, from, to, transform, deposit);
+  return blurCanvasSamples(ctx, stream, from, to, deposit, retainWork);
+}
+
+export function blurRgbaSamples(
+  target: Uint8ClampedArray, width: number, height: number, samples: Iterable<BlurDab>, deposit?: BlurColorDeposit,
 ): boolean {
   const area = { rect: { x: 0, y: 0, width, height }, data: target };
   const surface: BlurSurface = {
@@ -549,7 +592,17 @@ export function blurRgbaDabs(
       copyBlurArea(area, { rect, data }, rect);
       return data;
     },
-    write: (rect, data) => copyBlurArea({ rect, data }, area, rect),
+    write: (rect, data, rows) => {
+      const patch = { rect, data };
+      for (const span of dirtySpans(rows)) copyBlurArea(patch, area, span);
+    },
   };
-  return paintBlurDabs(surface, blurDabs(width, height, dabs, from, to, transform, deposit), deposit, {});
+  return paintBlurDabs(surface, samples, deposit, {});
+}
+
+export function blurRgbaDabs(
+  target: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, from: number, to: number,
+  deposit?: BlurColorDeposit, transform: BlurTransform = {},
+): boolean {
+  return blurRgbaSamples(target, width, height, blurDabs(width, height, dabs, from, to, transform, deposit), deposit);
 }

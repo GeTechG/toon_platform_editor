@@ -45,8 +45,9 @@
   let at = $state<{ x: number; y: number; room: number | null }>({ x: 0, y: 0, room: null });
 
   const showRasterPresets = $derived(
-    editor.activeLayerIsRaster && (editor.tool === 'pencil' || editor.tool === 'eraser'),
+    editor.activeLayerIsRaster && (editor.tool === 'pencil' || editor.tool === 'eraser' || editor.tool === 'blur'),
   );
+  const strength = $derived(editor.tool === 'blur' ? t('brush.blur_strength') : t('brush.opacity'));
   const activeDab = $derived(editor.activeDabPreset);
   let rasterView = $state<'forms' | 'settings'>('forms');
 
@@ -181,7 +182,7 @@
   // with them, and no blur comes for a removed key (nor for one Safari never
   // focused): coming back, the help stood open without a press.
   $effect(() => {
-    if (!editor.brushSmooths && openNote !== t('brush.thickness') && openNote !== t('brush.opacity')) openNote = null;
+    if (!editor.brushSmooths && openNote !== t('brush.thickness') && openNote !== strength) openNote = null;
     // And the opacity's with a brush that does not paint.
     if (!editor.brushPaints && openNote === t('brush.opacity')) openNote = null;
   });
@@ -334,8 +335,8 @@
           <div class="setting-group">
             {@render heading(t('brush.thickness'), t('brush.thickness_hint'))}
             {@render slider(t('brush.sizes_group'), activeDab.size.min, activeDab.size.max, editor.dabSize, (v) => editor.setDabSize(v), true)}
-            {@render heading(t('brush.opacity'), t('brush.opacity_hint'))}
-            {@render slider(t('brush.opacity'), 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
+            {@render heading(strength, t(editor.tool === 'blur' ? 'brush.blur_strength_hint' : 'brush.opacity_hint'))}
+            {@render slider(strength, 1, 100, editor.dabOpacityPct, (v) => editor.setDabOpacity(v))}
           </div>
           <div class="setting-group">
             {#if activeDab.tip.kind === 'procedural'}

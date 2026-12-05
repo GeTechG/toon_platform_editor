@@ -8,7 +8,7 @@ import { pressureOf, sameRasterCel, type ResolvedStroke } from '../model/operati
 import { blurDabSampleBounds, hasBlurColorDabs } from '../raster-brushes/blur';
 import { admitsBucketSheet, admitsWorkRect } from '../raster-brushes/memory-tier';
 import type { PinnedRasterStroke } from '../raster-brushes/pinning';
-import { compositeDestinationOut, compositeSourceOver, dabStreamBounds, parseHexColor, type DabTipPixels } from '../raster-brushes/renderer';
+import { compositeDestinationOut, compositeSourceOver, dabStreamBounds, parseHexColor, smudgeDabBounds, type DabTipPixels } from '../raster-brushes/renderer';
 import type { DabPaintOp, RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from './canvas2d';
 import { encodeRasterPixels, encodeRasterDabOffThread } from './raster-encode';
@@ -28,6 +28,7 @@ export class RasterMemoryLimitError extends Error {
 }
 
 export interface DabStrokeCommitPayload {
+  readonly smudge?: boolean;
   readonly preset: RasterBrushPresetBodyV1;
   readonly color: string;
   readonly dabs: Float32Array;
@@ -330,13 +331,16 @@ export function rasterDabArea(
   op: DabPaintOp,
   tip?: RasterBrushPresetBodyV1['tip'],
   blurDepositsColor = false,
+  smudgePreset?: RasterBrushPresetBodyV1,
 ): Rect | null {
-  const area = op === 'blur' ? blurDabSampleBounds(sheet, dabs, count) : dabStreamBounds(dabs, count, sheet, tip);
+  const area = smudgePreset
+    ? smudgeDabBounds(dabs, 0, count, sheet, smudgePreset)
+    : op === 'blur' ? blurDabSampleBounds(sheet, dabs, count) : dabStreamBounds(dabs, count, sheet, tip);
   if (!area) return null;
-  if (op === 'erase' || (op === 'blur' && !blurDepositsColor)) {
+  if (smudgePreset || op === 'erase' || (op === 'blur' && !blurDepositsColor)) {
     if (!previous || previous.x + previous.width <= area.x || previous.y + previous.height <= area.y ||
         area.x + area.width <= previous.x || area.y + area.height <= previous.y) return null;
-    if (op === 'erase') return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
+    if (!smudgePreset && op === 'erase') return { x: previous.x, y: previous.y, width: previous.width, height: previous.height };
   }
   if (previous) {
     const right = Math.max(area.x + area.width, previous.x + previous.width);
@@ -360,7 +364,7 @@ export async function paintRasterDabs(
   const depositsColor = op === 'blur' && hasBlurColorDabs(sheet, payload.dabs, payload.count,
     payload.preset.paint.blurColor ?? 0, Boolean(payload.preset.dynamics?.blurColor));
   const area = rasterDabArea(
-    sheet, previous, payload.dabs, payload.count, op, payload.preset.tip, depositsColor,
+    sheet, previous, payload.dabs, payload.count, op, payload.preset.tip, depositsColor, payload.smudge ? payload.preset : undefined,
   );
   if (!area) return { changed: false };
 

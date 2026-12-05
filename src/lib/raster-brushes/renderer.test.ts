@@ -42,6 +42,65 @@ import {
 } from './texture';
 import { validateRasterBrushPresetBodyV1, type RasterBrushPresetBodyV1, type RasterBrushTextureV1 } from './schema';
 
+it('mixes both sides of a color edge through the selected brush shape', () => {
+  const width = 20;
+  const height = 16;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      pixels.set(x < 8 ? [240, 40, 0, 255] : [0, 40, 240, 255], (y * width + x) * 4);
+    }
+  }
+  const preset = makePreset();
+  if (preset.tip.kind !== 'procedural') throw new Error('Expected a procedural tip');
+  const square = { ...preset, tip: { ...preset.tip, shape: 'square' as const, hardness: 1 } };
+  const dabs = makeDabBuffer([{ x: 10, y: 8, size: 8, hardness: 1, opacity: 1, flow: 1 }]);
+  renderDabsToRgba(pixels, width, height, dabs, 0, 1, square, '#00ff00', undefined, undefined, { smudge: true });
+  expect(pixelAt(pixels, width, 7, 8)).toEqual([160, 40, 80, 255]);
+  expect(pixelAt(pixels, width, 8, 8)).toEqual([80, 40, 160, 255]);
+  expect(pixelAt(pixels, width, 9, 8)).toEqual([0, 40, 240, 255]);
+  expect(pixelAt(pixels, width, 7, 4)).toEqual([160, 40, 80, 255]);
+  expect(pixelAt(pixels, width, 7, 3)).toEqual([240, 40, 0, 255]);
+});
+
+it('restricts Blur to the effective tip of a compound brush', () => {
+  const width = 20;
+  const height = 20;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      pixels.set(x < 10 ? [240, 40, 0, 255] : [0, 40, 240, 255], (y * width + x) * 4);
+    }
+  }
+  const primary = makePreset({
+    tip: { kind: 'procedural', shape: 'square', hardness: 1, aspect: 1, angleDeg: 0, anchor: [0.5, 0.5], antiAlias: false },
+  });
+  const preset = makePreset({
+    tip: primary.tip,
+    maskingBrush: { preset: primary, compositeOp: 'multiply', useMasterSize: false, masterSizeCoeff: 1 },
+  });
+  const dab = { x: 10, y: 10, opacity: 1, flow: 1, hardness: 1 };
+  const dabs = makeDabBuffer([{ ...dab, size: 12 }]);
+  const maskingDabs = makeDabBuffer([{ ...dab, size: 4 }]);
+  const base = pixels.slice();
+  const options = { smudge: true, maskingDabs, maskingCount: 1 };
+  renderDabsToRgba(pixels, width, height, dabs, 0, 1, preset, '#00ff00', undefined, undefined, options);
+  expect(pixelAt(pixels, width, 9, 10)).toEqual([160, 40, 80, 255]);
+  expect(pixelAt(pixels, width, 10, 10)).toEqual([80, 40, 160, 255]);
+  expect(pixelAt(pixels, width, 9, 6)).toEqual([240, 40, 0, 255]);
+  expect(pixelAt(pixels, width, 10, 6)).toEqual([0, 40, 240, 255]);
+
+  const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
+  const input = { preset, dabs, count: 1, color: '#00ff00', ...options };
+  const live = base.slice();
+  const ctx = rgbaCanvas(live, width, height);
+  buildLiveDabIncremental(input, viewport).paintRange(ctx, 0, 1);
+  expect(live).toEqual(pixels);
+  live.set(base);
+  buildPendingLayerOps([{ kind: 'dab', id: 1, ...input }], viewport)[0].paint(ctx);
+  expect(live).toEqual(pixels);
+});
+
 it('blurs existing cel pixels locally without applying the selected paint color', () => {
   const width = 24;
   const height = 16;
@@ -78,7 +137,16 @@ it('deposits paint over the blurred result and matches live and queued rendering
   const input = { preset, dabs, count: 1, color: '#0000ff' };
   const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1 };
   const pixels = base.slice();
-  const ctx = {
+  const ctx = rgbaCanvas(pixels, width, height);
+  buildLiveDabIncremental(input, viewport).paintRange(ctx, 0, 1);
+  expect(pixels).toEqual(rendered);
+  pixels.set(base);
+  buildPendingLayerOps([{ kind: 'dab', id: 1, ...input }], viewport)[0].paint(ctx);
+  expect(pixels).toEqual(rendered);
+});
+
+function rgbaCanvas(pixels: Uint8ClampedArray, width: number, height: number): Canvas2DLike {
+  return {
     canvas: { width, height },
     setTransform() {},
     getImageData(x: number, y: number, w: number, h: number) {
@@ -95,12 +163,7 @@ it('deposits paint over the blurred result and matches live and queued rendering
       }
     },
   } as unknown as Canvas2DLike;
-  buildLiveDabIncremental(input, viewport).paintRange(ctx, 0, 1);
-  expect(pixels).toEqual(rendered);
-  pixels.set(base);
-  buildPendingLayerOps([{ kind: 'dab', id: 1, ...input }], viewport)[0].paint(ctx);
-  expect(pixels).toEqual(rendered);
-});
+}
 
 it('uses independent pen pressure for paint deposition and keeps the mouse at full paint', () => {
   const parsed = validateRasterBrushPresetBodyV1(makePreset({

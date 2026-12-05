@@ -4,6 +4,7 @@ import { RasterBrushRegistry, geometryBrushId } from './registry';
 import type { RasterBrushPresetBodyV1 } from './schema';
 
 export const DEFAULT_RASTER_BRUSH_ID = geometryBrushId('pencil');
+export const DEFAULT_SMUDGE_BRUSH_ID = 'dab-soft-round';
 
 // This namespace was allocated for the new built-ins. Plain IDs such as
 // `dab-blur` may already belong to imported brushes in existing profiles.
@@ -32,7 +33,7 @@ const FIXED_STROKE = {
 export const BUILTIN_DAB_PRESETS: readonly RasterBrushPresetBodyV1[] = [
   {
     schema: 1,
-    id: 'dab-soft-round',
+    id: DEFAULT_SMUDGE_BRUSH_ID,
     engine: 'dab',
     engineVersion: 1,
     name: 'Soft Round',

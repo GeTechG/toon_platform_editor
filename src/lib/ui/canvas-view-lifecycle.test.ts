@@ -251,7 +251,7 @@ describe('the cursor over the canvas', () => {
   });
 
   it('explains denied blur readback before starting a raster stroke', () => {
-    const denied = source.indexOf("dabPreset?.paint.op === 'blur' && !canPreviewBlur()");
+    const denied = source.indexOf("(smudge || dabPreset?.paint.op === 'blur') && !canPreviewBlur()");
     expect(denied).toBeGreaterThan(0);
     expect(source.slice(denied, source.indexOf('const pinned = createPinnedRasterStroke', denied)))
       .toContain("showHint(t('canvas.blur_readback_blocked'));\n      return;");

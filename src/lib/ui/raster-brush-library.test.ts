@@ -8,7 +8,7 @@ import { setLanguageSource } from '../i18n-core';
 import { BASIC_RASTER_BRUSH_IDS, BUILTIN_DAB_PRESETS, createDefaultRasterBrushRegistry } from '../raster-brushes/builtins';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
 import { RasterTipResolver } from '../raster-brushes/tip-resolver';
-import { isDabEntryCompatibleWithTool, planRasterBrushFormActivation, syncRasterBrushForToolChange } from '../raster-brushes/selection';
+import { isDabEntryCompatibleWithTool, planRasterBrushFormActivation, planRestoredRasterBrush, syncRasterBrushForToolChange } from '../raster-brushes/selection';
 import {
   buildRasterBrushCategories,
   buildRasterBrushForms,
@@ -77,18 +77,38 @@ describe('raster-brush-library model', () => {
     ]));
   });
 
-  it('offers Blur with the paint brushes and keeps it out of the eraser forms', () => {
+  it('offers ordinary dab brushes in Blur and remembers the paint and smudge choices independently', () => {
     const { registry } = createFullRegistry();
     const entries = registry.list();
-    const blur = buildRasterBrushForms(entries, 'pencil').find((form) => form.id === BASIC_RASTER_BRUSH_IDS.blur)!;
-    expect(blur.category).toBe('basic');
-    expect(buildRasterBrushForms(entries, 'eraser').some((form) => form.id === blur.id)).toBe(false);
-    expect(isDabEntryCompatibleWithTool(blur.entry, 'eraser')).toBe(false);
-    expect(planRasterBrushFormActivation(blur.entry, 'eraser', () => true)).toEqual({ ok: true, tool: 'pencil' });
-    const memory = { lastPaintId: blur.id, lastEraseId: 'geometry:eraser' };
-    const eraser = syncRasterBrushForToolChange('eraser', blur.id, 'normal', memory, registry, 'pencil');
-    expect(eraser).toBe('geometry:eraser');
-    expect(syncRasterBrushForToolChange('pencil', eraser, 'normal', memory, registry, 'eraser')).toBe(blur.id);
+    const forms = buildRasterBrushForms(entries, 'blur');
+    const paintForms = buildRasterBrushForms(entries, 'pencil').filter((form) => form.hostOp === 'dab');
+    expect(forms.map((form) => form.id)).toEqual(paintForms.map((form) => form.id));
+    expect(forms.some((form) => form.id === BASIC_RASTER_BRUSH_IDS.blur)).toBe(false);
+    const chalk = forms.find((form) => form.id === BASIC_RASTER_BRUSH_IDS.chalk)!;
+    expect(isDabEntryCompatibleWithTool(chalk.entry, 'blur')).toBe(true);
+    expect(planRasterBrushFormActivation(chalk.entry, 'blur', () => true)).toEqual({ ok: true, tool: 'blur' });
+    const memory = { lastPaintId: 'dab-hard-round', lastEraseId: 'geometry:eraser' };
+    const selectedBlur = syncRasterBrushForToolChange('blur', 'dab-hard-round', 'normal', memory, registry, 'pencil');
+    expect(selectedBlur).toBe('dab-soft-round');
+    const paint = syncRasterBrushForToolChange('pencil', chalk.id, 'normal', memory, registry, 'blur');
+    expect(paint).toBe('dab-hard-round');
+    expect(syncRasterBrushForToolChange('blur', paint, 'normal', memory, registry, 'pencil')).toBe(chalk.id);
+  });
+
+  it('opens a draft saved with the old Blur preset in Blur with the ordinary soft round brush', () => {
+    const { registry } = createFullRegistry();
+    expect(planRestoredRasterBrush('pencil', BASIC_RASTER_BRUSH_IDS.blur, true, registry, true, () => true))
+      .toMatchObject({ brushId: 'dab-soft-round', activateTool: 'blur' });
+  });
+
+  it('retains a saved custom blur preset and offers it in Blur', () => {
+    const { registry } = createFullRegistry();
+    const builtin = BUILTIN_DAB_PRESETS.find((brush) => brush.id === BASIC_RASTER_BRUSH_IDS.blur)!;
+    const custom = { ...builtin, id: 'my-blur', name: 'My Blur', stroke: { ...builtin.stroke, spacing: 0.3 } };
+    registry.registerDab(custom, { source: 'user' });
+    expect(planRestoredRasterBrush('pencil', custom.id, true, registry, true, () => true))
+      .toMatchObject({ brushId: custom.id, activateTool: 'blur' });
+    expect(buildRasterBrushForms(registry.list(), 'blur').some((form) => form.id === custom.id)).toBe(true);
   });
 
   it('keeps an older imported dab-blur preset available under its saved selection', async () => {
@@ -100,7 +120,7 @@ describe('raster-brush-library model', () => {
     await resolver.hydrateRegistry(registry);
     const forms = buildRasterBrushForms(registry.list(), 'pencil');
     expect(forms.find((form) => form.id === resolveActiveFormId('dab-blur', forms))?.label).toBe('My soft pencil');
-    expect(forms.some((form) => form.category === 'basic' && form.label === t('brush.basic_blur'))).toBe(true);
+    expect(buildRasterBrushForms(registry.list(), 'blur').find((form) => form.id === 'dab-blur')?.label).toBe('My soft pencil');
   });
 
   it('deduplicates paint/erase pairs and exposes unified brush forms for pencil and eraser', () => {
@@ -210,7 +230,6 @@ describe('raster-brush-library model', () => {
       'dab-soft-round',
       'dab-hard-round',
       'dab-wash-marker',
-      BASIC_RASTER_BRUSH_IDS.blur,
       BASIC_RASTER_BRUSH_IDS.airbrush,
       BASIC_RASTER_BRUSH_IDS.graphite,
       BASIC_RASTER_BRUSH_IDS.inkPen,

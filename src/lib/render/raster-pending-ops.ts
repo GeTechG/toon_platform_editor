@@ -21,6 +21,7 @@ export type PendingRasterOp =
   | {
       readonly kind: 'dab';
       readonly id: number;
+      readonly smudge?: boolean;
       readonly preset: RasterBrushPresetBodyV1;
       readonly color: string;
       readonly dabs: Float32Array;
@@ -53,6 +54,7 @@ export type PendingRasterOp =
     };
 
 export interface LiveDabPreviewInput {
+  readonly smudge?: boolean;
   readonly preset: RasterBrushPresetBodyV1;
   readonly color: string;
   readonly dabs: Float32Array;
@@ -97,11 +99,11 @@ export function buildPendingLayerOps(
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     if (op.kind === 'dab') {
-      const erase = op.preset.paint.op === 'erase';
-      const isCopy = !erase && op.preset.paint.blendOp === 'copy';
-      const wash = op.preset.paint.mode === 'wash';
+      const erase = !op.smudge && op.preset.paint.op === 'erase';
+      const isCopy = !op.smudge && !erase && op.preset.paint.blendOp === 'copy';
+      const wash = !op.smudge && op.preset.paint.mode === 'wash';
       const hasMasking = Boolean(op.preset.maskingBrush && op.maskingDabs && (op.maskingCount ?? 0) > 0);
-      const blendOp = erase ? 'destination-out' : (op.preset.paint.blendOp ?? 'source-over');
+      const blendOp = erase ? 'destination-out' : (op.smudge ? 'source-over' : op.preset.paint.blendOp ?? 'source-over');
       const masked = (wash || erase) && !isCopy;
       const dynamics = op.preset.dynamics;
       // At native scale with no pan, an integer crop offset does not shift dab coverage.
@@ -110,7 +112,7 @@ export function buildPendingLayerOps(
         && hasDynamicWashOpacity(op.preset) && op.preset.tip.kind === 'procedural'
         && op.preset.texture?.mode !== 'lightness'
         && !(dynamics?.hue || dynamics?.saturation || dynamics?.value || dynamics?.darken);
-      const canReuseLive = canReuseWash || (!masked && op.preset.paint.op === 'blur');
+      const canReuseLive = canReuseWash || (!masked && (op.smudge || op.preset.paint.op === 'blur'));
       const fromLive = canReuseLive && op.livePreview ? {
         id: op.livePreview.id,
         incremental: buildLiveDabIncremental({ ...op, rebuildVersion: op.livePreview.rebuildVersion }, viewport),
@@ -131,6 +133,7 @@ export function buildPendingLayerOps(
               op.preset,
               op.color,
               {
+                smudge: op.smudge,
                 tipPixels: op.tipPixels,
                 texturePixels: op.texturePixels,
                 maskingTipPixels: op.maskingTipPixels,
@@ -241,18 +244,18 @@ export function buildLiveDabIncremental(
   viewport: Viewport,
 ): LiveIncremental {
   const { logicalScale, offsetX, offsetY } = viewportTransform(viewport);
-  const erase = input.preset.paint.op === 'erase';
-  const blur = input.preset.paint.op === 'blur';
-  const isCopy = !erase && input.preset.paint.blendOp === 'copy';
-  const wash = input.preset.paint.mode === 'wash';
+  const erase = !input.smudge && input.preset.paint.op === 'erase';
+  const blur = input.smudge || input.preset.paint.op === 'blur';
+  const isCopy = !input.smudge && !erase && input.preset.paint.blendOp === 'copy';
+  const wash = !input.smudge && input.preset.paint.mode === 'wash';
   const hasMaskingStream = Boolean(input.preset.maskingBrush && input.maskingDabs && (input.maskingCount ?? 0) > 0);
-  const useMaskedBuffer = (wash || erase || hasMaskingStream) && !isCopy;
-  const blendOp = !erase && !isCopy && input.preset.paint.blendOp && input.preset.paint.blendOp !== 'source-over'
+  const useMaskedBuffer = !input.smudge && (wash || erase || hasMaskingStream) && !isCopy;
+  const blendOp = !input.smudge && !erase && !isCopy && input.preset.paint.blendOp && input.preset.paint.blendOp !== 'source-over'
     ? input.preset.paint.blendOp
     : undefined;
-  // Wash+copy and masked+copy strokes draw directly onto #live; resetting rebuildVersion
-  // whenever counts grow makes FrameComposer reseed from base and recompute [0..count) once.
-  const needsFullResetPerGrowth = isCopy && (wash || hasMaskingStream);
+  // Additional mask dabs can change the coverage of earlier blur dabs. Replay
+  // those from the base pixels, just as for a masked or wash stroke in copy mode.
+  const needsFullResetPerGrowth = (isCopy && (wash || hasMaskingStream)) || (input.smudge && hasMaskingStream);
   const rebuildVersion = needsFullResetPerGrowth
     ? (((input.rebuildVersion ?? 0) * 1000003) ^ Math.imul(input.count, 65537) ^ (input.maskingCount ?? 0)) >>> 0
     : (input.rebuildVersion ?? 0);
@@ -304,6 +307,7 @@ export function buildLiveDabIncremental(
         input.preset,
         input.color,
         {
+          smudge: input.smudge,
           tipPixels: input.tipPixels,
           texturePixels: input.texturePixels,
           maskingTipPixels: input.maskingTipPixels,

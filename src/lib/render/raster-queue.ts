@@ -201,6 +201,7 @@ export class RasterWriteQueue {
       return {
         kind: 'dab',
         id: job.id,
+        smudge: job.dab.smudge,
         preset: job.dab.preset,
         color: job.dab.color,
         dabs: job.dab.dabs,

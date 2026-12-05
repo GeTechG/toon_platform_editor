@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { plugins } from '../plugins';
-import { defaultPanels, movePanelItem, toolItem, toolOpensBrush, type PanelLayout } from './panels';
+import { defaultPanels, movePanelItem, panelsForLayer, toolItem, toolOpensBrush, type PanelLayout } from './panels';
 import { DEFAULT_PRESET, presetPanels, presetUx } from './presets';
 import { HYSTERESIS, oneRowTop, phoneLayout, phoneTools, pickStep, railLiesFor, rowKeySize, toolRoom } from './small-screen';
 
@@ -43,9 +43,10 @@ describe('a phone draws toonop’s desktop', () => {
   // A phone has no shelf and no arranger (owner, 2026-10-18: «давай тогда уже
   // показывать все инструменты как есть»): every tool is in hand.
   it('a tool on the shelf is a tool like any other: behind the key for the other tools, or in the row where it fits', () => {
+    const vector = panelsForLayer(base, false);
     // toonop's own shelf: the bucket, the shapes, the distortion, the pixel brush.
-    expect(phoneLayout(base, base, keep).tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel']);
-    const wide = phoneLayout(base, base, { ...keep, room: 12 });
+    expect(phoneLayout(vector, base, keep).tools).toEqual(['tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel']);
+    const wide = phoneLayout(vector, base, { ...keep, room: 12 });
     expect(wide.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tool:feather', 'tool:mega-eraser', 'tool:drag', 'tool:lasso', 'tool:loop', 'tool:magnet', 'tool:bucket', 'tool:shapes', 'tool:distort', 'tool:pixel', 'tool-box', 'color-key']);
     // One the profile does not draw stays out.
     expect(phoneLayout(movePanelItem(bareShelf, 'tool:pipette', 'hidden'), base, keep).tools).not.toContain('tool:pipette');

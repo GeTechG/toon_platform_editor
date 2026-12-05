@@ -1072,6 +1072,7 @@
     readonly pointerId: number;
     readonly layer: Layer;
     readonly cell: CellMark;
+    readonly smudge: boolean;
     readonly preset: RasterBrushPresetBodyV1;
     readonly pinned: PinnedRasterStroke;
     readonly releasePin: () => void;
@@ -1648,6 +1649,7 @@
         incremental: buildLiveDabIncremental(
           {
             preset: activeDabSession.preset,
+            smudge: activeDabSession.smudge,
             color: activeDabSession.color,
             dabs: activeDabSession.interpolator.dabs(),
             count: activeDabSession.interpolator.count,
@@ -3217,7 +3219,9 @@
     }
     const dabEntry = editor.activeDabEntry;
     const dabPreset = dabEntry ? editor.activeDabPreset : null;
-    if (dabPreset?.paint.op === 'blur' && !canPreviewBlur()) {
+    const smudge = editor.tool === 'blur';
+    if (smudge && !dabPreset) return;
+    if ((smudge || dabPreset?.paint.op === 'blur') && !canPreviewBlur()) {
       showHint(t('canvas.blur_readback_blocked'));
       return;
     }
@@ -3262,6 +3266,7 @@
         pointerId: e.pointerId,
         layer: strokeLayer,
         cell: strokeCell,
+        smudge,
         preset: pinned.presetBody,
         pinned,
         releasePin,
@@ -3764,6 +3769,7 @@
         if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
           editor.commitRasterDabStroke(layerIdx, {
             preset: current.preset,
+            smudge: current.smudge,
             color: current.color,
             dabs: current.interpolator.snapshot(),
             count: current.interpolator.count,

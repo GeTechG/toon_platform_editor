@@ -1,5 +1,5 @@
 import type { Rect } from '../render/raster-paint';
-import { blurCanvasDabs, blurRgbaDabs, type BlurColorDeposit } from './blur';
+import { blurCanvasDabs, blurCanvasSamples, blurKernelRadius, blurRgbaDabs, blurRgbaSamples, type BlurColorDeposit, type MaskedBlurDab } from './blur';
 import { rasterMemoryBudgets } from './memory-tier';
 import {
   DAB_ANGLE,
@@ -105,6 +105,7 @@ export interface DabCanvasTarget {
 }
 
 export interface DabRenderExtraAssets {
+  readonly smudge?: boolean;
   readonly texturePixels?: DabTipPixels;
   readonly maskingTipPixels?: DabTipPixels;
   readonly maskingDabs?: Float32Array;
@@ -113,6 +114,8 @@ export interface DabRenderExtraAssets {
 }
 
 export interface Canvas2DDabRenderOptions {
+  /** Sample the active cel through the brush tip instead of depositing color. */
+  readonly smudge?: boolean;
   /** Decoded pixel data for `bitmap` or `pipe` tips (optional for `procedural`). */
   readonly tipPixels?: DabTipPixels;
   /** Decoded tiled texture pattern pixels for `preset.texture`. */
@@ -586,6 +589,10 @@ export function dabStreamBounds(
   options?: DabRangeBoundsOptions,
 ): Rect | null {
   const raw = dabRangeBounds(dabs, 0, count, tip, options);
+  return clipDabBounds(raw, sheet);
+}
+
+function clipDabBounds(raw: Rect | null, sheet: Pick<Rect, 'width' | 'height'>): Rect | null {
   if (!raw) return null;
   const x = Math.min(sheet.width, Math.max(0, Math.floor(raw.x)));
   const y = Math.min(sheet.height, Math.max(0, Math.floor(raw.y)));
@@ -1020,6 +1027,111 @@ interface StampDabTransform {
   readonly texturePixels?: DabTipPixels;
   readonly strokeSeed?: number;
   readonly blendOp?: BrushPaintBlendOp;
+  readonly coverage?: Float32Array;
+}
+
+function* smudgeFootprints(
+  dabs: Float32Array, from: number, to: number, sheet: Pick<Rect, 'width' | 'height'>,
+  preset: RasterBrushPresetBodyV1, options: DabRangeBoundsOptions,
+): Generator<Omit<MaskedBlurDab, 'coverage'> & { index: number }> {
+  const range = { ...options, minHeightPx: minDabHeightPx(preset) };
+  for (let index = from; index < to; index++) {
+    const at = index * DAB_STRIDE;
+    if (!(dabs[at + DAB_OPACITY] * dabs[at + DAB_FLOW] > 0)) continue;
+    const mask = clipDabBounds(dabRangeBounds(dabs, index, index + 1, preset.tip, range), sheet);
+    if (!mask) continue;
+    const kernelRadius = blurKernelRadius(dabs[at + DAB_SIZE], options.scale ?? 1);
+    yield {
+      index, mask, kernelRadius,
+      left: Math.max(0, mask.x - kernelRadius),
+      top: Math.max(0, mask.y - kernelRadius),
+      right: Math.min(sheet.width, mask.x + mask.width + kernelRadius),
+      bottom: Math.min(sheet.height, mask.y + mask.height + kernelRadius),
+    };
+  }
+}
+
+/** Include the filter's sampling halo around each tip. */
+export function smudgeDabBounds(
+  dabs: Float32Array, from: number, to: number, sheet: Pick<Rect, 'width' | 'height'>,
+  preset: RasterBrushPresetBodyV1, options: DabRangeBoundsOptions = {},
+): Rect | null {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const dab of smudgeFootprints(dabs, from, to, sheet, preset, options)) {
+    left = Math.min(left, dab.left);
+    top = Math.min(top, dab.top);
+    right = Math.max(right, dab.right);
+    bottom = Math.max(bottom, dab.bottom);
+  }
+  return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+}
+
+function* smudgeDabs(
+  dabs: Float32Array, from: number, to: number, sheet: Pick<Rect, 'width' | 'height'>,
+  preset: RasterBrushPresetBodyV1, options: Canvas2DDabRenderOptions,
+): Generator<MaskedBlurDab> {
+  const { scale = 1, offsetX = 0, offsetY = 0 } = options;
+  const maskBrush = preset.maskingBrush;
+  const strokeMask = smudgeStrokeMask(sheet, preset, options);
+  const unusedPixels = new Uint8ClampedArray(0);
+  let coverage = new Float32Array(0);
+  for (const { index, mask, ...sample } of smudgeFootprints(dabs, from, to, sheet, preset, options)) {
+    yield {
+      ...sample, mask,
+      coverage() {
+        const pixels = mask.width * mask.height;
+        if (coverage.length < pixels) coverage = new Float32Array(pixels);
+        else coverage.fill(0, 0, pixels);
+        stampDabsIntoRgba(unusedPixels, mask.width, mask.height, dabs, index, index + 1, preset, [0, 0, 0], options.tipPixels,
+          'build-up', false, {
+            ...options, offsetX: offsetX - mask.x / scale, offsetY: offsetY - mask.y / scale, coverage,
+          });
+        if (maskBrush) {
+          for (let y = 0; y < mask.height; y++) {
+            for (let x = 0; x < mask.width; x++) {
+              const index = y * mask.width + x;
+              if (coverage[index] <= 0) continue;
+              coverage[index] = applyMaskingCompositeOp(
+                coverage[index], maskingAlphaAt(strokeMask, mask.x + x, mask.y + y), maskBrush.compositeOp,
+              );
+            }
+          }
+        }
+        return coverage;
+      },
+    };
+  }
+}
+
+interface StrokeMask {
+  readonly rect: Rect;
+  readonly pixels: Uint8ClampedArray;
+}
+
+function smudgeStrokeMask(
+  sheet: Pick<Rect, 'width' | 'height'>, preset: RasterBrushPresetBodyV1, options: Canvas2DDabRenderOptions,
+): StrokeMask | undefined {
+  const maskPreset = preset.maskingBrush?.preset as RasterBrushPresetBodyV1 | undefined;
+  const { maskingDabs, maskingCount = 0, maskingTipPixels, scale = 1, offsetX = 0, offsetY = 0 } = options;
+  if (!maskPreset || !maskingDabs || maskingCount === 0) return;
+  const rect = dabStreamBounds(maskingDabs, maskingCount, sheet, maskPreset.tip, {
+    scale, offsetX, offsetY, minHeightPx: minDabHeightPx(maskPreset),
+  });
+  if (!rect) return;
+  const pixels = new Uint8ClampedArray(rect.width * rect.height * 4);
+  stampMaskingDabs(pixels, rect.width, rect.height, maskingDabs, maskingCount, maskPreset, maskingTipPixels, {
+    scale, offsetX: offsetX - rect.x / scale, offsetY: offsetY - rect.y / scale,
+  });
+  return { rect, pixels };
+}
+
+function maskingAlphaAt(mask: StrokeMask | undefined, x: number, y: number): number {
+  if (!mask) return 0;
+  const { rect, pixels } = mask;
+  const col = x - rect.x;
+  const row = y - rect.y;
+  if (col < 0 || row < 0 || col >= rect.width || row >= rect.height) return 0;
+  return pixels[(row * rect.width + col) * 4 + 3] / 255;
 }
 
 function stampDabsIntoRgba(
@@ -1069,6 +1181,7 @@ function stampDabsIntoRgba(
     ? resolveTextureStrokeOffset(texCfg, texMask.width, texMask.height, transform?.strokeSeed ?? 0)
     : [0, 0];
   let sampleOffsets: Float64Array | undefined;
+  const coverage = transform?.coverage;
 
   for (let i = fromIndex; i < toIndex; i++) {
     const o = i * DAB_STRIDE;
@@ -1267,7 +1380,9 @@ function stampDabsIntoRgba(
         const effectiveAlpha = tipAlpha * alphaScale;
         if (effectiveAlpha <= 0) continue;
 
-        if (erase) {
+        if (coverage) {
+          coverage[idx / 4] = clamp01(effectiveAlpha);
+        } else if (erase) {
           compositeDestinationOut(dst, idx, effectiveAlpha);
         } else {
           compositeBlendOp(dst, idx, sr, sg, sb, effectiveAlpha, blendOp);
@@ -1276,6 +1391,17 @@ function stampDabsIntoRgba(
     }
   }
   return avgOpacity;
+}
+
+function stampMaskingDabs(
+  pixels: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, count: number,
+  preset: RasterBrushPresetBodyV1, tipPixels: DabTipPixels | undefined,
+  transform: Pick<StampDabTransform, 'offsetX' | 'offsetY' | 'scale'>,
+): void {
+  const mode = preset.paint.mode === 'wash'
+    ? (hasDynamicWashOpacity(preset) ? 'wash-alpha-darken' : 'wash-accumulate')
+    : 'build-up';
+  stampDabsIntoRgba(pixels, width, height, dabs, 0, count, preset, [0, 0, 0], tipPixels, mode, false, transform);
 }
 
 function renderMaskedStrokePass(
@@ -1321,21 +1447,14 @@ function renderMaskedStrokePass(
 
   const maskScratch = new Uint8ClampedArray(width * height * 4);
   const maskPreset = maskCfg.preset as RasterBrushPresetBodyV1;
-  const maskMode = maskPreset.paint.mode === 'wash'
-    ? (hasDynamicWashOpacity(maskPreset) ? 'wash-alpha-darken' : 'wash-accumulate')
-    : 'build-up';
-  stampDabsIntoRgba(
+  stampMaskingDabs(
     maskScratch,
     width,
     height,
     extra.maskingDabs!,
-    0,
     extra.maskingCount!,
     maskPreset,
-    fgRgb,
     extra.maskingTipPixels,
-    maskMode,
-    false,
     {
       offsetX: mainTransform.offsetX,
       offsetY: mainTransform.offsetY,
@@ -1418,6 +1537,13 @@ export function renderBlurDabsToRgba(
   return blurRgbaDabs(target, width, height, dabs, fromIndex, toIndex, blurColorDeposit(preset, color), options);
 }
 
+export function renderSmudgeDabsToRgba(
+  target: Uint8ClampedArray, width: number, height: number, dabs: Float32Array, fromIndex: number, toIndex: number,
+  preset: RasterBrushPresetBodyV1, options: Canvas2DDabRenderOptions = {},
+): boolean {
+  return blurRgbaSamples(target, width, height, smudgeDabs(dabs, fromIndex, toIndex, { width, height }, preset, options));
+}
+
 /**
  * Pixel-exact software RGBA dab renderer implementing the canonical equations
  * for `build-up`, `wash`, `normal` (`paint.blendOp` / `source-over`),
@@ -1436,6 +1562,10 @@ export function renderDabsToRgba(
   washOpacityOverride?: number,
   extra?: DabRenderExtraAssets & Pick<Canvas2DDabRenderOptions, 'offsetX' | 'offsetY'>,
 ): void {
+  if (extra?.smudge) {
+    renderSmudgeDabsToRgba(target, width, height, dabs, fromIndex, toIndex, preset, { ...extra, tipPixels });
+    return;
+  }
   if (preset.paint.op === 'blur') {
     renderBlurDabsToRgba(target, width, height, dabs, fromIndex, toIndex, preset, color, extra);
     return;
@@ -2540,6 +2670,13 @@ export function renderDabsToCanvas2D(
   color: string,
   options: Canvas2DDabRenderOptions = {},
 ): void {
+  if (options.smudge) {
+    const { canvas } = ctx;
+    if (!canvas) return;
+    const stream = smudgeDabs(dabs, fromIndex, toIndex, canvas, preset, options);
+    blurCanvasSamples(ctx, stream, fromIndex, toIndex, undefined, options.retainBlurWork);
+    return;
+  }
   if (preset.paint.op === 'blur') {
     renderBlurDabsToCanvas2D(ctx, dabs, fromIndex, toIndex, preset, color, options);
     return;

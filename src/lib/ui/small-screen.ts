@@ -98,9 +98,9 @@ export function pickStep(current: LayoutStep, full: Room, view: Room, tablet = f
  * draws it as a tool key (Multator); elsewhere it sits by the palette and a
  * held finger does its work.
  */
-export function phoneTools(ux: { tools: readonly string[]; pipetteOffRail: boolean }): string[] {
+export function phoneTools(ux: { tools: readonly string[]; pipetteOffRail: boolean }, raster = false): string[] {
   const primary = ux.tools.find((tool) => toolSpec(tool)?.stroke) ?? 'pencil';
-  return [primary, 'eraser', ...(ux.pipetteOffRail ? [] : ['pipette'])];
+  return [primary, 'eraser', ...(raster ? ['blur'] : []), ...(ux.pipetteOffRail ? [] : ['pipette'])];
 }
 
 /** A phone's cut: what its row of keys is made from. */

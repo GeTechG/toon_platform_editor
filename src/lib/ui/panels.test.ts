@@ -98,7 +98,7 @@ describe('every tool is its own item', () => {
 
   test('the studio rail is the tools, one after another, then the save key', () => {
     const left = defaultPanels().left;
-    expect(left.slice(0, 3)).toEqual([toolItem('pencil'), toolItem('eraser'), toolItem('feather')]);
+    expect(left.slice(0, 4)).toEqual([toolItem('pencil'), toolItem('eraser'), toolItem('blur'), toolItem('feather')]);
     expect(left).toContain('save');
   });
 
@@ -232,7 +232,7 @@ describe('the default layouts', () => {
     expect(studio.float).toEqual([]);
     expect(studio.hidden.slice().sort()).toEqual([
       'color', 'brush-sizes', 'delete-frame', 'copy', 'paste', 'merge',
-      toolItem('pixel'), toolItem('distort'), toolItem('bucket'), toolItem('shapes'), 'drafts', 'palette', 'brush', 'brush-key', 'brush-rail', 'color-key',
+      toolItem('pixel'), toolItem('distort'), toolItem('bucket'), toolItem('shapes'), toolItem('blur'), 'drafts', 'palette', 'brush', 'brush-key', 'brush-rail', 'color-key',
     ].sort());
   });
 
@@ -248,6 +248,7 @@ describe('the default layouts', () => {
     expect(toolOpensBrush(defaultPanels(), 'pencil')).toBe(false);
     expect(toolOpensBrush(movePanelItem(studio, 'brush-key', 'top'), 'pencil')).toBe(false);
     expect(toolOpensBrush(movePanelItem(studio, 'brush-sizes', 'left'), 'pencil')).toBe(false);
+    expect(toolOpensBrush(movePanelItem(studio, 'brush-sizes', 'left'), 'blur')).toBe(true);
   });
 
   test('the sliders beside the canvas are not the brush box: a tool pressed again still opens it', () => {

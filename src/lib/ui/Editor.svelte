@@ -324,7 +324,7 @@
   const cut = $derived(
     compact
       ? phoneLayout(layerPanels, presetPanels(DEFAULT_PRESET), {
-          tools: phoneTools(editor.ux),
+          tools: phoneTools(editor.ux, editor.activeLayerIsRaster),
           tall,
           // «Отправить», «⋯» and the colour; lying down, undo and redo and the
           // transport's six too: a frame, back, play, on, the onion skin, the sound.

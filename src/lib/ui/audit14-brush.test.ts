@@ -89,7 +89,7 @@ describe('подсказка ушедшего заголовка не всплы
   // удалении, Safari не фокусирует кнопку по нажатию). Вернулся к карандашу —
   // подсказка уже открыта, хотя её никто не нажимал.
   it('закрывается, когда её заголовок исчез', () => {
-    expect(panel).toMatch(/if \(!editor\.brushSmooths && openNote !== t\('brush\.thickness'\) && openNote !== t\('brush\.opacity'\)\) openNote = null;/);
+    expect(panel).toMatch(/if \(!editor\.brushSmooths && openNote !== t\('brush\.thickness'\) && openNote !== strength\) openNote = null;/);
     expect(panel).toMatch(/if \(!editor\.brushPaints && openNote === t\('brush\.opacity'\)\) openNote = null;/);
   });
 });

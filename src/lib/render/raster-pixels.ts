@@ -1,6 +1,6 @@
 import decodeWebp from '@jsquash/webp/decode';
 import encodeWebp from '@jsquash/webp/encode';
-import { dabStreamBounds, minDabHeightPx, renderBlurDabsToRgba, renderDabsToRgba } from '../raster-brushes/renderer';
+import { dabStreamBounds, minDabHeightPx, renderBlurDabsToRgba, renderDabsToRgba, renderSmudgeDabsToRgba } from '../raster-brushes/renderer';
 import type { DabStrokeCommitPayload, Rect } from './raster-paint';
 
 export interface RasterDabPixelJob {
@@ -72,6 +72,19 @@ async function prepareRasterDabPixels(job: RasterDabPixelJob): Promise<Uint8Clam
   const { area, source, stroke } = job;
   const { dabs, count, preset, color, tipPixels, opacity } = stroke;
   const transform = { offsetX: -area.x, offsetY: -area.y };
+  if (stroke.smudge) {
+    const pixels = await readRasterPixelArea(area, source);
+    const changed = renderSmudgeDabsToRgba(pixels, area.width, area.height, dabs, 0, count, preset, {
+      ...transform,
+      tipPixels,
+      texturePixels: stroke.texturePixels,
+      maskingTipPixels: stroke.maskingTipPixels,
+      maskingDabs: stroke.maskingDabs,
+      maskingCount: stroke.maskingCount,
+      strokeSeed: stroke.strokeSeed,
+    });
+    return changed ? pixels : null;
+  }
   if (preset.paint.op === 'blur') {
     const pixels = await readRasterPixelArea(area, source);
     return renderBlurDabsToRgba(pixels, area.width, area.height, dabs, 0, count, preset, color, transform) ? pixels : null;

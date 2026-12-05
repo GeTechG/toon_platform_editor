@@ -535,6 +535,7 @@ export function anyToolVisible(layout: PanelLayout): boolean {
 const RASTER_BUILTIN_TOOLS = new Set([
   'pencil',
   'eraser',
+  'blur',
   'feather',
   'bucket',
   'shapes',
@@ -573,14 +574,13 @@ export function resolveRasterBrushEntry(
  * so flood fill is immediately at hand.
  */
 export function panelsForLayer(layout: PanelLayout, raster: boolean): PanelLayout {
-  if (!raster) {
-    return layout;
-  }
+  const blurId = toolItem('blur');
+  if (!raster && !slotOf(layout, blurId)) return layout;
   const keep = (id: string): boolean => {
     const tool = toolOfItem(id);
-    return tool === null || isRasterTool(tool);
+    return raster ? tool === null || isRasterTool(tool) : id !== blurId;
   };
-  const filtered: PanelLayout = {
+  let filtered: PanelLayout = {
     left: layout.left.filter(keep),
     right: layout.right.filter(keep),
     top: layout.top.filter(keep),
@@ -588,13 +588,24 @@ export function panelsForLayer(layout: PanelLayout, raster: boolean): PanelLayou
     float: layout.float.filter(keep),
     hidden: layout.hidden.filter(keep),
   };
+  if (!raster) return filtered;
+  const blur = slotOf(filtered, blurId);
+  if (!blur || blur.slot === 'hidden') {
+    const drawingKey = ['eraser', 'pencil']
+      .map((tool) => slotOf(filtered, toolItem(tool)))
+      .find((at) => at && at.slot !== 'hidden' && at.slot !== 'float');
+    const slot = drawingKey?.slot ?? toolSlot(filtered) ?? toolSlot(layout) ?? 'left';
+    const index = drawingKey ? drawingKey.index + 1 : 0;
+    filtered = movePanelItem(filtered, blurId, slot, index);
+  }
   const bucketId = toolItem('bucket');
   if (!filtered.hidden.includes(bucketId)) {
     return filtered;
   }
   const slot = toolSlot(filtered) ?? toolSlot(layout) ?? 'left';
   const items = itemsOf(filtered, slot);
-  const anchor = items.indexOf(toolItem('feather'));
+  const feather = items.indexOf(toolItem('feather'));
+  const anchor = feather >= 0 ? feather : items.indexOf(blurId);
   const at = anchor >= 0
     ? anchor + 1
     : (() => {
@@ -664,11 +675,12 @@ export function visibleTools(layout: PanelLayout): string[] {
  * tool that draws, and only where the arrangement places no brush control of
  * its own — the box, its key, the row of dots: there the brush is already on
  * a panel, and a reference preset's keys stay as the reference had them.
+ * Blur always opens its picker and strength settings from its own key.
  */
 export function toolOpensBrush(layout: PanelLayout, tool: string): boolean {
   const spec = toolSpec(tool);
   return !!spec && !spec.help
-    && ['brush', 'brush-key', 'brush-sizes'].every((id) => !panelItemVisible(layout, id));
+    && (tool === 'blur' || ['brush', 'brush-key', 'brush-sizes'].every((id) => !panelItemVisible(layout, id)));
 }
 
 /** Whether the item is drawn at all. */

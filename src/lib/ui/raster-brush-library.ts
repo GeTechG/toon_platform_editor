@@ -3,6 +3,7 @@ import type { IconName } from './Icon.svelte';
 import { BASIC_RASTER_BRUSH_IDS } from '../raster-brushes/builtins';
 import type { DabRasterBrushEntry, GeometryRasterBrushEntry, RasterBrushEntry } from '../raster-brushes/registry';
 import type { RasterBrushSource } from '../raster-brushes/schema';
+import { isDabEntryCompatibleWithTool } from '../raster-brushes/selection';
 
 export type RasterBrushCategoryId =
   | 'recent'
@@ -82,7 +83,7 @@ function classifyGeometryForm(entry: GeometryRasterBrushEntry): RasterBrushForm[
 
 /**
  * Builds the deduplicated list of brush forms for the active drawing tool
- * (`pencil` or `eraser`). Each classic `(Кисть, Ластик)` twin pair collapses
+ * (`pencil`, `eraser`, or `blur`). Each classic `(Кисть, Ластик)` twin pair collapses
  * into one shape mapped to the active tool, and built-in dab shapes work for
  * both painting and erasing without duplicate entries.
  */
@@ -98,7 +99,7 @@ export function buildRasterBrushForms(
   for (const entry of entries) {
     if (entry.hostOp === 'dab') {
       if (HIDDEN_DUPLICATE_DAB_IDS.has(entry.id)) continue;
-      if (isEraser && entry.preset.paint.op === 'blur') continue;
+      if (!isDabEntryCompatibleWithTool(entry, tool)) continue;
       forms.push({
         id: entry.id,
         label: getRasterBrushLabel(entry),
@@ -114,7 +115,7 @@ export function buildRasterBrushForms(
       continue;
     }
 
-    if (EXCLUDED_GEOMETRY_TOOLS.has(entry.toolId)) continue;
+    if (tool === 'blur' || EXCLUDED_GEOMETRY_TOOLS.has(entry.toolId)) continue;
     if (Object.hasOwn(oppositeClassic, entry.toolId)) continue;
 
     const classicMeta = Object.hasOwn(activeClassic, entry.toolId)

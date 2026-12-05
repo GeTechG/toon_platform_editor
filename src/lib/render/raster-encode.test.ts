@@ -60,17 +60,31 @@ it('preserves the original RGBA samples through a lossless dab commit', async ()
   expect([...decoded.data.subarray(hiddenPixel, hiddenPixel + 8)]).toEqual([231, 17, 181, 0, 39, 71, 110, 137]);
 });
 
-it('keeps an off-stroke translucent pixel byte-for-byte when saving a blur stroke', async () => {
+it.each([
+  ['round filter', false, false, (brush: RasterBrushPresetBodyV1) => brush.paint.op === 'blur'],
+  ['selected brush', true, false, (brush: RasterBrushPresetBodyV1) => brush.id === 'dab-soft-round'],
+  ['compound brush', true, true, (brush: RasterBrushPresetBodyV1) => brush.id === 'dab-soft-round'],
+] as const)('saves local blur with the %s and preserves off-stroke color', async (_kind, smudge, masked, matches) => {
   const width = 48;
   const height = 24;
   const original = new Uint8ClampedArray(width * height * 4);
   const remote = [237, 21, 183, 37];
+  const transparentInHalo = [231, 17, 181, 0];
+  original.set([11, 23, 71, 255], (2 * width + 2) * 4);
+  original.set(transparentInHalo, (4 * width + 4) * 4);
   original.set(remote, (10 * width + 46) * 4);
   original.set([248, 69, 31, 255], (10 * width + 10) * 4);
-  const bytes = await encodeLosslessWebp(width, height, original);
+  const bytes = await encodeWebp({ width, height, data: original } as ImageData, { lossless: 1, exact: 1 });
   const asset = new Blob([new Uint8Array(bytes)], { type: 'image/webp' });
   const previous = { x: 0, y: 0, width, height, hash: 'a'.repeat(64) };
-  const preset = BUILTIN_DAB_PRESETS.find((brush) => brush.paint.op === 'blur')!;
+  const base = BUILTIN_DAB_PRESETS.find(matches)!;
+  const squareMask: RasterBrushPresetBodyV1 = {
+    ...base,
+    tip: { kind: 'procedural', shape: 'square', hardness: 1, aspect: 1, angleDeg: 0, anchor: [0.5, 0.5], antiAlias: false },
+  };
+  const preset: RasterBrushPresetBodyV1 = masked
+    ? { ...base, maskingBrush: { preset: squareMask, compositeOp: 'multiply', useMasterSize: false, masterSizeCoeff: 1 } }
+    : base;
   const dabs = new Float32Array(DAB_STRIDE);
   dabs[DAB_X] = 10;
   dabs[DAB_Y] = 10;
@@ -78,14 +92,24 @@ it('keeps an off-stroke translucent pixel byte-for-byte when saving a blur strok
   dabs[DAB_OPACITY] = 1;
   dabs[DAB_FLOW] = 1;
   dabs[DAB_HARDNESS] = 1;
+  const maskingDabs = masked ? dabs.slice() : undefined;
+  if (maskingDabs) maskingDabs[DAB_SIZE] = 2;
   const result = await paintRasterDabs(
     { width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE },
-    previous, { preset, dabs, count: 1, color: '#0000ff' }, undefined, async () => asset,
+    previous, { preset, dabs, count: 1, color: '#0000ff', smudge, maskingDabs, maskingCount: masked ? 1 : 0 },
+    undefined, async () => asset,
   );
   if (!result.changed || !result.blob || !result.cel) throw new Error('Expected a changed cel');
   const decoded = await decodeWebp(await result.blob.arrayBuffer());
-  const offset = ((10 - result.cel.y) * decoded.width + 46 - result.cel.x) * 4;
-  expect([...decoded.data.subarray(offset, offset + 4)]).toEqual(remote);
+  const { cel } = result;
+  const pixel = (x: number, y: number) => {
+    const offset = ((y - cel.y) * decoded.width + x - cel.x) * 4;
+    return [...decoded.data.subarray(offset, offset + 4)];
+  };
+  expect(pixel(10, 10)).toEqual([248, 69, 31, 28]);
+  expect(pixel(11, 10)).toEqual(masked ? [0, 0, 0, 0] : [248, 69, 31, 28]);
+  expect(pixel(4, 4)).toEqual(transparentInHalo);
+  expect(pixel(46, 10)).toEqual(remote);
 });
 
 it.each([

@@ -21,7 +21,7 @@ import {
   type RasterQueueJob,
 } from '../render/raster-queue';
 import type { PendingRasterOp } from '../render/raster-pending-ops';
-import { DEFAULT_RASTER_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
+import { DEFAULT_RASTER_BRUSH_ID, DEFAULT_SMUDGE_BRUSH_ID, rasterBrushes } from '../raster-brushes/builtins';
 import type { BrushPackCatalogEntry } from '../raster-brushes/catalog';
 import { BrushImportWorkerClient } from '../raster-brushes/import/import-client';
 import {
@@ -61,6 +61,7 @@ import {
 import {
   isDabEntryCompatibleWithTool,
   isNonBrushRasterTool,
+  isLegacyBuiltinBlurBrush,
   mapGeometryToolSelection,
   nextPendingHydratedPreferredTool,
   planHydratedRasterBrushActivation,
@@ -337,6 +338,7 @@ import { whenYes, type Answer } from './ask';
  * traits instead of reading them off its name.
  */
 export type Tool = string;
+type DabOverrides = Record<string, { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }>;
 
 /**
  * Steps kept inside one transform session. A drag writes one per pointermove,
@@ -435,7 +437,8 @@ export class EditorState {
   /** Reactive bump whenever decoded bitmap/pipe tips change. */
   rasterTipsVersion = $state(0);
   /** Session-level quick slider overrides per dab preset ID (size, opacity, flow, hardness, spacing). */
-  dabOverrides = $state<Record<string, { size?: number; opacity?: number; flow?: number; hardness?: number; spacing?: number }>>({});
+  private paintDabOverrides = $state<DabOverrides>({});
+  private smudgeDabOverrides = $state<DabOverrides>({});
   private rasterBrushMemory: RasterBrushToolMemory = {
     lastPaintId: DEFAULT_RASTER_BRUSH_ID,
     lastEraseId: 'geometry:eraser',
@@ -814,7 +817,7 @@ export class EditorState {
   get availableTools(): Tool[] {
     if (this.noShelf) {
       const all = toolOrder();
-      return this.activeLayerIsRaster ? all.filter(isRasterTool) : all;
+      return this.activeLayerIsRaster ? all.filter(isRasterTool) : all.filter((tool) => tool !== 'blur');
     }
     return visibleTools(this.activePanels);
   }
@@ -1069,7 +1072,8 @@ export class EditorState {
     this.pendingHydratedBrushId = null;
     this.pendingHydratedFallbackTool = null;
     this.pendingHydratedPreferredTool = null;
-    const resolved = resolveRestoredRasterBrushId(requested, rasterBrushes, true, DEFAULT_RASTER_BRUSH_ID);
+    const fallbackId = this.tool === 'blur' ? DEFAULT_SMUDGE_BRUSH_ID : DEFAULT_RASTER_BRUSH_ID;
+    const resolved = resolveRestoredRasterBrushId(requested, rasterBrushes, true, fallbackId);
     if (this.rasterBrushId === requested) {
       this.rasterBrushId = resolved.brushId;
       const entry = rasterBrushes.get(resolved.brushId);
@@ -1083,6 +1087,7 @@ export class EditorState {
           isEligibleRasterTool: isRasterTool,
         });
         if (hydrationPlan.activate && hydrationPlan.plan) {
+          if (isLegacyBuiltinBlurBrush(entry)) this.rasterBrushId = DEFAULT_SMUDGE_BRUSH_ID;
           this.syncingRasterBrush = true;
           try {
             if (hydrationPlan.plan.brushType) this.brushType = hydrationPlan.plan.brushType;
@@ -1108,7 +1113,7 @@ export class EditorState {
     this.resolvePendingHydratedBrush();
     // Cross-tab removal fallback (F5): if active brush disappeared from store, fall back safely.
     if (!this.pendingHydratedBrushId && !rasterBrushes.get(this.rasterBrushId)) {
-      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
+      this.fallbackRemovedRasterBrush(this.rasterBrushId);
     }
     const active = this.activeDabPreset;
     if (active && active.tip.kind !== 'procedural') {
@@ -1273,8 +1278,7 @@ export class EditorState {
       pinnedAssetHashes: () => this.pinnedBrushAssetHashes(),
     });
     if (res.removedPresetIds.includes(this.rasterBrushId) || !rasterBrushes.get(this.rasterBrushId)) {
-      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
-      this.persistUiConfig();
+      this.fallbackRemovedRasterBrush(this.rasterBrushId);
     }
     if (res.removedPresetIds.includes(this.rasterBrushMemory.lastPaintId)) {
       this.rasterBrushMemory.lastPaintId = DEFAULT_RASTER_BRUSH_ID;
@@ -1311,12 +1315,18 @@ export class EditorState {
   }
 
   private fallbackRemovedRasterBrush(id: string): void {
-    if (Object.hasOwn(this.dabOverrides, id)) {
-      const { [id]: _removed, ...rest } = this.dabOverrides;
-      this.dabOverrides = rest;
+    if (Object.hasOwn(this.paintDabOverrides, id)) {
+      const { [id]: _removed, ...rest } = this.paintDabOverrides;
+      this.paintDabOverrides = rest;
+    }
+    if (Object.hasOwn(this.smudgeDabOverrides, id)) {
+      const { [id]: _removed, ...rest } = this.smudgeDabOverrides;
+      this.smudgeDabOverrides = rest;
     }
     if (this.rasterBrushId === id || !rasterBrushes.get(this.rasterBrushId)) {
-      const fallbackId = this.tool === 'eraser' ? 'geometry:eraser' : DEFAULT_RASTER_BRUSH_ID;
+      const fallbackId = this.tool === 'blur'
+        ? DEFAULT_SMUDGE_BRUSH_ID
+        : this.tool === 'eraser' ? 'geometry:eraser' : DEFAULT_RASTER_BRUSH_ID;
       const fallbackEntry = rasterBrushes.resolve(fallbackId, DEFAULT_RASTER_BRUSH_ID);
       this.rasterBrushId = fallbackEntry?.id ?? DEFAULT_RASTER_BRUSH_ID;
       if (fallbackEntry?.hostOp === 'geometry') {
@@ -1428,7 +1438,11 @@ export class EditorState {
     void this.pluginsVersion;
     void this.rasterBrushesVersion;
     this.syncPluginsToRasterBrushes();
-    return rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID) ?? null;
+    const entry = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID);
+    if (this.tool === 'blur' && !isDabEntryCompatibleWithTool(entry, 'blur')) {
+      return rasterBrushes.get(DEFAULT_SMUDGE_BRUSH_ID) ?? null;
+    }
+    return entry ?? null;
   }
 
   /** Active `dab` brush entry when on a raster layer using a `dab` preset with a matching paint/erase tool. */
@@ -1440,6 +1454,15 @@ export class EditorState {
 
   get isDabBrushActive(): boolean {
     return this.activeDabEntry !== null;
+  }
+
+  private get dabOverrides(): DabOverrides {
+    return this.tool === 'blur' ? this.smudgeDabOverrides : this.paintDabOverrides;
+  }
+
+  private set dabOverrides(overrides: DabOverrides) {
+    if (this.tool === 'blur') this.smudgeDabOverrides = overrides;
+    else this.paintDabOverrides = overrides;
   }
 
   /** Active `dab` preset with quick slider overrides and active paint/erase op applied (for live preview & commit). */
@@ -1684,7 +1707,7 @@ export class EditorState {
     const resolved = rasterBrushes.resolve(id, DEFAULT_RASTER_BRUSH_ID);
     if (!resolved) return;
     if (resolved.hostOp === 'dab' && resolved.preset.paint.op === 'blur' && !this.activeLayerIsRaster) return;
-    const useFormTool = this.activeLayerIsRaster && (this.tool === 'pencil' || this.tool === 'eraser');
+    const useFormTool = this.activeLayerIsRaster && (this.tool === 'pencil' || this.tool === 'eraser' || this.tool === 'blur');
     const plan = useFormTool
       ? planRasterBrushFormActivation(resolved, this.tool, isRasterTool)
       : planRasterBrushActivation(resolved, isRasterTool);
@@ -1700,7 +1723,7 @@ export class EditorState {
       this.pendingHydratedBrushId = null;
       this.pendingHydratedFallbackTool = null;
       this.pendingHydratedPreferredTool = null;
-      this.rasterBrushId = resolved.id;
+      this.rasterBrushId = isLegacyBuiltinBlurBrush(resolved) ? DEFAULT_SMUDGE_BRUSH_ID : resolved.id;
       rememberRasterBrushSelection(resolved, this.rasterBrushMemory, plan.tool);
       if (resolved.hostOp === 'dab' && referencedAssetHashes(resolved.preset).length > 0) {
         void this.ensureRasterBrushTipReady(resolved.preset);
@@ -1746,6 +1769,7 @@ export class EditorState {
     if (tool === this.tool) {
       return;
     }
+    if (tool === 'blur' && !this.activeLayerIsRaster) return;
     const prevTool = this.tool;
     toolSpec(prevTool)?.deactivate?.(this.pluginHost());
     this.closePluginWindow();
@@ -2482,6 +2506,7 @@ export class EditorState {
 
   /** On raster layers, only raster-capable tools answer; otherwise the pen and mega-eraser answer only on the panel. */
   commandHere(id: string): boolean {
+    if (id === toolCommand('blur') && !this.activeLayerIsRaster) return false;
     if (id.startsWith('tool:') && this.activeLayerIsRaster) {
       return this.availableTools.includes(id.slice('tool:'.length));
     }
@@ -2801,7 +2826,7 @@ export class EditorState {
         }
         const explicitPreHydrationTool = restored.pendingHydrationId !== null
           && this.activeLayerIsRaster
-          && (saved.tool === 'pencil' || saved.tool === 'eraser')
+          && (saved.tool === 'pencil' || saved.tool === 'eraser' || saved.tool === 'blur')
           && isRasterTool(saved.tool)
           ? saved.tool
           : undefined;
@@ -2814,7 +2839,8 @@ export class EditorState {
         this.pendingHydratedFallbackTool = restored.pendingHydrationId !== null && this.activeLayerIsRaster && !isNonBrushRasterTool(this.tool)
           ? this.tool
           : null;
-        this.pendingHydratedPreferredTool = restored.pendingHydrationId !== null && (saved.tool === 'pencil' || saved.tool === 'eraser')
+        this.pendingHydratedPreferredTool = restored.pendingHydrationId !== null
+          && (saved.tool === 'pencil' || saved.tool === 'eraser' || saved.tool === 'blur')
           ? saved.tool
           : null;
         const entry = rasterBrushes.get(restored.brushId);
@@ -2822,7 +2848,7 @@ export class EditorState {
           rememberRasterBrushSelection(
             entry,
             this.rasterBrushMemory,
-            this.tool === 'pencil' || this.tool === 'eraser' ? this.tool : undefined,
+            this.tool === 'pencil' || this.tool === 'eraser' || this.tool === 'blur' ? this.tool : undefined,
           );
         }
       } finally {
@@ -4724,7 +4750,7 @@ export class EditorState {
     this.dropGhostKeys();
     this.syncPluginsToRasterBrushes();
     if (!this.pendingHydratedBrushId && !rasterBrushes.get(this.rasterBrushId)) {
-      this.rasterBrushId = rasterBrushes.resolve(this.rasterBrushId, DEFAULT_RASTER_BRUSH_ID)?.id ?? DEFAULT_RASTER_BRUSH_ID;
+      this.fallbackRemovedRasterBrush(this.rasterBrushId);
     }
     this.pluginsVersion++;
     this.rasterBrushesVersion++;

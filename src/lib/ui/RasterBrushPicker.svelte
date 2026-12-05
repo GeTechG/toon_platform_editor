@@ -58,7 +58,8 @@
   const forms = $derived(buildRasterBrushForms(options, editor.tool));
   const activeFormId = $derived(resolveActiveFormId(active?.id, forms));
   const activeForm = $derived(forms.find((f) => f.id === activeFormId) ?? null);
-  const categories = $derived(buildRasterBrushCategories(forms, recentIds, packNames));
+  const categories = $derived(buildRasterBrushCategories(forms, recentIds, packNames)
+    .filter((category) => editor.tool !== 'blur' || category.id !== 'classic'));
   const effectiveCategory = $derived(
     categories.some((c) => c.id === selectedCategory) ? selectedCategory : 'all',
   );

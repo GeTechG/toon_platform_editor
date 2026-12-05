@@ -47,6 +47,7 @@ const TOONOP_BRUSH: PluginPrimitive = {
 const TOOLS: Readonly<Record<string, PluginTool>> = {
   pencil: { icon: 'brush', title: t('tool.pencil.title'), label: t('tool.pencil.label'), key: 'B', stroke: PENCIL },
   eraser: { icon: 'eraser', title: t('tool.eraser.title'), label: t('tool.eraser.label'), key: 'E', stroke: ERASER },
+  blur: { icon: 'blur', title: t('tool.blur.title'), label: t('tool.blur.label'), key: '' },
   feather: {
     icon: 'feather',
     title: t('tool.feather.title'),
