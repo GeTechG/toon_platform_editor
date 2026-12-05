@@ -3,6 +3,7 @@ import { FIXED_POINT_SCALE } from '../format/constants';
 import type { RasterCel } from '../format/types';
 import type { Box, Matrix } from '../model/geom';
 import { admitsBucketSheet } from '../raster-brushes/memory-tier';
+import type { SelectionAdjustment } from '../tools/lasso';
 import type { Canvas2DLike } from './canvas2d';
 import { RasterMemoryLimitError } from './raster-paint';
 import { alphaBounds, cropRgba, readRasterPixelArea } from './raster-pixels';
@@ -50,6 +51,7 @@ export async function prepareRasterSelection(
   box: Box,
   loop?: readonly number[],
   paste?: RasterPiece,
+  adjustments?: readonly SelectionAdjustment[],
 ): Promise<RasterSelection> {
   if (!source) return { base: null, lifted: paste ?? null };
   const { x, y, width, height, hash } = source;
@@ -62,7 +64,7 @@ export async function prepareRasterSelection(
   const piece = { box: original, pixels: await readRasterPixelArea(original, { rect: original, blob }) };
   if (paste) return { base: withPreview(piece), lifted: paste, source };
   if (!loop) return { base: null, lifted: withPreview(piece), source };
-  const part = area && partitionRasterPixels(piece, area, loop);
+  const part = area && partitionRasterPixels(piece, area, loop, adjustments);
   const lifted = part && cropPiece(part);
   return {
     base: lifted ? withPreview(piece) : null,

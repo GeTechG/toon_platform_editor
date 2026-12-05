@@ -1,5 +1,6 @@
 import { FIXED_POINT_SCALE } from '../format/constants';
 import { applyMatrix, type Box, type Matrix } from '../model/geom';
+import type { SelectionAdjustment } from '../tools/lasso';
 
 export interface RasterPixels {
   /** Native sheet pixels. */
@@ -30,28 +31,53 @@ export function rasterIntersection(a: Box, b: Box): Box | null {
   return width > 0 && height > 0 ? { x, y, width, height } : null;
 }
 
-/** Lift pixel centers inside the even-odd polygon, leaving every exterior byte alone. */
+function scanCrossings(loop: readonly number[], center: number, crossings: number[]): void {
+  crossings.length = 0;
+  for (let i = 0, j = loop.length - 2; i < loop.length; j = i, i += 2) {
+    const yi = loop[i + 1];
+    const yj = loop[j + 1];
+    if ((yi > center) !== (yj > center)) {
+      const x = (loop[i] + (center - yi) * (loop[j] - loop[i]) / (yj - yi)) / FIXED_POINT_SCALE;
+      crossings.push(Math.ceil(x - 0.5));
+    }
+  }
+  crossings.sort((a, b) => a - b);
+}
+
+/** Lift selected pixel centers, leaving every exterior byte alone. */
 export function partitionRasterPixels(
   original: RasterPixels, area: Box, loop: readonly number[],
+  adjustments: readonly SelectionAdjustment[] = [],
 ): RasterPixels | null {
   const lifted = new Uint8ClampedArray(area.width * area.height * 4);
+  const mask = adjustments.length ? new Uint8Array(area.width) : null;
   let hasInk = false;
   const crossings: number[] = [];
+  const writeMask = (mask: Uint8Array, value: number) => {
+    for (let i = 0; i + 1 < crossings.length; i += 2) {
+      const from = Math.max(0, crossings[i] - area.x);
+      const end = Math.min(area.width, crossings[i + 1] - area.x);
+      if (from < end) mask.fill(value, from, end);
+    }
+  };
   for (let y = area.y; y < area.y + area.height; y++) {
     const center = (y + 0.5) * FIXED_POINT_SCALE;
-    crossings.length = 0;
-    for (let i = 0, j = loop.length - 2; i < loop.length; j = i, i += 2) {
-      const yi = loop[i + 1];
-      const yj = loop[j + 1];
-      if ((yi > center) !== (yj > center)) {
-        crossings.push((loop[i] + (center - yi) * (loop[j] - loop[i]) / (yj - yi)) / FIXED_POINT_SCALE);
+    scanCrossings(loop, center, crossings);
+    if (mask) {
+      mask.fill(0);
+      writeMask(mask, 1);
+      for (const { operation, loop } of adjustments) {
+        scanCrossings(loop, center, crossings);
+        writeMask(mask, operation === 'add' ? 1 : 0);
       }
+      crossings.length = 0;
+      crossings.push(area.x, area.x + area.width);
     }
-    crossings.sort((a, b) => a - b);
     for (let i = 0; i + 1 < crossings.length; i += 2) {
-      const from = Math.max(area.x, Math.ceil(crossings[i] - 0.5));
-      const end = Math.min(area.x + area.width, Math.ceil(crossings[i + 1] - 0.5));
+      const from = Math.max(area.x, crossings[i]);
+      const end = Math.min(area.x + area.width, crossings[i + 1]);
       for (let x = from; x < end; x++) {
+        if (mask && !mask[x - area.x]) continue;
         const src = 4 * ((y - original.box.y) * original.box.width + x - original.box.x);
         if (original.pixels[src + 3] === 0) continue;
         const dst = 4 * ((y - area.y) * area.width + x - area.x);

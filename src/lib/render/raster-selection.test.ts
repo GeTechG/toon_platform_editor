@@ -15,6 +15,21 @@ it('lifts pixels whose centers are inside the outline and preserves the original
   expect(Array.from(original.pixels)).toEqual([0, 0, 0, 0, 15, 60, 220, 255, 60, 10, 40, 75]);
 });
 
+it('adds and subtracts from the original raster pixels in contour order', () => {
+  const original = {
+    box: { x: 10, y: 0, width: 5, height: 1 },
+    pixels: new Uint8ClampedArray([1, 0, 0, 25, 2, 0, 0, 50, 3, 0, 0, 75, 4, 0, 0, 100, 5, 0, 0, 125]),
+  };
+  const rect = (left: number, right: number) => [left * U, 0, right * U, 0, right * U, U, left * U, U];
+  const lifted = partitionRasterPixels(original, original.box, rect(10, 12), [
+    { operation: 'add', loop: rect(11, 15) },
+    { operation: 'subtract', loop: rect(11, 14) },
+    { operation: 'add', loop: rect(12, 13) },
+  ]);
+  expect(Array.from(lifted!.pixels)).toEqual([1, 0, 0, 25, 0, 0, 0, 0, 3, 0, 0, 75, 0, 0, 0, 0, 5, 0, 0, 125]);
+  expect(Array.from(original.pixels)).toEqual([0, 0, 0, 0, 2, 0, 0, 50, 0, 0, 0, 0, 4, 0, 0, 100, 0, 0, 0, 0]);
+});
+
 it('moves native pixels and preserves both transparent space and untouched color bytes', () => {
   const base = {
     box: { x: 1, y: 0, width: 3, height: 1 },

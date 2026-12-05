@@ -17,6 +17,7 @@
   let { editor, docked }: { editor: EditorState; docked?: 'bottom' | 'side' } = $props();
 
   const session = $derived(editor.transform?.session);
+  const selectionLoading = $derived(editor.rasterSelectionLoading);
 
   /**
    * A field edit is an absolute value, not a step — it replaces that one axis.
@@ -134,7 +135,7 @@
   >
     <div class="menu-body">
       <p class="title" data-drag-handle={docked ? undefined : ''}>{t('transform.title')}</p>
-      <details class="numbers" {@attach foldOnSmallScreen}>
+      <details class="numbers" inert={selectionLoading} {@attach foldOnSmallScreen}>
         <summary>{t('transform.numbers')}<Icon name="chevron-down" size={16} /></summary>
         <div class="fields" onchange={restore} onfocusout={() => (typing = null)}>
           <span class="axis first-axis" aria-hidden="true">X</span>
@@ -168,24 +169,44 @@
       </details>
 
       <div class="actions">
+        {#if editor.tool === 'loop' && editor.transform?.outline}
+          <div class="row" role="group" aria-label={t('tool.selection.adjust')} aria-busy={selectionLoading}>
+            {#each ['add', 'subtract'] as const as operation (operation)}
+              {@const label = t(`tool.selection.${operation}`)}
+              {@const shortcut = operation === 'add' ? 'Shift' : 'Ctrl / Cmd'}
+              <button
+                class="key"
+                class:active={editor.lassoOperation === operation}
+                aria-pressed={editor.lassoOperation === operation}
+                aria-label={label}
+                title={t('tool.selection.adjust_title', { label, shortcut })}
+                disabled={!editor.canAdjustLasso}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.code === 'Space') e.stopPropagation();
+                }}
+                onclick={() => editor.toggleLassoOperation(operation)}
+              >{t(`tool.selection.${operation}_short`)}</button>
+            {/each}
+          </div>
+        {/if}
         <div class="row">
-          <button class="key icon" onclick={() => editor.mirrorTransform('horizontal')} aria-keyshortcuts={editor.keyAria('mirror-h')} aria-label={editor.keyHint(t('transform.flip_h'), 'mirror-h')} title={editor.keyHint(t('transform.flip_h'), 'mirror-h')}><Icon name="flip-h" /></button>
-          <button class="key icon" onclick={() => editor.mirrorTransform('vertical')} aria-keyshortcuts={editor.keyAria('mirror-v')} aria-label={editor.keyHint(t('transform.flip_v'), 'mirror-v')} title={editor.keyHint(t('transform.flip_v'), 'mirror-v')}><Icon name="flip-v" /></button>
-          <button class="key icon step" onclick={() => editor.undoTransform()} aria-disabled={!editor.canUndoTransform} aria-keyshortcuts={editor.keyAria('undo')} aria-label={editor.keyHint(t('transform.undo'), 'undo')} title={editor.keyHint(t('transform.undo'), 'undo')}><Icon name="undo" /></button>
-          <button class="key icon step" onclick={() => editor.redoTransform()} aria-disabled={!editor.canRedoTransform} aria-keyshortcuts={editor.keyAria('redo')} aria-label={editor.keyHint(t('transform.redo'), 'redo')} title={editor.keyHint(t('transform.redo'), 'redo')}><Icon name="redo" /></button>
+          <button class="key icon" disabled={selectionLoading} onclick={() => editor.mirrorTransform('horizontal')} aria-keyshortcuts={editor.keyAria('mirror-h')} aria-label={editor.keyHint(t('transform.flip_h'), 'mirror-h')} title={editor.keyHint(t('transform.flip_h'), 'mirror-h')}><Icon name="flip-h" /></button>
+          <button class="key icon" disabled={selectionLoading} onclick={() => editor.mirrorTransform('vertical')} aria-keyshortcuts={editor.keyAria('mirror-v')} aria-label={editor.keyHint(t('transform.flip_v'), 'mirror-v')} title={editor.keyHint(t('transform.flip_v'), 'mirror-v')}><Icon name="flip-v" /></button>
+          <button class="key icon step" disabled={selectionLoading} onclick={() => editor.undoTransform()} aria-disabled={!editor.canUndoTransform} aria-keyshortcuts={editor.keyAria('undo')} aria-label={editor.keyHint(t('transform.undo'), 'undo')} title={editor.keyHint(t('transform.undo'), 'undo')}><Icon name="undo" /></button>
+          <button class="key icon step" disabled={selectionLoading} onclick={() => editor.redoTransform()} aria-disabled={!editor.canRedoTransform} aria-keyshortcuts={editor.keyAria('redo')} aria-label={editor.keyHint(t('transform.redo'), 'redo')} title={editor.keyHint(t('transform.redo'), 'redo')}><Icon name="redo" /></button>
         </div>
 
         <!-- The selection's own clipboard, for a hand with no keyboard. -->
         <div class="row">
-          <button class="key icon" onclick={() => editor.copySelected()} aria-keyshortcuts={editor.keyAria('copy')} aria-label={t('transform.copy')} title={editor.keyHint(t('transform.copy'), 'copy')}><Icon name="copy" /></button>
-          <button class="key icon" onclick={() => editor.pasteSelection()} disabled={!editor.canPasteArtwork} aria-keyshortcuts={editor.keyAria('paste')} aria-label={t('transform.paste')} title={editor.keyHint(t('transform.paste'), 'paste')}><Icon name="paste" /></button>
-          <button class="key icon" onclick={() => editor.deleteSelected()} aria-keyshortcuts={editor.keyAria('delete-frame')} aria-label={t('transform.delete')} title={editor.keyHint(t('transform.delete'), 'delete-frame')}><Icon name="trash" /></button>
+          <button class="key icon" disabled={selectionLoading} onclick={() => editor.copySelected()} aria-keyshortcuts={editor.keyAria('copy')} aria-label={t('transform.copy')} title={editor.keyHint(t('transform.copy'), 'copy')}><Icon name="copy" /></button>
+          <button class="key icon" onclick={() => editor.pasteSelection()} disabled={selectionLoading || !editor.canPasteArtwork} aria-keyshortcuts={editor.keyAria('paste')} aria-label={t('transform.paste')} title={editor.keyHint(t('transform.paste'), 'paste')}><Icon name="paste" /></button>
+          <button class="key icon" disabled={selectionLoading} onclick={() => editor.deleteSelected()} aria-keyshortcuts={editor.keyAria('delete-frame')} aria-label={t('transform.delete')} title={editor.keyHint(t('transform.delete'), 'delete-frame')}><Icon name="trash" /></button>
         </div>
       </div>
     </div>
 
     <div class="row end">
-      <button class="key primary" onclick={() => editor.commitTransform()} aria-label={t('transform.apply_label')}>{t('transform.apply')}</button>
+      <button class="key primary" onclick={() => editor.commitTransform()} disabled={selectionLoading} aria-label={t('transform.apply_label')}>{t('transform.apply')}</button>
       <button class="key" onclick={() => editor.cancelTransform()} aria-label={t('transform.cancel_label')}>{t('transform.cancel')}</button>
     </div>
   </div>

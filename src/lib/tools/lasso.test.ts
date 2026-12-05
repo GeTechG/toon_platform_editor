@@ -320,6 +320,16 @@ describe('lassoCut', () => {
     expect(lassoCut([{ points: [45, 0, 55, 0], tool_id: 0 }], [40, -10, 60, -10])).toBeNull();
   });
 
+  test('adding and subtracting contours changes which pieces of the original line are picked', () => {
+    const cut = lassoCut([{ points: [0, 0, 100, 0], tool_id: 0 }], loop, undefined, undefined, [
+      { operation: 'add', loop: [55, -10, 90, -10, 90, 10, 55, 10] },
+      { operation: 'subtract', loop: [50, -10, 75, -10, 75, 10, 50, 10] },
+      { operation: 'add', loop: [57, -10, 68, -10, 68, 10, 57, 10] },
+    ]);
+    expect(cut?.indices.map((i) => cut.strokes[i].points))
+      .toEqual([[40, 0, 50, 0], [57, 0, 68, 0], [75, 0, 90, 0]]);
+  });
+
   test('a stroke wholly inside is picked whole, and the drawing order is kept — an eraser travels in its place', () => {
     const cut = lassoCut([
       { points: [0, 50, 100, 50], tool_id: 0 },

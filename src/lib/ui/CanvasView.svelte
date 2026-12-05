@@ -53,7 +53,7 @@
   import { CellWarmer } from '../render/cell-warm';
   import { cellCrew } from '../render/cell-crew';
   import { studioCells } from '../render/studio-cells';
-  import { isFlatPaint, isFilledLineTool } from '../render/dispatch';
+  import { emitPathForTool, isContourTool, isFlatPaint, isFilledLineTool } from '../render/dispatch';
   import { cursorShape, pickSource } from './frame-selection';
   import { rasterBrushCursorPath, rasterBrushCursorPose } from './raster-brush-cursor';
   import {
@@ -69,6 +69,7 @@
     sessionOrigin,
     sessionWidthScale,
     type HitMode,
+    type SelectionAdjustment,
     type SelectionMode,
     type TransformSession,
   } from '../tools/lasso';
@@ -456,9 +457,19 @@
   /** Selection outline while it is being traced, in document units. */
   let selectionGesture = $state<{
     mode: SelectionMode;
+    operation?: SelectionAdjustment['operation'];
+    shiftAdds: boolean;
     start: [number, number];
     points: number[];
   } | null>(null);
+  const selectionMaskId = $props.id();
+  const lassoOperation = $derived(editor.lassoOperation);
+  const refiningSelection = $derived(selectionGesture?.operation ?? lassoOperation);
+  const lassoHint = $derived(refiningSelection ? t(`tool.selection.${refiningSelection}_hint`) : '');
+  const selectionOutline = $derived.by(() => {
+    const outline = editor.transform?.outline;
+    return !editor.hasTransformEdit && (refiningSelection || outline?.adjustments.length) ? outline : undefined;
+  });
   /** The cell the sweep began on, pinned like the line's. */
   let megaAt: { layer: Layer | undefined; cell: CellMark | undefined } = { layer: undefined, cell: undefined };
   /** Pointer owning the mega-eraser or distort gesture — only one runs at a time. */
@@ -851,7 +862,7 @@
   const overlayCursor = $derived(
     editor.tool === 'drag' || editor.panHeld
       ? (panning ? 'grabbing' : 'grab')
-      : (editor.transform && CURSOR_BY_MODE[hoverMode])
+      : (editor.transform && !refiningSelection && CURSOR_BY_MODE[hoverMode])
         || (editor.tool === 'loop' ? 'crosshair' : toolSpec(editor.tool)?.cursor ?? ''),
   );
 
@@ -1603,6 +1614,28 @@
     }
     return out.join(' ');
   }
+
+  // Vector cuts follow the path of a filled mark. Show the interiors its picked pieces still carry.
+  const selectedFills = $derived.by(() => {
+    if (!selectionOutline?.adjustments.some(({ operation }) => operation === 'subtract')) return [];
+    const paths: string[] = [];
+    for (const { strokes, indices } of editor.transform?.picked ?? []) {
+      for (const index of indices) {
+        const { points, tool_id } = strokes[index];
+        const tool = editor.doc.tools[tool_id];
+        if (!isContourTool(tool) && !isFilledLineTool(tool)) continue;
+        const commands: string[] = [];
+        emitPathForTool(points, tool, {
+          moveTo: (x, y) => commands.push(`M${toScreen(x, y).join(',')}`),
+          lineTo: (x, y) => commands.push(`L${toScreen(x, y).join(',')}`),
+          quadraticCurveTo: (cx, cy, x, y) => commands.push(`Q${toScreen(cx, cy).join(',')} ${toScreen(x, y).join(',')}`),
+          bezierCurveTo: (ax, ay, bx, by, x, y) => commands.push(`C${toScreen(ax, ay).join(',')} ${toScreen(bx, by).join(',')} ${toScreen(x, y).join(',')}`),
+        });
+        paths.push(commands.join(' '));
+      }
+    }
+    return paths;
+  });
 
   /**
    * The line under the hand, as the composer takes it.
@@ -3008,6 +3041,13 @@
   let stopOnLift: number | null = null;
   /** The first move of the pen with no buttons in a gesture still open — where it left, if it did. */
   let penLift: PointerEvent | null = null;
+
+  function lassoModifier(e: PointerEvent): SelectionAdjustment['operation'] | undefined {
+    if (!editor.canAdjustLasso) return;
+    if (e.ctrlKey || e.metaKey) return 'subtract';
+    if (e.shiftKey) return 'add';
+  }
+
   function onPointerDown(e: PointerEvent): void {
     // The pen pressed again: its release was lost after all, and the gesture
     // ends where the buttons went, not across the sheet at the new press.
@@ -3115,9 +3155,11 @@
       capturePointer(e.pointerId);
       return;
     }
-    // A live transform owns the canvas: a handle scales, the ring outside a
-    // corner turns, the body moves. It comes before every drawing tool.
-    if (editor.transform) {
+    if (editor.transform?.outline && editor.rasterSelectionLoading) return;
+    const shortcut = e.button === 0 ? lassoModifier(e) : undefined;
+    const operation = shortcut ?? lassoOperation;
+    // Refinement can start anywhere in the selection, including over a handle.
+    if (editor.transform && !operation) {
       const [x, y] = toDocUnits(e);
       const mode = hitMode(x, y, editor.transform.box, editor.transform.session, hitScale(e));
       hoverMode = mode;
@@ -3127,12 +3169,12 @@
         return;
       }
     }
-    // An outside press applies the selection before starting the next gesture.
+    // A replacement applies the transform first. An adjustment keeps the current outline.
     if (editor.tool === 'loop') {
-      if (editor.mayEdit() && editor.leaveTransform()) {
+      if (editor.mayEdit() && (operation ? editor.canAdjustLasso : editor.leaveTransform())) {
         const [x, y] = toDocUnits(e);
         const start: [number, number] = [Math.round(x), Math.round(y)];
-        selectionGesture = { mode: editor.selectionMode, start, points: [...start] };
+        selectionGesture = { mode: editor.selectionMode, operation, shiftAdds: shortcut === 'add', start, points: [...start] };
         capturePointer(e.pointerId);
         gesturePointerId = e.pointerId;
       }
@@ -3477,7 +3519,7 @@
     // No button down over an open transform: the cursor names the zone.
     if (editor.transform) {
       const [x, y] = toDocUnits(e, rect);
-      hoverMode = hitMode(x, y, editor.transform.box, editor.transform.session, hitZoom);
+      hoverMode = lassoModifier(e) ? 'none' : hitMode(x, y, editor.transform.box, editor.transform.session, hitZoom);
     }
     if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
       touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -3631,9 +3673,10 @@
     }
     if (selectionGesture && e.pointerId === gesturePointerId) {
       const next = updateSelectionOutline(e, canvasRect());
+      const { operation } = selectionGesture;
       selectionGesture = null;
       gesturePointerId = -1;
-      if (next.length >= 6 && !onlyDismissed(e)) editor.beginLassoTransform(next);
+      if (next.length >= 6 && !onlyDismissed(e)) editor.beginLassoTransform(next, operation);
       return;
     }
     if (rulerGrab && e.pointerId === rulerGrab.pointerId) {
@@ -3849,7 +3892,7 @@
       if (points.at(-2) !== px || points.at(-1) !== py) points.push(px, py);
     } else {
       gesture.points = shapePoints(gesture.mode, gesture.start, [x, y], {
-        square: e.shiftKey, fromCentre: false, sides: 4,
+        square: e.shiftKey && !gesture.shiftAdds, fromCentre: false, sides: 4,
       });
     }
     return gesture.points;
@@ -4077,7 +4120,22 @@
   {/if}
   <!-- Selection chrome. Purely visual: every gesture is read off the canvas
        itself, so pointer capture, touch and the keyboard path stay intact. -->
-  {#if displayedHandles}
+  {#if selectionOutline}
+    <svg class="overlay" aria-hidden="true">
+      <mask id={selectionMaskId} maskUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%">
+        <polygon points={screenPoints(selectionOutline.loop)} fill="white" fill-rule="evenodd" />
+        {#each selectionOutline.adjustments as { operation, loop }}
+          <polygon points={screenPoints(loop)} fill={operation === 'add' ? 'white' : 'black'} fill-rule="evenodd" />
+        {/each}
+        {#each selectedFills as path}
+          <path d={path} fill="white" />
+        {/each}
+      </mask>
+      <polygon class="selection-tint" mask={`url(#${selectionMaskId})`}
+        points={screenPoints([0, 0, docWidth, 0, docWidth, docHeight, 0, docHeight])} />
+    </svg>
+  {/if}
+  {#if displayedHandles && !refiningSelection}
     <svg
       class="overlay"
       aria-hidden="true"
@@ -4107,7 +4165,7 @@
   {/if}
   <!-- Always in the tree: a live region mounted with its words is not
        announced by most screen readers; one that is there already is. -->
-  <p class="hint" class:shown={hint} role="status" aria-live="polite">{hint}</p>
+  <p class="hint" class:shown={hint || lassoHint} role="status" aria-live="polite">{hint || lassoHint}</p>
   {#if rasterFillGesture?.dragged}
     <div class="fill-threshold" role="status" aria-live="off">
       <span class="fill-threshold-label">{t('fill.threshold_hud', { n: rasterFillGesture.tolerance })}</span>
@@ -4305,6 +4363,9 @@
     stroke: var(--accent);
     stroke-width: 1;
     stroke-dasharray: 5 3;
+  }
+  .selection-tint {
+    fill: var(--accent-tint);
   }
   .overlay .handle,
   .rotation-origin {

@@ -373,16 +373,27 @@ const LOOP_STEP = FIXED_POINT_SCALE;
 
 export type SelectionMode = 'freehand' | 'rect' | 'ellipse';
 
-export function selectionLoopBounds(loop: readonly number[]): Box {
+export interface SelectionAdjustment {
+  operation: 'add' | 'subtract';
+  loop: readonly number[];
+}
+
+export function selectionLoopBounds(loop: readonly number[], adjustments: readonly SelectionAdjustment[] = []): Box {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (let i = 0; i < loop.length; i += 2) {
-    minX = Math.min(minX, loop[i]);
-    maxX = Math.max(maxX, loop[i]);
-    minY = Math.min(minY, loop[i + 1]);
-    maxY = Math.max(maxY, loop[i + 1]);
+  const include = (points: readonly number[]) => {
+    for (let i = 0; i < points.length; i += 2) {
+      minX = Math.min(minX, points[i]);
+      maxX = Math.max(maxX, points[i]);
+      minY = Math.min(minY, points[i + 1]);
+      maxY = Math.max(maxY, points[i + 1]);
+    }
+  };
+  include(loop);
+  for (const adjustment of adjustments) {
+    if (adjustment.operation === 'add') include(adjustment.loop);
   }
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
@@ -427,11 +438,22 @@ export function lassoCut(
   loop: readonly number[],
   tools?: readonly ToolDescriptor[],
   cutOf?: (tool: ToolDescriptor) => CutPolicy | undefined,
+  adjustments: readonly SelectionAdjustment[] = [],
 ): LassoCut | null {
   if (loop.length < 6) {
     return null;
   }
-  const inside = loopRegion(loop);
+  const initial = loopRegion(loop);
+  const edits = adjustments.map(({ operation, loop }) => ({ operation, region: loopRegion(loop) })).reverse();
+  const inside: CutRegion = {
+    radius: LOOP_STEP,
+    contains(x, y) {
+      for (const { operation, region } of edits) {
+        if (region.contains(x, y)) return operation === 'add';
+      }
+      return initial.contains(x, y);
+    },
+  };
   const outside: CutRegion = { radius: LOOP_STEP, contains: (x, y) => !inside.contains(x, y) };
   const cut: LassoCut = { strokes: [], indices: [] };
   for (const stroke of strokes) {

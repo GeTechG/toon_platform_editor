@@ -342,7 +342,15 @@
       "title": "Selection (R) — outline part of the drawing",
       "freehand": "Lasso",
       "rect": "Rectangular selection",
-      "ellipse": "Elliptical selection"
+      "ellipse": "Elliptical selection",
+      "adjust": "Adjust selection area",
+      "adjust_title": "{{label}} ({{shortcut}} while outlining)",
+      "add": "Add to selection",
+      "add_short": "Add",
+      "add_hint": "Outline the area you want to add to the selection",
+      "subtract": "Subtract from selection",
+      "subtract_short": "Subtract",
+      "subtract_hint": "Outline the area you want to subtract from the selection"
     },
     "editor_brush": {
       "label": "Editor brush",

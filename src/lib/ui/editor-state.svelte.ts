@@ -210,7 +210,7 @@ import { dropCells, placeBlock, repoint, restorableBlock, restoreStructure, stru
 import { eraseStrokes, strokesChanged } from '../tools/mega-eraser';
 import { MagnetSession } from '../tools/magnet';
 import type { Ruler } from '../tools/ruler';
-import type { LassoCut, SelectionMode, TransformSession } from '../tools/lasso';
+import type { LassoCut, SelectionAdjustment, SelectionMode, TransformSession } from '../tools/lasso';
 import { copyPart, eraseSelected, pastePart, type CopiedPart } from '../tools/selection-clipboard';
 import {
   EMPTY_TRANSFORM,
@@ -237,6 +237,11 @@ import { listInstalled, removeInstalled } from '../plugins/store';
 import { brushOfType, type BrushType } from '../plugins/brush-types';
 import type { PluginHost, PluginStroke } from '../plugins/contract';
 
+interface LassoOutline {
+  loop: readonly number[];
+  adjustments: readonly SelectionAdjustment[];
+}
+
 /** An open transform: the cells the lasso took and how far they have been moved. */
 export interface TransformState {
   /** Layers whose whole cell at the active frame is selected. */
@@ -247,6 +252,7 @@ export interface TransformState {
   widthWithScale: boolean;
   /** What a loop took of each of `layers`; absent — their whole cells. */
   picked?: LassoCut[];
+  outline?: LassoOutline;
   raster?: RasterSelection;
   /** The picked pieces are a paste, not in the document yet: Enter writes them unmoved too. */
   pasted?: boolean;
@@ -488,6 +494,10 @@ export class EditorState {
   fillWarned = $state(false);
   transform = $state.raw<TransformState | null>(null);
   selectionMode = $state<SelectionMode>('freehand');
+  private lassoAdjustment = $state.raw<{
+    session: TransformSession;
+    operation: SelectionAdjustment['operation'];
+  } | null>(null);
   rasterSelectionLoading = $state(false);
   private rasterSelectionSequence = 0;
   private rasterSelectionWrite: Promise<void> | null = null;
@@ -3617,6 +3627,7 @@ export class EditorState {
 
   /** V: the buffer replaces the cells it lands on — or, holding a part of a frame, floats it over the frame. */
   pasteSelection(): void {
+    if (this.rasterSelectionLoading) return;
     this.afterRasterPaint(() => {
       if (this.copiedRasterPart) this.pasteRasterPart(this.copiedRasterPart);
       else if (this.copiedPart) this.pastePart();
@@ -4412,17 +4423,23 @@ export class EditorState {
   }
 
   /** Close the outline and lift what it encloses without editing the cel. */
-  beginLassoTransform(loop: readonly number[]): boolean {
-    if (loop.length < 6 || this.playing || !this.mayEdit() || !this.leaveTransform()) return false;
-    const region = selectionLoopBounds(loop);
-    if (region.width <= 0 || region.height <= 0) return false;
+  beginLassoTransform(loop: readonly number[], operation?: SelectionAdjustment['operation']): boolean {
+    if (loop.length < 6 || this.playing || !this.mayEdit()) return false;
+    const bounds = selectionLoopBounds(loop);
+    if (bounds.width <= 0 || bounds.height <= 0) return false;
+    const previous = operation && this.canAdjustLasso ? this.transform : null;
+    if (operation ? !previous?.outline : !this.leaveTransform()) return false;
+    const outline: LassoOutline = previous?.outline && operation
+      ? { loop: previous.outline.loop, adjustments: [...previous.outline.adjustments, { operation, loop }] }
+      : { loop, adjustments: [] };
     if (this.activeLayerIsRaster) {
+      const region = selectionLoopBounds(outline.loop, outline.adjustments);
       const x = Math.max(0, region.x);
       const y = Math.max(0, region.y);
       const width = Math.min(this.doc.width, region.x + region.width) - x;
       const height = Math.min(this.doc.height, region.y + region.height) - y;
       if (width <= 0 || height <= 0) return false;
-      this.beginRasterTransform({ x, y, width, height }, loop);
+      this.beginRasterTransform({ x, y, width, height }, outline);
       return true;
     }
     const frame = this.activeFrame;
@@ -4432,8 +4449,8 @@ export class EditorState {
     const layers: number[] = [];
     const picked: LassoCut[] = [];
     for (const layer of candidates) {
-      const cut = lassoCut(resolveCell(this.doc.layers[layer], frame).strokes, loop, tools, (tool) =>
-        plugins.tools().find((entry) => entry.stroke?.kind === tool.kind)?.stroke?.cut);
+      const cut = lassoCut(resolveCell(this.doc.layers[layer], frame).strokes, outline.loop, tools, (tool) =>
+        plugins.tools().find((entry) => entry.stroke?.kind === tool.kind)?.stroke?.cut, outline.adjustments);
       if (cut) {
         layers.push(layer);
         picked.push(cut);
@@ -4445,6 +4462,7 @@ export class EditorState {
       (stroke) => markReach(tools[stroke.tool_id]),
     );
     if (!box) {
+      if (previous) this.cancelTransform();
       this.canvasHint = { text: t('canvas.nothing_in_loop') };
       return false;
     }
@@ -4465,33 +4483,63 @@ export class EditorState {
       session: { ...EMPTY_TRANSFORM },
       widthWithScale: this.transformWidthWithScale,
       picked,
+      outline,
       past: [],
       future: [],
     };
     return true;
   }
 
-  private beginRasterTransform(box: Box, loop?: readonly number[], paste?: RasterPiece): void {
+  get canAdjustLasso(): boolean {
+    const open = this.transform;
+    return this.tool === 'loop' && !!open?.outline && sameSession(open.session, EMPTY_TRANSFORM)
+      && !this.playing && !this.rasterSelectionLoading;
+  }
+
+  get lassoOperation(): SelectionAdjustment['operation'] | undefined {
+    const adjustment = this.lassoAdjustment;
+    return adjustment?.session === this.transform?.session ? adjustment?.operation : undefined;
+  }
+
+  toggleLassoOperation(operation: SelectionAdjustment['operation']): void {
+    const transform = this.transform;
+    if (!transform || !this.canAdjustLasso || this.gestureHeld) return;
+    this.lassoAdjustment = this.lassoOperation === operation ? null : { operation, session: transform.session };
+  }
+
+  private beginRasterTransform(box: Box, outline?: LassoOutline, paste?: RasterPiece): void {
     const layer = this.activeLayer;
     const frame = this.activeFrame;
     const row = this.doc.layers[layer];
     const opened = this.docOpens;
+    const previous = this.transform;
     const ticket = ++this.rasterSelectionSequence;
     this.rasterSelectionLoading = true;
     const stillHere = () => ticket === this.rasterSelectionSequence
       && opened === this.docOpens && this.doc.layers[layer] === row
-      && layer === this.activeLayer && frame === this.activeFrame && !this.playing;
+      && layer === this.activeLayer && frame === this.activeFrame && this.transform === previous && !this.playing;
 
     void (async () => {
       await this.settleRasterStrokes();
       if (!stillHere() || !this.mayEdit([layer])) return;
       const source = resolveCell(row, frame).raster;
-      const raster = await prepareRasterSelection(source, box, loop, paste);
-      if (!stillHere() || this.gestureHeld || this.pendingRasterOps.length
+      const raster = await prepareRasterSelection(source, box, outline?.loop, paste, outline?.adjustments);
+      // The canvas blocks artwork gestures during refinement but still allows view navigation.
+      if (!stillHere() || (!previous && this.gestureHeld) || this.pendingRasterOps.length
         || !sameRasterCel(source, resolveCell(row, frame).raster) || !this.mayEdit([layer])) return;
+      if (outline?.adjustments.length) {
+        if (!raster.lifted) {
+          this.cancelTransform();
+          this.canvasHint = { text: t('canvas.nothing_in_loop') };
+          return;
+        }
+        const { x, y, width, height } = raster.lifted.box;
+        box = { x: x * FIXED_POINT_SCALE, y: y * FIXED_POINT_SCALE,
+          width: width * FIXED_POINT_SCALE, height: height * FIXED_POINT_SCALE };
+      }
       this.selection = { frames: [frame], layers: this.selection.layers };
       this.transform = {
-        layers: [layer], box, raster, session: { ...EMPTY_TRANSFORM },
+        layers: [layer], box, raster, outline, session: { ...EMPTY_TRANSFORM },
         widthWithScale: false, pasted: paste !== undefined, past: [], future: [],
       };
     })().catch((err) => {
@@ -4614,9 +4662,10 @@ export class EditorState {
     // A session that did not change is no step: a pen's pressure on the
     // selection, a scale key at the floor, the same number typed again filed
     // one that undid nothing — and the tab asked before closing over it.
-    if (!open || sameSession(session, open.session)) {
+    if (!open || this.rasterSelectionLoading || sameSession(session, open.session)) {
       return false;
     }
+    this.lassoAdjustment = null;
     this.transform = {
       ...open,
       session,
@@ -4640,7 +4689,7 @@ export class EditorState {
   undoTransform(): void {
     const open = this.transform;
     const step = open?.past[open.past.length - 1];
-    if (!open || !step) {
+    if (!open || !step || this.rasterSelectionLoading) {
       return;
     }
     this.transform = {
@@ -4654,7 +4703,7 @@ export class EditorState {
   redoTransform(): void {
     const open = this.transform;
     const step = open?.future[open.future.length - 1];
-    if (!open || !step) {
+    if (!open || !step || this.rasterSelectionLoading) {
       return;
     }
     this.transform = {
@@ -4720,7 +4769,7 @@ export class EditorState {
   commitTransform(): boolean {
     const open = this.transform;
     if (!open) return true;
-    if (this.playing) return false;
+    if (this.playing || this.rasterSelectionLoading) return false;
     const changed = this.hasTransformEdit;
     if (changed && open.raster && !this.writeRasterSelection(open, false)) return false;
     this.transform = null;
@@ -4733,7 +4782,7 @@ export class EditorState {
   /** Ctrl+C over an open selection: what it holds, as the canvas shows it, to the clipboard. */
   copySelected(): boolean {
     const open = this.transform;
-    if (!open || this.playing) return false;
+    if (!open || this.playing || this.rasterSelectionLoading) return false;
     if (open.raster) {
       try {
         const part = copyRasterSelection(open.raster, sessionMatrix(open.session, open.box), rasterSheetSize(this.doc));
@@ -4766,7 +4815,7 @@ export class EditorState {
    */
   deleteSelected(): void {
     const open = this.transform;
-    if (!open || this.playing) {
+    if (!open || this.playing || this.rasterSelectionLoading) {
       return;
     }
     if (open.raster && !open.pasted && !this.writeRasterSelection(open, true)) return;

@@ -85,7 +85,7 @@ describe('the canvas runs the drag', () => {
     const down = canvas.slice(canvas.indexOf('function onPointerDown'), canvas.indexOf('function onPointerMove'));
     expect(down).toMatch(/e\.shiftKey/);
     expect(down.indexOf('sizing =')).toBeLessThan(down.indexOf('pointer.pointerDown'));
-    expect(down.indexOf('sizing =')).toBeLessThan(down.indexOf('if (editor.transform)'));
+    expect(down.indexOf('sizing =')).toBeLessThan(down.indexOf('const mode = hitMode('));
   });
 
   it('writes the size once, at the end, through the same setter the slider uses', () => {
