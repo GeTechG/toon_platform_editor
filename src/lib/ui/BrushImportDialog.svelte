@@ -697,13 +697,16 @@
   <div class="tabs" role="group" aria-label={t('brush.import_dialog_title')}>
     <button
       bind:this={importTabBtn}
-      class="tab-btn"
+      class="tab-btn import-tab"
       class:active={tab === 'import'}
       type="button"
       aria-pressed={tab === 'import'}
       onclick={() => (chosenTab = 'import')}
       onkeydown={onTabKeydown}
-    >{t('brush.import_tab')}</button>
+    >
+      <span>{t('brush.import_tab')}</span>
+      <span class="badge badge-beta">{t('brush.import_beta')}</span>
+    </button>
     <button
       bind:this={catalogTabBtn}
       class="tab-btn"
@@ -1089,6 +1092,14 @@
     outline: 3px solid var(--accent);
     outline-offset: 2px;
   }
+  .import-tab {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: center;
+    justify-content: center;
+    gap: 0.1rem 0.25rem;
+  }
   .drop-zone {
     display: flex;
     flex-direction: column;
@@ -1281,6 +1292,10 @@
     background: var(--sub);
     color: var(--accent-ink);
   }
+  .badge-beta {
+    padding-inline: 0.35rem;
+  }
+  .badge-beta,
   .badge-approximated,
   .badge-tip-recovered-only {
     background: var(--sub);
