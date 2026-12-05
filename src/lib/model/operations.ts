@@ -417,7 +417,7 @@ export function pressureOf(stroke: { points: readonly number[]; pressure?: reado
   return pressure && pressure.length === stroke.points.length / 2 ? { pressure: pressure.slice() } : {};
 }
 
-function strokesWeight(strokes: { points: number[] }[]): number {
+export function strokesWeight(strokes: readonly Pick<Stroke, 'points'>[]): number {
   return strokes.reduce((sum, s) => sum + STROKE_WEIGHT + s.points.length / 2, 0);
 }
 

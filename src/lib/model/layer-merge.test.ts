@@ -47,3 +47,18 @@ it('keeps upper erasers and matching translucent coats isolated for compositing'
     expect(planLayerMerge(doc, 1)).toEqual({ kind: 'raster', frames: [[lower, upper], null] });
   }
 });
+
+it('bakes drawings when held vector content would expand beyond the document budget', () => {
+  const doc = createDocument();
+  doc.tools = [{ kind: 'pencil', geometry: 'line', width: 8, color: '#000000' }];
+  const held = { strokes: Array.from({ length: 3 }, () => ({ tool_id: 0, points: Array<number>(8192).fill(0) })) };
+  const upper = Array.from({ length: 512 }, (_, frame) => ({ strokes: [{ tool_id: 0, points: [frame, 0] }] }));
+  doc.layers = [
+    { hidden: false, frames: [held, ...Array<null>(upper.length - 1).fill(null)] },
+    { hidden: false, frames: upper },
+  ];
+
+  const plan = planLayerMerge(doc, 1);
+  expect(plan.kind).toBe('raster');
+  expect(plan.frames.at(-1)).toEqual([held, upper[upper.length - 1]]);
+});

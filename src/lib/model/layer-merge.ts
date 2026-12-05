@@ -1,6 +1,7 @@
-import { MAX_STROKES_PER_FRAME } from '../format/constants';
+import { MAX_DOCUMENT_WEIGHT, MAX_STROKES_PER_FRAME } from '../format/constants';
 import type { Cell, Frame, Layer, ToonDocument } from '../format/types';
 import { isEraserTool, sameFlatPaint } from '../render/dispatch';
+import { strokesWeight } from './operations';
 
 type FramePair = readonly [lower: Frame, upper: Frame];
 
@@ -15,12 +16,25 @@ export function planLayerMerge(doc: ToonDocument, upperIndex: number): LayerMerg
   let lowerFrame = lower.frames[0]!;
   let upperFrame = upper.frames[0]!;
   let needsRaster = Boolean(lower.kind || upper.kind || lower.opacity !== undefined || upper.opacity !== undefined);
+  const heldWeights = new WeakMap<Frame, number>();
+  let addedWeight = 0;
   const pairs = lower.frames.map((cell, frame): FramePair | null => {
     const upperCell = upper.frames[frame];
     if (cell === null && upperCell === null) return null;
     lowerFrame = cell ?? lowerFrame;
     upperFrame = upperCell ?? upperFrame;
-    if (!needsRaster && !canJoinStrokes(lowerFrame, upperFrame, doc.tools)) needsRaster = true;
+    if (!needsRaster) {
+      // When one layer advances, the other layer's held strokes become part
+      // of another drawing. Bound that expansion before building the arrays.
+      // A film that already exceeds the publishing budget can still be edited.
+      const held = cell === null ? lowerFrame : upperCell === null ? upperFrame : undefined;
+      if (held) {
+        const weight = heldWeights.get(held) ?? strokesWeight(held.strokes);
+        heldWeights.set(held, weight);
+        addedWeight += weight;
+      }
+      needsRaster = addedWeight > MAX_DOCUMENT_WEIGHT || !canJoinStrokes(lowerFrame, upperFrame, doc.tools);
+    }
     return [lowerFrame, upperFrame];
   });
   if (needsRaster) return { kind: 'raster', frames: pairs };
