@@ -24,7 +24,11 @@ export class BrushImportWorkerClient {
     if (typeof Worker === 'undefined') return null;
     if (this.#worker) return this.#worker;
 
-    const worker = new Worker(new URL('./import-worker.ts', import.meta.url), { type: 'module' });
+    // Keep the worker path stable and bypass old cached CSP headers.
+    const worker = new Worker(
+      new URL('./import-worker.ts', import.meta.url).href + (import.meta.env.PROD ? '?wasm-csp=1' : ''),
+      { type: 'module' },
+    );
     worker.onmessage = (event: MessageEvent<BrushImportWorkerResponse>) => {
       const msg = event.data;
       const waiter = this.#pending.get(msg.id);
