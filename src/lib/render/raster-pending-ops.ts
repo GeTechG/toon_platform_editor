@@ -102,11 +102,20 @@ export function buildPendingLayerOps(
       const wash = op.preset.paint.mode === 'wash';
       const hasMasking = Boolean(op.preset.maskingBrush && op.maskingDabs && (op.maskingCount ?? 0) > 0);
       const blendOp = erase ? 'destination-out' : (op.preset.paint.blendOp ?? 'source-over');
-      if ((!wash && !erase) || isCopy) {
-        const fromLive = op.preset.paint.op === 'blur' && op.livePreview ? {
-          id: op.livePreview.id,
-          incremental: buildLiveDabIncremental({ ...op, rebuildVersion: op.livePreview.rebuildVersion }, viewport),
-        } : undefined;
+      const masked = (wash || erase) && !isCopy;
+      const dynamics = op.preset.dynamics;
+      // At native scale with no pan, an integer crop offset does not shift dab coverage.
+      const canReuseWash = masked && op.preset.paint.op === 'normal' && !hasMasking
+        && logicalScale === 1 && offsetX === 0 && offsetY === 0
+        && hasDynamicWashOpacity(op.preset) && op.preset.tip.kind === 'procedural'
+        && op.preset.texture?.mode !== 'lightness'
+        && !(dynamics?.hue || dynamics?.saturation || dynamics?.value || dynamics?.darken);
+      const canReuseLive = canReuseWash || (!masked && op.preset.paint.op === 'blur');
+      const fromLive = canReuseLive && op.livePreview ? {
+        id: op.livePreview.id,
+        incremental: buildLiveDabIncremental({ ...op, rebuildVersion: op.livePreview.rebuildVersion }, viewport),
+      } : undefined;
+      if (!masked) {
         out.push({
           key: `d${op.id}:${op.count}`,
           mode: 'direct',
@@ -142,6 +151,7 @@ export function buildPendingLayerOps(
         out.push({
           key: `dm${op.id}:${op.count}`,
           mode: 'masked',
+          fromLive,
           erase,
           blendOp: !erase && blendOp !== 'source-over' ? blendOp : undefined,
           alpha: wash && !hasDynamicWashOpacity(op.preset) && !hasMasking ? (op.opacity ?? op.preset.paint.opacity) : 1,

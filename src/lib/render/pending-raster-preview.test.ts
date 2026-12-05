@@ -126,6 +126,61 @@ function createFakeComposerHarness() {
   return { factory, target, draws, buffers };
 }
 
+function pixelBuffer(): ComposeBuffer {
+  const canvas = { width: 0, height: 0, pixels: new Uint8ClampedArray(0) };
+  function index(x: number, y: number): number {
+    return (y * canvas.width + x) * 4;
+  }
+  const ctx = {
+    canvas,
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    setTransform() {},
+    clearRect(x: number, y: number, width: number, height: number) {
+      for (let row = y; row < y + height; row++) {
+        canvas.pixels.fill(0, index(x, row), index(x + width, row));
+      }
+    },
+    getImageData(x: number, y: number, width: number, height: number) {
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let row = 0; row < height; row++) {
+        data.set(canvas.pixels.subarray(index(x, y + row), index(x + width, y + row)), row * width * 4);
+      }
+      return { width, height, data };
+    },
+    putImageData({ width, height, data }: ImageData, x: number, y: number) {
+      for (let row = 0; row < height; row++) {
+        canvas.pixels.set(data.subarray(row * width * 4, (row + 1) * width * 4), index(x, y + row));
+      }
+    },
+    // This fixture draws onto a transparent base, at integer positions and without scaling.
+    drawImage(source: typeof canvas, ...args: number[]) {
+      const [sx, sy, width, height, dx, dy] = args.length === 2
+        ? [0, 0, source.width, source.height, ...args]
+        : args;
+      for (let row = 0; row < height; row++) {
+        for (let col = 0; col < width; col++) {
+          const from = ((sy + row) * source.width + sx + col) * 4;
+          if (source.pixels[from + 3]) {
+            canvas.pixels.set(source.pixels.subarray(from, from + 4), index(dx + col, dy + row));
+          }
+        }
+      }
+    },
+  };
+  return {
+    ctx: ctx as unknown as Canvas2DLike,
+    image: canvas as unknown as CanvasImageSource,
+    size(width, height) {
+      if (width === canvas.width && height === canvas.height) return;
+      canvas.width = width;
+      canvas.height = height;
+      canvas.pixels = new Uint8ClampedArray(width * height * 4);
+    },
+    clear() { canvas.pixels.fill(0); },
+  };
+}
+
 describe('FrameComposer ordered pending raster preview', () => {
   it('can present one plain raster layer directly, including its pending and live paint', () => {
     const { factory, target, draws } = createFakeComposerHarness();
@@ -179,6 +234,72 @@ describe('FrameComposer ordered pending raster preview', () => {
     composer.invalidate();
     composer.compose(target, 64, 64, { ...next, viewport: { ...viewport, scale: 0.25 } });
     expect(replayCalls).toBe(1);
+  });
+
+  it('keeps the pressure-opacity wash preview and stamps only the dabs received on release', () => {
+    const { factory, draws } = createFakeComposerHarness();
+    const composer = new FrameComposer(factory);
+    const doc = createDocument();
+    const activeLayer = addLayer(doc, 1, false, 'raster');
+    const viewport = { scale: 1 / 8, dpr: 1 };
+    const scene: FrameScene = { doc, frame: 0, activeLayer, viewport, tools: doc.tools };
+    const dabs = new Float32Array(DAB_STRIDE * 4);
+    for (let i = 0; i < 4; i++) dabs.set(makeDab(12 + 4 * i, 20, 12, 0.4, 0.9), i * DAB_STRIDE);
+    const stamp = { __bufferId: -1 } as unknown as CanvasImageSource;
+    const brush = {
+      preset: {
+        ...makeDabPreset('wash', 'normal', 0.4, 0.9),
+        dynamics: { opacity: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0.2], [1, 1]] }] } },
+      } satisfies RasterBrushPresetBodyV1,
+      color: '#ff0000',
+      dabs,
+      resolveStamp: () => stamp,
+    };
+    const id = 7;
+    const preview = composer.directLayerSource(64, 64, {
+      ...scene,
+      live: { id, incremental: buildLiveDabIncremental({ ...brush, count: 3 }, viewport) },
+    });
+    expect(preview).toBeDefined();
+    expect(draws.filter((draw) => draw.srcBufferId === -1)).toHaveLength(3);
+
+    draws.length = 0;
+    const pendingOps = buildPendingLayerOps([{
+      ...brush, kind: 'dab', id: 10, count: 4, livePreview: { id, rebuildVersion: 0 },
+    }], viewport);
+    expect(composer.directLayerSource(64, 64, { ...scene, pendingOps })).toBe(preview);
+    expect(draws.filter((draw) => draw.srcBufferId === -1)).toHaveLength(1);
+  });
+
+  it('matches full replay at the hard edge of a wash stroke at one-third sheet scale', () => {
+    const composer = new FrameComposer(pixelBuffer);
+    const freshComposer = new FrameComposer(pixelBuffer);
+    const doc = createDocument();
+    const activeLayer = addLayer(doc, 1, false, 'raster');
+    const viewport = { scale: 1 / (3 * 8), dpr: 1 };
+    const scene: FrameScene = { doc, frame: 0, activeLayer, viewport, tools: doc.tools };
+    const base = makeDabPreset('wash', 'normal');
+    const preset: RasterBrushPresetBodyV1 = {
+      ...base,
+      tip: { kind: 'procedural', shape: 'square', hardness: 1, aspect: 1, angleDeg: 0, anchor: [0.5, 0.5], antiAlias: false },
+      dynamics: { opacity: { combine: 'multiply', strength: 1, bindings: [{ sensor: 'pressure', curve: [[0, 0.2], [1, 1]] }] } },
+    };
+    const dabs = new Float32Array(2 * DAB_STRIDE);
+    dabs.set(makeDab(26.5, 50, 32, 0.8, 1));
+    dabs.set(makeDab(23.5, 47, 32, 0.3, 1), DAB_STRIDE);
+    const brush = { preset, dabs, color: '#123456' };
+    composer.directLayerSource(32, 32, {
+      ...scene,
+      live: { id: 7, incremental: buildLiveDabIncremental({ ...brush, count: 1 }, viewport) },
+    });
+    const pendingOps = buildPendingLayerOps([{
+      ...brush, kind: 'dab', id: 10, count: 2, livePreview: { id: 7, rebuildVersion: 0 },
+    }], viewport);
+    const completed = { ...scene, pendingOps };
+    const pixels = (source: CanvasImageSource | undefined) => (source as unknown as { pixels: Uint8ClampedArray }).pixels;
+    const replay = pixels(freshComposer.directLayerSource(32, 32, completed));
+    expect(replay[(11 * 32 + 3) * 4 + 3]).toBe(204);
+    expect(pixels(composer.directLayerSource(32, 32, completed))).toEqual(replay);
   });
 
   it('applies paint -> erase -> paint in order using positive erase mask -> destination-out before layer opacity/blend', () => {

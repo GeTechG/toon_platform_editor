@@ -717,24 +717,30 @@ export class FrameComposer {
       && this.#pendingKeys.every((key, index) => keys[index] === key);
     let start = append ? this.#pendingKeys.length : 0;
     if (start === ops.length) return this.#pendingSettled!;
-    this.#pendingSeed = '';
 
-    const fromLive = ops[start].fromLive;
+    const next = ops[start];
+    const fromLive = next.fromLive;
     const incremental = fromLive?.incremental;
+    const prefix = append ? previousSeed : '';
     let settled: ComposeBuffer;
-    if (fromLive && incremental && !incremental.masked && this.#live && this.#liveDabPainted > 0
+    if (fromLive && incremental && next.mode === (incremental.masked ? 'masked' : 'direct')
+      && this.#live && this.#liveDabPainted > 0
       && this.#liveDabPainted <= incremental.count && this.#liveDabRebuild === (incremental.rebuildVersion ?? 0)
-      && this.#liveSeed === `${fromLive.id}:${base}:${append ? previousSeed : ''}`) {
-      settled = this.#live;
-      this.#liveSeed = '';
-      if (this.#liveDabPainted < incremental.count) {
-        incremental.paintRange(settled.ctx, this.#liveDabPainted, incremental.count);
+      && this.#liveSeed === `${fromLive.id}:${base}:${prefix}`) {
+      const under = append ? this.#pendingSettled! : this.#active!;
+      this.#pendingSeed = prefix;
+      try {
+        settled = this.#withLive({ ...scene, live: fromLive }, width, height, under);
+      } finally {
+        this.#pendingSeed = '';
+        this.#liveSeed = '';
+        this.#releaseLiveDabScratch();
       }
-      this.#releaseLiveDabScratch();
       this.#live = this.#pendingSettled;
       this.#pendingSettled = settled;
       start += 1;
     } else {
+      this.#pendingSeed = '';
       settled = (this.#pendingSettled ??= this.#make());
       if (!append) {
         settled.size(width, height);

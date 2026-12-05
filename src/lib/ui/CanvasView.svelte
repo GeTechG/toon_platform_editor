@@ -3774,9 +3774,7 @@
             maskingDabs: current.interpolator.maskingSnapshot(),
             maskingCount: current.interpolator.maskingCount,
             strokeSeed: current.seed,
-            livePreview: current.preset.paint.op === 'blur'
-              ? { id: nodeId(current), rebuildVersion: current.rebuildVersion }
-              : undefined,
+            livePreview: { id: nodeId(current), rebuildVersion: current.rebuildVersion },
             pinned: current.pinned,
           }, frameIdx);
         }
