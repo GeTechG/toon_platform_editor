@@ -213,7 +213,7 @@ try {
 
     // 2. Open Brush Pack Catalog tab through RasterBrushPicker
     await openRasterPicker();
-    await page.locator('button.type.action', { hasText: /Каталог паков|Brush pack catalog/ }).click();
+    await page.locator('button.type.action', { hasText: /Наборы кистей|Brush pack catalog/ }).click();
 
     const dialog = page.locator('dialog.brush-import-dialog');
     await dialog.waitFor({ state: 'visible', timeout: 5000 });
@@ -333,7 +333,7 @@ try {
 
     // Open catalog tab -> sees v2.0.0 Update button
     await openRasterPicker();
-    await page.locator('button.type.action', { hasText: /Каталог паков|Brush pack catalog/ }).click();
+    await page.locator('button.type.action', { hasText: /Наборы кистей|Brush pack catalog/ }).click();
     const dialog = page.locator('dialog.brush-import-dialog');
     await dialog.waitFor({ state: 'visible', timeout: 5000 });
 
@@ -365,7 +365,7 @@ try {
 
     // Open catalog and REMOVE the pack via UI
     await openRasterPicker();
-    await page.locator('button.type.action', { hasText: /Каталог паков|Brush pack catalog/ }).click();
+    await page.locator('button.type.action', { hasText: /Наборы кистей|Brush pack catalog/ }).click();
     await dialog.waitFor({ state: 'visible', timeout: 5000 });
     await dialog.locator('button', { hasText: /Удалить|Remove/ }).first().click();
     await dialog.locator('button', { hasText: /Установить|Install/ }).first().waitFor({ state: 'visible', timeout: 10000 });
@@ -460,7 +460,7 @@ try {
     }
 
     // Open catalog offline -> shows error alert cleanly while editor stays functional
-    await page.locator('button.type.action', { hasText: /Каталог паков|Brush pack catalog/ }).click();
+    await page.locator('button.type.action', { hasText: /Наборы кистей|Brush pack catalog/ }).click();
     const dialog = page.locator('dialog.brush-import-dialog');
     await dialog.waitFor({ state: 'visible', timeout: 5000 });
     await dialog.locator('[role="alert"]').waitFor({ state: 'visible', timeout: 10000 });
