@@ -82,6 +82,23 @@ export class RasterCache<T> {
 const compressed = new RasterCache<Blob>(COMPRESSED_BUDGET);
 const decoded = new RasterCache<ImageBitmap>(DECODED_BUDGET, (image) => image.close());
 
+/**
+ * Pre-seeds a decoded bitmap (and optional compressed WebP blob) into the
+ * `rasterImages` cache so unmounting an edited `TileWorkingSurface` or
+ * switching frames transitions without a single blank/flicker frame.
+ */
+export function seedDecodedRaster(
+  cel: RasterCel,
+  bitmap: ImageBitmap,
+  blob?: Blob,
+): void {
+  const key = `${cel.hash}:${bitmap.width}x${bitmap.height}`;
+  decoded.add(key, bitmap, bitmap.width * bitmap.height * 4);
+  if (blob) {
+    compressed.add(cel.hash, blob, blob.size);
+  }
+}
+
 type RasterRequest = { key: string; cel: RasterCel; width: number; height: number; read?: (hash: string) => Promise<Blob> };
 type LoadOptions = { priority?: number; signal?: AbortSignal; onImageReady?: () => void };
 type DecodeJob = {
@@ -229,9 +246,15 @@ function imageSize(cel: RasterCel, scale: number): Pick<RasterRequest, 'width' |
   };
 }
 
-export function visibleRasterCells(doc: ToonDocument, frame: number, layers?: readonly number[]): RasterCel[] {
+export function visibleRasterCells(
+  doc: ToonDocument,
+  frame: number,
+  layers?: readonly number[],
+  excludeLayer?: number,
+): RasterCel[] {
   const result: RasterCel[] = [];
   for (const [index, layer] of doc.layers.entries()) {
+    if (index === excludeLayer) continue;
     if (layer.kind !== 'raster' || layer.hidden || layer.opacity === 0 || (layers && !layers.includes(index))) continue;
     const cel = resolveCell(layer, frame).raster;
     if (cel) result.push(cel);

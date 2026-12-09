@@ -16,7 +16,7 @@
 import { resolveCell } from '../model/cells';
 import type { Frame, ToolDescriptor, ToonDocument } from '../format/types';
 import { BufferRing } from '../ui/buffer-ring';
-import { blitLayer, hasLook, renderOpaqueRun, layLayer, renderLayersStacked, renderLivePart, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from './canvas2d';
+import { applyDocTransform, blitLayer, hasLook, renderOpaqueRun, layLayer, renderLayersStacked, renderLivePart, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from './canvas2d';
 import { extendsFlatRun, hasInteriorPaint, isFlatPaint, sameFlatPaint, type FlatPaint } from './dispatch';
 import { CellCache, cellBudget, type Ink } from './cell-cache';
 import type { Viewport } from './contract';
@@ -24,6 +24,7 @@ import type { StrokeGeometry } from './smoothing';
 import type { DeclarativeLiveStroke } from './sheet-composer';
 
 const RASTER_INK = Symbol('raster ink');
+const RASTER_SURFACE_INK = Symbol('raster surface ink');
 
 /** What the composed frame is painted onto. */
 export interface ComposeTarget extends Canvas2DLike {
@@ -143,6 +144,12 @@ export interface LiveLine {
   readonly color?: string;
 }
 
+export interface ActiveRasterSurfaceView {
+  readonly revision: number;
+  readonly image: CanvasImageSource | null;
+  readonly sync?: () => CanvasImageSource | null;
+}
+
 /** Everything the composer needs to know about one frame. */
 export interface FrameScene {
   readonly doc: ToonDocument;
@@ -160,6 +167,8 @@ export interface FrameScene {
     readonly layers: readonly number[];
     readonly raster?: Viewport['raster'];
   };
+  /** Live active `TileWorkingSurface` backing the active raster layer without WebP decode. */
+  readonly activeRasterSurface?: ActiveRasterSurfaceView | null;
   /** Ordered pending layer operations replayed before `live` and layer look. */
   readonly pendingOps?: readonly PendingLayerOp[];
   readonly live?: LiveLine | null;
@@ -277,6 +286,8 @@ export class FrameComposer {
   #liveDabPainted = 0;
   #liveDabSecondaryPainted = 0;
   #liveDabRebuild = 0;
+  #activeSurfaceRevision = -1;
+  #activeSurfaceImage: CanvasImageSource | null = null;
   #liveDabDispose: (() => void) | undefined;
   /** The whole frame, when it is blitted at an alpha below one. */
   #composite: ComposeBuffer | undefined;
@@ -372,6 +383,8 @@ export class FrameComposer {
     this.#liveDabPainted = 0;
     this.#liveDabSecondaryPainted = 0;
     this.#liveDabRebuild = 0;
+    this.#activeSurfaceRevision = -1;
+    this.#activeSurfaceImage = null;
   }
 
   /**
@@ -398,6 +411,17 @@ export class FrameComposer {
       this.#stale = false;
       this.#width = width;
       this.#height = height;
+    } else if (this.#active) {
+      const nextRev = scene.activeRasterSurface?.revision ?? -1;
+      const nextImg = scene.activeRasterSurface?.image ?? null;
+      if (nextRev !== this.#activeSurfaceRevision || nextImg !== this.#activeSurfaceImage) {
+        const cell = this.#cell(scene, scene.activeLayer);
+        const own = scene.doc.layers[scene.activeLayer];
+        const visible = cell && !own?.hidden ? [cell] : [];
+        if (this.#paint(this.#active, visible, scene, width, height)) {
+          this.#serial += 1;
+        }
+      }
     }
     return this.#withLive(scene, width, height, this.#withPending(scene, width, height));
   }
@@ -573,9 +597,19 @@ export class FrameComposer {
     // A selection being moved keeps its points and changes its matrix, which
     // stands in the pressure's place — the area repaint reads only the first
     // two, and a stand-in cell is never kept.
-    const ink = cells.map((cell) => cell.raster
-      ? [RASTER_INK, cell.raster, viewport.raster?.(cell.raster)]
-      : cell.strokes.flatMap((s) => [s.points, scene.tools[s.tool_id], (s as PlacedStroke).place ?? s.pressure]));
+    const useLiveSurface = buffer === this.#active && scene.activeRasterSurface && cells.length === 1;
+    const liveSurfaceImage = useLiveSurface
+      ? (scene.activeRasterSurface!.sync?.() ?? scene.activeRasterSurface!.image)
+      : null;
+    if (buffer === this.#active) {
+      this.#activeSurfaceRevision = scene.activeRasterSurface?.revision ?? -1;
+      this.#activeSurfaceImage = liveSurfaceImage ?? scene.activeRasterSurface?.image ?? null;
+    }
+    const ink = useLiveSurface
+      ? [[RASTER_SURFACE_INK, scene.activeRasterSurface!.revision, liveSurfaceImage]]
+      : cells.map((cell) => cell.raster
+          ? [RASTER_INK, cell.raster, viewport.raster?.(cell.raster)]
+          : cell.strokes.flatMap((s) => [s.points, scene.tools[s.tool_id], (s as PlacedStroke).place ?? s.pressure]));
     const held = afresh ? undefined : this.#ink.get(buffer);
     // Laid with other looks, what the buffer holds is no start for these.
     const was = held && held.looks === lookKey ? held : undefined;
@@ -614,8 +648,8 @@ export class FrameComposer {
     if (kept && was?.every((old, c) => old.length === ink[c].length)) {
       return false;
     }
-    const raster = ink.some((cell) => cell[0] === RASTER_INK);
-    if (raster || was?.some((cell) => cell[0] === RASTER_INK)) {
+    const raster = ink.some((cell) => cell[0] === RASTER_INK || cell[0] === RASTER_SURFACE_INK);
+    if (raster || was?.some((cell) => cell[0] === RASTER_INK || cell[0] === RASTER_SURFACE_INK)) {
       // Raster images already are cell caches. Vector repaint and worker
       // caches keep only stroke triples and have no access to the image.
       was = undefined;
@@ -655,6 +689,14 @@ export class FrameComposer {
     }
     buffer.size(width, height);
     buffer.clear();
+    if (ink.length === 1 && ink[0][0] === RASTER_SURFACE_INK) {
+      const liveImg = ink[0][2] as CanvasImageSource | null;
+      if (liveImg) {
+        applyDocTransform(buffer.ctx, scene.viewport);
+        buffer.ctx.drawImage(liveImg, 0, 0, scene.doc.width, scene.doc.height);
+      }
+      return true;
+    }
     const apart = () => {
       const scratch = (this.#scratch ??= this.#make());
       scratch.size(width, height);

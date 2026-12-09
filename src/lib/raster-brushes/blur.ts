@@ -22,14 +22,14 @@ interface PremultipliedBlurArea extends BlurArea {
   readonly data: Float32Array;
 }
 
-interface BlurSurface {
+export interface BlurSurface {
   readonly width: number;
   readonly height: number;
   read(rect: Rect): Uint8ClampedArray | undefined;
   write(rect: Rect, data: Uint8ClampedArray, dirtyRows: DirtyRows): void;
 }
 
-interface BlurStrokeBuffer {
+export interface BlurStrokeBuffer {
   area?: PremultipliedBlurArea;
   /** Window touched by the rolling filter. Extra pixels read ahead cannot cause eviction. */
   window?: Rect;
@@ -95,7 +95,7 @@ export function blurKernelRadius(size: number, scale: number): number {
   return Math.max(1, Math.round(radius * scale));
 }
 
-function* blurDabs(
+export function* blurDabs(
   width: number, height: number, dabs: Float32Array, from: number, to: number,
   transform: BlurTransform,
   deposit?: BlurColorDeposit,
@@ -443,7 +443,7 @@ function flushBlurBuffer(surface: BlurSurface, work: BlurStrokeBuffer): void {
 }
 
 /** Keep fractional colors between nearby dabs, including across live paint ranges. */
-function paintBlurDabs(
+export function paintBlurDabs(
   surface: BlurSurface, dabs: Iterable<BlurDab>, deposit: BlurColorDeposit | undefined, work: BlurStrokeBuffer,
 ): boolean {
   work.dirtyRows ??= new Map();
@@ -487,7 +487,7 @@ function paintBlurDabs(
   return changed;
 }
 
-function* dirtySpans(rows: DirtyRows): Generator<Rect> {
+export function* dirtySpans(rows: DirtyRows): Generator<Rect> {
   for (const [y, intervals] of rows) {
     for (const { left, right } of intervals) {
       yield { x: left, y, width: right - left, height: 1 };

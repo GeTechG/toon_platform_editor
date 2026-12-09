@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { BUILTIN_DAB_PRESETS } from '../lib/raster-brushes/builtins';
 import { StrokeInterpolator } from '../lib/raster-brushes/interpolator';
 import { configFromQuery, DEFAULT_CONFIG } from './config';
-import { buildRasterDabMetrics, generateDabStrokeSamples } from './raster-dab';
+import { buildRasterDabMetrics, generateDabStrokeSamples, runTileSurfaceBenchSuite } from './raster-dab';
 
 describe('raster dab benchmark configuration and metrics', () => {
   it('parses raster-dab query parameters for 1280x720 and 1920x1920 build-up/wash profiles', () => {
@@ -121,5 +121,81 @@ describe('raster dab benchmark configuration and metrics', () => {
     expect(refusedPresentReport.metrics.find((m) => m.name === 'input-to-paint p95')?.verdict).toBe('FAIL');
     expect(refusedPresentReport.metrics.find((m) => m.name === 'queue_settlement_ms')?.verdict).toBe('FAIL');
     expect(refusedPresentReport.metrics.find((m) => m.name === 'playback fps')?.verdict).toBe('FAIL');
+  });
+
+  it('supports 2000+ dab long pen strokes and enforces <= 16 ms pointerup_to_commit_ms and undo_latency_ms thresholds', async () => {
+    const preset = BUILTIN_DAB_PRESETS.find((p) => p.paint.mode === 'wash' && p.paint.op === 'normal') ?? BUILTIN_DAB_PRESETS[0];
+    const stepPx = Math.max(0.5, preset.size.default * preset.stroke.spacing * 0.9);
+    const samples = generateDabStrokeSamples(1920, 1920, 2200, 1, stepPx);
+    expect(samples.length).toBeGreaterThanOrEqual(2000);
+
+    const cfg = { ...DEFAULT_CONFIG, profile: 'raster-dab' as const, sheetWidth: 1920, sheetHeight: 1920, dabMode: 'wash' as const, dabCount: 2200 };
+    const passReport = buildRasterDabMetrics({
+      latenciesMs: [5, 7, 9],
+      emittedDabs: 2250,
+      queueSettlementMs: 12,
+      diskDurabilityMs: null,
+      maxQueueDepth: 1,
+      peakMemoryBytes: 24 * 1024 * 1024,
+      playbackIntervalsMs: [41, 42, 41],
+      pointerupToCommitMs: [1.5, 2.4, 3.8],
+      undoLatencyMs: [0.4, 0.7, 1.1],
+      coalescedWebpEncodes: 1,
+      flushPhasesMs: { decode: 18.2, render: 0, bounds: 1.9, encode: 380.4 },
+    }, cfg);
+    expect(passReport.overall).toBe('PASS');
+    expect(passReport.metrics.find((m) => m.name === 'pointerup_to_commit_ms')?.verdict).toBe('PASS');
+    expect(passReport.metrics.find((m) => m.name === 'undo_latency_ms')?.verdict).toBe('PASS');
+    expect(passReport.metrics.find((m) => m.name === 'coalesced_webp_encodes')?.value).toBe('1');
+    expect(passReport.metrics.find((m) => m.name === 'flush_phases_ms')?.value).toContain('encode=');
+
+    const slowFail = buildRasterDabMetrics({
+      latenciesMs: [5, 7, 9],
+      emittedDabs: 2250,
+      queueSettlementMs: 12,
+      diskDurabilityMs: null,
+      maxQueueDepth: 1,
+      peakMemoryBytes: 24 * 1024 * 1024,
+      playbackIntervalsMs: [41, 42, 41],
+      pointerupToCommitMs: [4, 19.5],
+      undoLatencyMs: [0.5, 21.0],
+      coalescedWebpEncodes: 1,
+      flushPhasesMs: { decode: 18, render: 0, bounds: 2, encode: 350 },
+    }, cfg);
+    expect(slowFail.overall).toBe('FAIL');
+    expect(slowFail.metrics.find((m) => m.name === 'pointerup_to_commit_ms')?.verdict).toBe('FAIL');
+    expect(slowFail.metrics.find((m) => m.name === 'undo_latency_ms')?.verdict).toBe('FAIL');
+
+    const uncoalescedFail = buildRasterDabMetrics({
+      latenciesMs: [5, 7, 9],
+      emittedDabs: 500,
+      queueSettlementMs: 12,
+      diskDurabilityMs: null,
+      maxQueueDepth: 1,
+      peakMemoryBytes: 24 * 1024 * 1024,
+      playbackIntervalsMs: [41, 42, 41],
+      pointerupToCommitMs: [1.5],
+      undoLatencyMs: [0.5],
+      coalescedWebpEncodes: 5,
+    }, cfg);
+    expect(uncoalescedFail.overall).toBe('FAIL');
+    expect(uncoalescedFail.metrics.find((m) => m.name === 'coalesced_webp_encodes')?.verdict).toBe('FAIL');
+
+    // Real headless execution on filled 1280x720 and 1920x1920 sheets
+    for (const [sheetWidth, sheetHeight] of [[1280, 720], [1920, 1920]] as const) {
+      const suite = await runTileSurfaceBenchSuite({
+        sheetWidth,
+        sheetHeight,
+        dabMode: 'wash',
+        targetDabs: 2500,
+        burstStrokes: 5,
+      });
+      expect(suite.longStrokeDabs).toBeGreaterThanOrEqual(2000);
+      expect(suite.pointerupCommitP95Ms).toBeLessThanOrEqual(16);
+      expect(suite.undoLatencyP95Ms).toBeLessThanOrEqual(16);
+      expect(suite.coalescedWebpEncodes).toBe(1);
+      expect(suite.flushPhasesMs.render).toBe(0);
+      expect(suite.flushPhasesMs.encode).toBeGreaterThan(0);
+    }
   });
 });

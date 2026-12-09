@@ -592,7 +592,7 @@ export function dabStreamBounds(
   return clipDabBounds(raw, sheet);
 }
 
-function clipDabBounds(raw: Rect | null, sheet: Pick<Rect, 'width' | 'height'>): Rect | null {
+export function clipDabBounds(raw: Rect | null, sheet: Pick<Rect, 'width' | 'height'>): Rect | null {
   if (!raw) return null;
   const x = Math.min(sheet.width, Math.max(0, Math.floor(raw.x)));
   const y = Math.min(sheet.height, Math.max(0, Math.floor(raw.y)));
@@ -912,7 +912,7 @@ function blendNonSeparable(
   }
 }
 
-function compositeBlendOp(
+export function compositeBlendOp(
   dst: Uint8ClampedArray,
   idx: number,
   srcR: number,
@@ -1018,7 +1018,7 @@ function compositeAlphaDarken(
   dst[idx + 3] = Math.round(clamp01(outA) * 255);
 }
 
-interface StampDabTransform {
+export interface StampDabTransform {
   readonly offsetX?: number;
   readonly offsetY?: number;
   readonly scale?: number;
@@ -1030,7 +1030,7 @@ interface StampDabTransform {
   readonly coverage?: Float32Array;
 }
 
-function* smudgeFootprints(
+export function* smudgeFootprints(
   dabs: Float32Array, from: number, to: number, sheet: Pick<Rect, 'width' | 'height'>,
   preset: RasterBrushPresetBodyV1, options: DabRangeBoundsOptions,
 ): Generator<Omit<MaskedBlurDab, 'coverage'> & { index: number }> {
@@ -1134,7 +1134,7 @@ function maskingAlphaAt(mask: StrokeMask | undefined, x: number, y: number): num
   return pixels[(row * rect.width + col) * 4 + 3] / 255;
 }
 
-function stampDabsIntoRgba(
+export function stampDabsIntoRgba(
   dst: Uint8ClampedArray,
   width: number,
   height: number,
@@ -1525,7 +1525,7 @@ function renderWashStrokePass(
   }
 }
 
-function blurColorDeposit(preset: RasterBrushPresetBodyV1, color: string): BlurColorDeposit | undefined {
+export function blurColorDeposit(preset: RasterBrushPresetBodyV1, color: string): BlurColorDeposit | undefined {
   const amount = preset.paint.blurColor ?? 0;
   return amount > 0 ? { rgb: parseHexColor(color), amount, dynamic: Boolean(preset.dynamics?.blurColor) } : undefined;
 }

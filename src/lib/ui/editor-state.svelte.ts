@@ -6,12 +6,27 @@
 import { sessionErrors } from './error-log';
 import { AudioTrackState } from '../audio/state.svelte';
 import type { DraftState } from '../draft/store';
-import { keepRasterAsset, withRasterStorage } from '../draft/raster-store';
+import { keepRasterAsset, readRasterAsset, withRasterStorage } from '../draft/raster-store';
+import { hashRasterBytes } from '../format/project';
 import { rasterSheetSize } from '../format/studio-document';
 import {
   bakeRasterSelection, copyRasterSelection, prepareRasterSelection, renderRasterSelection,
   type RasterPiece, type RasterSelection,
 } from '../render/raster-selection';
+import { encodeRasterPixels } from '../render/raster-encode';
+import { seedDecodedRaster } from '../render/raster-images';
+import { RasterFlushCoordinator, type ActiveTileFlushTarget } from '../render/raster-flush-coordinator';
+import { TileHistory } from '../render/raster-tile-history';
+import {
+  applyFillToSurface,
+  applyGeometryStrokeToSurface,
+  applySelectionTransformToSurface,
+  prepareRasterSelectionFromSurface,
+} from '../render/raster-tile-ops';
+import { StrokeTileScratch, type StrokeTileScratchOptions } from '../render/raster-tile-stroke';
+import { TileWorkingSurface } from '../render/raster-tile-surface';
+import { studioRasterSurface } from '../render/studio-raster-surface';
+import type { ActiveRasterSurfaceView } from '../render/frame-compose';
 import { rasterReferenceStackKey } from '../render/raster-handoff';
 import { rasterizeLayerMerge } from '../render/raster-layer-merge';
 import type { BlendMode, Cell, Frame, Layer, RasterCel, Stroke, ToonDocument } from '../format/types';
@@ -664,10 +679,100 @@ export class EditorState {
   private rasterRedo = $state.raw<RasterRedo[]>([]);
   private pendingRasterRedo = $state.raw<PendingRasterRedo[]>([]);
   private rasterJobs = $state.raw<readonly RasterStrokeJob[]>([]);
+  /** Reactive counter bumped on active `TileWorkingSurface` updates (mount, stroke, undo/redo, unmount). */
+  tileSurfaceVersion = $state(0);
+  private tileSurfaceDirty = $state(false);
+  private pendingTileFills = $state(0);
+  private pendingTileHistoryOp = $state.raw<Promise<void> | null>(null);
+  private tileFillChain: Promise<void> = Promise.resolve();
+  private tileCellRevisions = new WeakMap<NonNullable<Cell>, NonNullable<Cell>>();
+  private readonly activeTileScratches = new Set<StrokeTileScratch>();
+  private activeTileState: {
+    target: ActiveTileFlushTarget;
+    history: TileHistory;
+    wasContinuation: boolean;
+    mountBaseline: CellSnapshot;
+    hasMutated: boolean;
+    lastFlushed?: { hash: string; blob: Blob };
+  } | null = null;
+  private tileMountPromise: Promise<TileWorkingSurface | null> | null = null;
+  private tileMountKey = '';
+  private tileUnmountPromise = $state.raw<Promise<boolean> | null>(null);
   /** True while at least one committed raster cel is held session-only in memory pending IDB flush. */
   hasSessionOnlyRasterAssets = $state(false);
   /** Display handoff hook invoked synchronously right after a raster job commits to `doc`. */
   onRasterJobCommitted: ((row: Layer, frame: number, newCel: RasterCel | undefined, op: PendingRasterOp) => void) | null = null;
+  private syncTileDirtyFlag(): void {
+    this.tileSurfaceDirty = this.tileFlush.dirty || this.tileFlush.flushing;
+  }
+  private repointCellAcrossEdits(prevCell: Cell, nextCell: Cell, layer: number, frame: number): void {
+    if (!prevCell || !nextCell || prevCell === nextCell) return;
+    // Keep prior `this.edits` snapshots anchored to their original baseline cell so bridging
+    // `mountBaseline` on unmount/undo never skips or corrupts earlier CellSnapshot/StructureEdits.
+    this.tileCellRevisions.set(prevCell, nextCell);
+    if (this.pendingRasterRedo.length > 0) {
+      const row = this.doc.layers[layer];
+      this.pendingRasterRedo = this.pendingRasterRedo.map((entry) =>
+        entry.row === row && entry.frame === frame && entry.cell === prevCell
+          ? { ...entry, cell: nextCell }
+          : entry);
+    }
+    if (this.rasterRedo.length > 0) {
+      this.rasterRedo = this.rasterRedo.map((entry) => ({
+        snapshots: entry.snapshots,
+        restored: entry.restored.map((c) => (c === prevCell ? nextCell : c)),
+      }));
+    }
+  }
+  private readonly tileFlush = new RasterFlushCoordinator({
+    target: () => this.activeTileState?.target ?? null,
+    doc: () => this.doc,
+    keepAsset: async (hash, blob) => await keepRasterAsset(hash, blob),
+    withStorage: withRasterStorage,
+    applyCel: (layer, at, cel, durable) => {
+      const row = this.doc.layers[layer];
+      const prevCell = row.frames[at];
+      this.#write((doc) => replaceRasterCel(doc, layer, at, cel));
+      const nextCell = this.doc.layers[layer].frames[at];
+      this.repointCellAcrossEdits(prevCell, nextCell, layer, at);
+      if (this.activeTileState && this.activeTileState.target.row === row) {
+        this.activeTileState.target.ownedCell = nextCell;
+        if (studioRasterSurface.current?.surface === this.activeTileState.target.surface) {
+          studioRasterSurface.current = {
+            ...studioRasterSurface.current,
+            ownedCell: nextCell,
+          };
+        }
+      }
+      this.syncTileDirtyFlag();
+      if (!durable) {
+        this.hasSessionOnlyRasterAssets = true;
+        this.canvasHint = { text: t('canvas.raster_storage') };
+      }
+    },
+    onSessionOnly: () => {
+      this.hasSessionOnlyRasterAssets = true;
+      this.canvasHint = { text: t('canvas.raster_storage') };
+    },
+    onFlushed: (cel, _revision, _durable, blob) => {
+      if (this.activeTileState) {
+        this.activeTileState.lastFlushed = cel && blob ? { hash: cel.hash, blob } : undefined;
+      }
+      this.syncTileDirtyFlag();
+    },
+    onSettled: () => {
+      this.syncTileDirtyFlag();
+    },
+    onError: (err) => {
+      this.syncTileDirtyFlag();
+      console.warn('raster tile flush failed:', err);
+      this.canvasHint = {
+        text: err instanceof RasterMemoryLimitError
+          ? t('canvas.raster_memory_limit')
+          : t('canvas.raster_unavailable'),
+      };
+    },
+  });
   private readonly rasterQueue = new RasterWriteQueue({
     doc: () => this.doc,
     keepAsset: keepRasterAsset,
@@ -678,6 +783,10 @@ export class EditorState {
       const snapshots = this.snapshotCells({ layers: [layer], frames: [at] });
       this.#write((doc) => replaceRasterCel(doc, layer, at, cel));
       const nextCell = this.doc.layers[layer].frames[at];
+      if (this.activeTileState && this.activeTileState.target.row === row) {
+        // Legacy raster queue commit replaced the active cel: drop any stale/orphaned surface so it remounts cleanly.
+        this.disposeTileSurfaceImmediate();
+      }
       if (this.pendingRasterRedo.length > 0) {
         this.pendingRasterRedo = this.pendingRasterRedo.map((entry) =>
           entry.row === row && entry.frame === at && entry.cell === prevCell
@@ -2324,6 +2433,11 @@ export class EditorState {
       }
       this.activeLayer = index;
       this.syncToolForLayerKind(wasRaster);
+      if (this.activeTileState && this.activeTileState.target.row !== this.doc.layers[index]) {
+        if (!this.syncUnmountCleanTileSurface()) {
+          void this.unmountActiveTileSurface();
+        }
+      }
     }
   }
 
@@ -2371,6 +2485,7 @@ export class EditorState {
    */
   addLayerAtActive(ctrlKey = false, kind?: Layer['kind']): void {
     if (this.deferForRasterTransform(() => this.addLayerAtActive(ctrlKey, kind))) return;
+    if (this.deferForTileSurface(() => this.addLayerAtActive(ctrlKey, kind))) return;
     if (this.playing || this.doc.layers.length >= MAX_LAYERS || !this.leaveTransform()) {
       return;
     }
@@ -2410,6 +2525,7 @@ export class EditorState {
 
   removeActiveLayer(): void {
     if (this.deferForRasterTransform(() => this.removeActiveLayer())) return;
+    if (this.deferForTileSurface(() => this.removeActiveLayer())) return;
     if (this.playing || this.doc.layers.length <= 1 || !this.leaveTransform()) {
       return;
     }
@@ -2444,6 +2560,10 @@ export class EditorState {
     this.layerMergePending = true;
     try {
       if (this.rasterStrokePending) await this.settleRasterStrokes();
+      if (this.hasMountedTileSurface) {
+        const unmounted = await this.unmountActiveTileSurface();
+        if (!unmounted) return false;
+      }
       const doc = this.doc;
       const current = () => this.doc === doc && this.docOpens === opened && this.timelineRevision === revision
         && doc.layers[upperIndex] === upper && doc.layers[upperIndex - 1] === lower
@@ -2475,6 +2595,7 @@ export class EditorState {
   }
 
   private applyLayerMerge(upperIndex: number, frames: Cell[], kind?: Layer['kind']): void {
+    this.syncUnmountCleanTileSurface();
     const wasRaster = this.activeLayerIsRaster;
     const before = this.takeStructure();
     this.#write((doc) => mergeLayerDown(doc, upperIndex, frames, kind));
@@ -2501,6 +2622,13 @@ export class EditorState {
   moveLayerTo(from: number, to: number, merge = false): void {
     if (from === to || to < 0 || to >= this.doc.layers.length
       || !this.leaveTransform() || this.rasterTransformPending) {
+      return;
+    }
+    if (!merge && this.deferForTileSurface(() => this.moveLayerTo(from, to, merge))) return;
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      void this.settleRasterStrokes().then((ok) => {
+        if (ok) void this.unmountActiveTileSurface();
+      });
       return;
     }
     const top = this.edits[this.edits.length - 1];
@@ -2574,6 +2702,7 @@ export class EditorState {
   /** A change of a layer's look, filed as a structure step (the snapshot keeps every look). */
   #writeLook(change: (doc: ToonDocument) => void, merge = false): void {
     if (this.deferForRasterTransform(() => this.#writeLook(change, merge))) return;
+    if (this.deferForTileSurface(() => this.#writeLook(change, merge))) return;
     if (this.playing || !this.leaveTransform()) {
       return;
     }
@@ -3010,7 +3139,11 @@ export class EditorState {
   /** Whether the sheet can still be given another size (`sheet-size.ts`). */
   get sheetOpen(): boolean {
     const history = this.edits.length + this.undone.length + this.rasterRedo.length + this.pendingRasterRedo.length;
-    return sheetOpen(this.doc, history) && !this.transform && !this.rasterStrokePending;
+    return sheetOpen(this.doc, history)
+      && !this.transform
+      && !this.rasterStrokePending
+      && !this.hasActiveTileUndo
+      && !this.hasActiveTileRedo;
   }
 
   /**
@@ -3019,6 +3152,9 @@ export class EditorState {
    */
   setSheet(value: string, fps = this.doc.frame_rate): void {
     if (!this.sheetOpen) {
+      return;
+    }
+    if (!this.syncUnmountCleanTileSurface()) {
       return;
     }
     this.#write((doc) => {
@@ -3037,6 +3173,7 @@ export class EditorState {
     const wasRaster = this.activeLayerIsRaster;
     // A session open on the old drawing would be applied to this one.
     this.cancelTransform();
+    this.disposeTileSurfaceImmediate();
     this.rasterSelectionWrite = null;
     this.doc = doc;
     this.docOpens += 1;
@@ -3069,6 +3206,11 @@ export class EditorState {
       this.selection = { frames: [index], layers: [this.activeLayer] };
     }
     this.activeFrame = index;
+    if (this.activeTileState && (this.activeTileState.target.frame !== index || this.activeTileState.target.row !== this.doc.layers[this.activeLayer])) {
+      if (!this.syncUnmountCleanTileSurface()) {
+        void this.unmountActiveTileSurface();
+      }
+    }
   }
 
   /**
@@ -3082,6 +3224,11 @@ export class EditorState {
     if (!extend) {
       this.visitedFrames = pushVisited(this.visitedFrames, this.activeFrame, frame);
       this.activeFrame = frame;
+      if (this.activeTileState && this.activeTileState.target.frame !== frame) {
+        if (!this.syncUnmountCleanTileSurface()) {
+          void this.unmountActiveTileSurface();
+        }
+      }
     }
     this.selection = columnSelection(this.activeFrame, frame, this.doc.layers.length, extend);
   }
@@ -3140,6 +3287,7 @@ export class EditorState {
    * cell; the frame it left goes into the onion history like any other move.
    */
   private structureStep(change: () => void, ghost = true): void {
+    this.syncUnmountCleanTileSurface();
     const left = this.activeFrame;
     const before = this.takeStructure();
     change();
@@ -3156,6 +3304,7 @@ export class EditorState {
    */
   addFrameAfterActive(make?: (frames: readonly Cell[], i: number) => Cell): void {
     if (this.deferForRasterTransform(() => this.addFrameAfterActive(make))) return;
+    if (this.deferForTileSurface(() => this.addFrameAfterActive(make))) return;
     if (!make && this.columnsToKey) {
       this.keyPickedColumns();
       return;
@@ -3202,6 +3351,7 @@ export class EditorState {
    */
   keyPickedColumns(): void {
     if (this.deferForRasterTransform(() => this.keyPickedColumns())) return;
+    if (this.deferForTileSurface(() => this.keyPickedColumns())) return;
     const reach = this.keyReach(true);
     if (reach && !reach.layers.length && !this.playing) {
       this.canvasHint = { text: t('canvas.locked_layer') };
@@ -3249,6 +3399,7 @@ export class EditorState {
   /** Ctrl+«+»: an empty drawing in front of the current cell of the active layer, its tail pushed. */
   addFrameBeforeActive(): void {
     if (this.deferForRasterTransform(() => this.addFrameBeforeActive())) return;
+    if (this.deferForTileSurface(() => this.addFrameBeforeActive())) return;
     if (this.playing || !this.canAddFrame || !this.leaveTransform()) {
       return;
     }
@@ -3287,6 +3438,7 @@ export class EditorState {
    */
   removeActiveFrame(): void {
     if (this.deferForRasterTransform(() => this.removeActiveFrame())) return;
+    if (this.deferForTileSurface(() => this.removeActiveFrame())) return;
     if (this.playing || !this.leaveTransform()) {
       return;
     }
@@ -3323,6 +3475,7 @@ export class EditorState {
   /** «Удалить столбец»: the tick leaves every layer, the film a tick shorter. After one question that names the range. */
   removeColumns(): void {
     if (this.deferForRasterTransform(() => this.removeColumns())) return;
+    if (this.deferForTileSurface(() => this.removeColumns())) return;
     if (this.playing || !this.canRemoveColumn || !this.leaveTransform()) {
       return;
     }
@@ -3364,6 +3517,7 @@ export class EditorState {
 
   /** Escape on a drag: its step taken back, unfiled — everything as the drag found it. */
   withdrawGesture(): void {
+    if (this.activeTileState) this.syncUnmountCleanTileSurface();
     const top = this.gestureTop();
     this.gestureStep = null;
     if (!top) return;
@@ -3403,6 +3557,7 @@ export class EditorState {
   /** Both the edge handle and the menu commit one undoable layer edit. */
   setExposureDuration(duration: number): void {
     if (this.deferForRasterTransform(() => this.setExposureDuration(duration))) return;
+    if (this.deferForTileSurface(() => this.setExposureDuration(duration))) return;
     if (this.playing || this.layerLocked(this.activeLayer) || !Number.isInteger(duration)) return;
     const range = this.activeExposure;
     if (duration < 1 || duration > range.maxDuration || duration === range.duration || !this.leaveTransform()) return;
@@ -3430,6 +3585,7 @@ export class EditorState {
    */
   setFilmLength(cells: number): void {
     if (this.deferForRasterTransform(() => this.setFilmLength(cells))) return;
+    if (this.deferForTileSurface(() => this.setFilmLength(cells))) return;
     const to = Math.min(MAX_FRAMES, Math.max(1, Math.round(cells)));
     if (this.playing || !Number.isFinite(cells) || to === frameCount(this.doc) || !this.leaveTransform()) {
       return;
@@ -3455,6 +3611,12 @@ export class EditorState {
       || !this.leaveTransform() || this.rasterTransformPending) {
       return;
     }
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      void this.settleRasterStrokes().then((ok) => {
+        if (ok) void this.unmountActiveTileSurface();
+      });
+      return;
+    }
     const before = this.takeStructure();
     this.#write((doc) => copyFrames(doc, from, count, to));
     const inBlock = Math.min(count - 1, Math.max(0, this.activeFrame - from));
@@ -3471,6 +3633,7 @@ export class EditorState {
    * brought back to where it began, or put away by Escape, made no copy.
    */
   withdrawFrames(): void {
+    if (this.activeTileState) this.syncUnmountCleanTileSurface();
     const top = this.restorableStructure;
     if (!top?.framesMoved) {
       return;
@@ -3500,6 +3663,7 @@ export class EditorState {
   /** «Сдвинуть столбец влево/вправо»: the move a drag of the number makes, without the drag (WCAG 2.5.7). */
   shiftFrames(step: -1 | 1): void {
     if (this.deferForRasterTransform(() => this.shiftFrames(step))) return;
+    if (this.deferForTileSurface(() => this.shiftFrames(step))) return;
     const { from, count } = this.framesToShift;
     if (this.canShiftFrames(step)) this.moveColumnsTo(from, count, from + step);
   }
@@ -3535,6 +3699,12 @@ export class EditorState {
   /** One step of a carry of cells: the drag's own step undone, then `write` from the start; the block and the active cell ride along. */
   private carryCells(merge: boolean, write: (doc: ToonDocument, layers: number[]) => number, from: number, count: number, target: 'cells' | 'columns' | 'clips' = 'cells'): number | null {
     if (this.playing || !this.leaveTransform() || this.rasterTransformPending) {
+      return null;
+    }
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      void this.settleRasterStrokes().then((ok) => {
+        if (ok) void this.unmountActiveTileSurface();
+      });
       return null;
     }
     const folded = merge ? this.gestureTop() : undefined;
@@ -3576,6 +3746,7 @@ export class EditorState {
   /** The menu moves to the next complete clip boundary, as a drag does. */
   shiftCells(step: -1 | 1): void {
     if (!this.canShiftCells(step) || this.deferForRasterTransform(() => this.shiftCells(step))) return;
+    if (this.deferForTileSurface(() => this.shiftCells(step))) return;
     const pack = this.selectedPack;
     const home = pack.offsets.indexOf(0);
     this.moveCellsInLayer(pack, pack.offsets[home + step]);
@@ -3629,6 +3800,10 @@ export class EditorState {
 
   private cutCells(target: CellSelection): void {
     if (this.playing || !this.mayEdit(target.layers)) return;
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      this.afterRasterPaint(() => this.cutCells(target), false);
+      return;
+    }
     this.copyCurrentSelection(target, this.doc);
     const snapshots = this.snapshotCells(target);
     // One empty frame per layer: the buffer's frames cycle over the whole range.
@@ -3671,6 +3846,10 @@ export class EditorState {
 
   private applyCopiedCells(write: typeof replaceCells): void {
     if (this.copiedCells && this.deferForRasterTransform(() => this.applyCopiedCells(write))) return;
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      this.afterRasterPaint(() => this.applyCopiedCells(write));
+      return;
+    }
     const buffer = this.copiedCells;
     if (!buffer) {
       return;
@@ -3879,6 +4058,469 @@ export class EditorState {
     return restorableBlock<CellSnapshot>(this.doc, this.edits, this.activeCell);
   }
 
+  private get activeTileEntry() {
+    void this.tileSurfaceVersion;
+    const state = this.activeTileState;
+    const row = this.doc.layers[this.activeLayer];
+    if (!state || !row || state.target.row !== row || state.target.surface.disposed) return null;
+    if (this.activeFrame < 0 || this.activeFrame >= row.frames.length) return null;
+    if (this.activeFrame !== state.target.frame) return null;
+    if (row.frames[this.activeFrame] !== state.target.ownedCell) return null;
+    const sheet = rasterSheetSize(this.doc);
+    if (state.target.surface.width !== sheet.width || state.target.surface.height !== sheet.height) return null;
+    return state;
+  }
+
+  get hasMountedTileSurface(): boolean {
+    void this.tileSurfaceVersion;
+    return this.activeTileState !== null;
+  }
+
+  get activeRasterSurfaceView(): ActiveRasterSurfaceView | null {
+    const entry = this.activeTileEntry;
+    if (!entry) return null;
+    const surface = entry.target.surface;
+    return {
+      revision: this.tileSurfaceVersion,
+      image: surface.displayCanvas,
+      sync: () => surface.syncDisplaySurface(),
+    };
+  }
+
+  activeTileSurfaceReady(layerIndex: number, frame: number): boolean {
+    const row = this.doc.layers[layerIndex];
+    const state = this.activeTileState;
+    if (!state || !row || state.target.row !== row || state.target.frame !== frame || state.target.surface.disposed) {
+      return false;
+    }
+    if (row.frames[frame] !== state.target.ownedCell) return false;
+    const sheet = rasterSheetSize(this.doc);
+    return state.target.surface.width === sheet.width && state.target.surface.height === sheet.height;
+  }
+
+  activeTileSurface(layerIndex: number, frame: number): TileWorkingSurface | undefined {
+    const row = this.doc.layers[layerIndex];
+    const state = this.activeTileState;
+    if (!state || !row || state.target.row !== row || state.target.frame !== frame || state.target.surface.disposed) {
+      return undefined;
+    }
+    if (row.frames[frame] !== state.target.ownedCell) return undefined;
+    const sheet = rasterSheetSize(this.doc);
+    if (state.target.surface.width !== sheet.width || state.target.surface.height !== sheet.height) return undefined;
+    return state.target.surface;
+  }
+
+  private clearActiveScratchesFor(surface: TileWorkingSurface): void {
+    for (const s of this.activeTileScratches) {
+      if (s.surface === surface) {
+        s.discard(surface);
+        this.activeTileScratches.delete(s);
+      }
+    }
+    this.tileFlush.setPaused(this.activeTileScratches.size > 0);
+  }
+
+  private bridgeActiveTileHistoryToEdits(state: NonNullable<EditorState['activeTileState']>): void {
+    if (!state.hasMutated) return;
+    const layerIdx = this.doc.layers.indexOf(state.target.row);
+    const frame = state.target.frame;
+    if (layerIdx < 0 || frame < 0 || frame >= state.target.row.frames.length) return;
+    state.mountBaseline.layer = layerIdx;
+    state.mountBaseline.frame = frame;
+    this.pushEdit([state.mountBaseline], true);
+  }
+
+  private syncUnmountCleanTileSurface(): boolean {
+    const state = this.activeTileState;
+    if (!state) return true;
+    if (
+      this.tileSurfaceDirty
+      || this.tileFlush.dirty
+      || this.tileFlush.flushing
+      || this.pendingTileFills > 0
+      || this.pendingTileHistoryOp !== null
+      || this.activeTileScratches.size > 0
+      || this.tileUnmountPromise !== null
+    ) {
+      return false;
+    }
+    this.bridgeActiveTileHistoryToEdits(state);
+    this.clearActiveScratchesFor(state.target.surface);
+    this.tileFlush.cancel();
+    this.activeTileState = null;
+    this.tileSurfaceDirty = false;
+    studioRasterSurface.current = undefined;
+    studioRasterSurface.notify();
+    state.history.clear();
+    state.target.surface.dispose();
+    this.tileSurfaceVersion += 1;
+    return true;
+  }
+
+  private disposeTileSurfaceImmediate(): void {
+    this.tileFlush.cancel();
+    this.activeTileScratches.clear();
+    this.tileMountPromise = null;
+    this.tileMountKey = '';
+    const prev = this.activeTileState;
+    this.activeTileState = null;
+    this.tileSurfaceDirty = false;
+    studioRasterSurface.current = undefined;
+    studioRasterSurface.notify();
+    if (prev) {
+      prev.history.clear();
+      prev.target.surface.dispose();
+    }
+    this.tileSurfaceVersion += 1;
+  }
+
+  /**
+   * Ensures the single active `TileWorkingSurface` is mounted for `(layerIndex, frame)`.
+   * Preserves continuation holds (`row.frames[frame] === null`) in `doc` until
+   * the first actual mutation commits, and unmounts any previously mounted surface first.
+   */
+  ensureActiveTileSurface(layerIndex = this.activeLayer, frame = this.activeFrame): Promise<TileWorkingSurface | null> {
+    if (this.playing) return Promise.resolve(null);
+    const row = this.doc.layers[layerIndex];
+    if (!row || row.kind !== 'raster' || frame < 0 || frame >= row.frames.length) {
+      return Promise.resolve(null);
+    }
+    const existing = this.activeTileState;
+    const sheet = rasterSheetSize(this.doc);
+    if (
+      existing
+      && existing.target.row === row
+      && existing.target.frame === frame
+      && row.frames[frame] === existing.target.ownedCell
+      && !existing.target.surface.disposed
+      && existing.target.surface.width === sheet.width
+      && existing.target.surface.height === sheet.height
+    ) {
+      return Promise.resolve(existing.target.surface);
+    }
+    const key = `${this.docOpens}:${this.doc.layers.indexOf(row)}:${frame}`;
+    if (this.tileMountPromise && this.tileMountKey === key) {
+      return this.tileMountPromise;
+    }
+    const promise = this.mountActiveTileSurface(layerIndex, frame).finally(() => {
+      if (this.tileMountPromise === promise) {
+        this.tileMountPromise = null;
+        this.tileMountKey = '';
+      }
+    });
+    this.tileMountKey = key;
+    this.tileMountPromise = promise;
+    return promise;
+  }
+
+  private async mountActiveTileSurface(layerIndex: number, frame: number): Promise<TileWorkingSurface | null> {
+    if (this.activeTileState) {
+      const unmounted = await this.unmountActiveTileSurface();
+      if (!unmounted) return null;
+    }
+    if (this.rasterJobs.length > 0) {
+      await this.rasterQueue.settle();
+    }
+    const opened = this.docOpens;
+    const row = this.doc.layers[layerIndex];
+    if (!row || row.kind !== 'raster' || frame < 0 || frame >= row.frames.length || this.playing) {
+      return null;
+    }
+    if (this.rasterQueue.hasPendingFor(row, frame)) {
+      return null;
+    }
+    const shown = resolveCell(row, frame);
+    const wasContinuation = row.frames[frame] === null;
+    const sheet = rasterSheetSize(this.doc);
+    let surface: TileWorkingSurface;
+    try {
+      surface = await TileWorkingSurface.mount({
+        width: sheet.width,
+        height: sheet.height,
+        cel: shown.raster,
+      });
+    } catch (err) {
+      if (this.docOpens === opened) {
+        this.canvasHint = {
+          text: err instanceof RasterMemoryLimitError
+            ? t('canvas.raster_memory_limit')
+            : t('canvas.raster_unavailable'),
+        };
+      }
+      return null;
+    }
+
+    if (
+      this.docOpens !== opened
+      || this.doc.layers.indexOf(row) !== layerIndex
+      || this.playing
+      || this.activeTileState !== null
+      || this.rasterQueue.hasPendingFor(row, frame)
+    ) {
+      surface.dispose();
+      return null;
+    }
+
+    const ownedCell = row.frames[frame];
+    const [mountBaseline] = this.snapshotCells({ layers: [layerIndex], frames: [frame] });
+    const history = new TileHistory(surface.grid, undefined, shown.raster);
+    this.activeTileState = {
+      target: { surface, row, frame, ownedCell, layerIndex },
+      history,
+      wasContinuation,
+      mountBaseline,
+      hasMutated: false,
+    };
+    this.tileFlush.resetBaseline(surface);
+    this.syncTileDirtyFlag();
+    this.tileSurfaceVersion += 1;
+    studioRasterSurface.current = { row, frame, ownedCell, surface, version: this.tileSurfaceVersion };
+    studioRasterSurface.notify();
+    return surface;
+  }
+
+  /**
+   * Flushes any pending tile edits to WebP, pre-seeds `rasterImages` via
+   * `seedDecodedRaster` when clean to prevent flicker across unmount, bridges
+   * net history into `EditorState.edits`, and releases memory. Preserves the dirty
+   * surface without data loss if `tileFlush.settle()` fails on a hard error.
+   */
+  unmountActiveTileSurface(): Promise<boolean> {
+    if (this.tileUnmountPromise) return this.tileUnmountPromise;
+    const state = this.activeTileState;
+    if (!state) return Promise.resolve(true);
+
+    const task = (async () => {
+      if (this.pendingTileHistoryOp) {
+        await this.pendingTileHistoryOp.catch(() => undefined);
+      }
+      if (this.pendingTileFills > 0) {
+        await this.tileFillChain.catch(() => undefined);
+      }
+      this.clearActiveScratchesFor(state.target.surface);
+      const settled = await this.tileFlush.settle();
+      if (!settled || this.tileFlush.dirty) {
+        this.syncTileDirtyFlag();
+        return false;
+      }
+      const { surface } = state.target;
+      const cel = surface.mountedCel;
+      if (cel && !surface.disposed && typeof createImageBitmap === 'function') {
+        const matchedBlob = state.lastFlushed?.hash === cel.hash ? state.lastFlushed.blob : undefined;
+        const canvas = surface.syncDisplaySurface();
+        if (canvas) {
+          try {
+            const bitmap = await createImageBitmap(
+              canvas as ImageBitmapSource,
+              cel.x,
+              cel.y,
+              cel.width,
+              cel.height,
+            );
+            seedDecodedRaster(cel, bitmap, matchedBlob);
+          } catch {
+            if (matchedBlob) {
+              const bitmap = await createImageBitmap(matchedBlob).catch(() => null);
+              if (bitmap) seedDecodedRaster(cel, bitmap, matchedBlob);
+            }
+          }
+        }
+      }
+      this.bridgeActiveTileHistoryToEdits(state);
+      if (this.activeTileState === state) {
+        this.activeTileState = null;
+      }
+      this.syncTileDirtyFlag();
+      studioRasterSurface.current = undefined;
+      studioRasterSurface.notify();
+      state.history.clear();
+      state.target.surface.dispose();
+      this.tileSurfaceVersion += 1;
+      return true;
+    })().finally(() => {
+      if (this.tileUnmountPromise === task) {
+        this.tileUnmountPromise = null;
+      }
+    });
+    this.tileUnmountPromise = task;
+    return task;
+  }
+
+  private afterTileMutation(surface: TileWorkingSurface, history: TileHistory, clearRedo: boolean): void {
+    const state = this.activeTileState;
+    if (!state || state.target.surface !== surface || state.history !== history || surface.disposed) {
+      return;
+    }
+    const row = state.target.row;
+    const frame = state.target.frame;
+    const layerIdx = this.doc.layers.indexOf(row);
+    let restoredNullBaseline = false;
+    if (layerIdx >= 0 && frame >= 0 && frame < row.frames.length) {
+      if (state.wasContinuation && row.frames[frame] === null && history.canUndo) {
+        // Materialize continuation hold on first actual committed mutation
+        this.#write((doc) => replaceRasterCel(doc, layerIdx, frame, state.mountBaseline.raster));
+        state.target.ownedCell = row.frames[frame];
+      } else if (!history.canUndo) {
+        // Restoring all the way back to mount baseline puts exact pre-mount Frame (or null hold)
+        // back and resets flush baseline so earlier CellSnapshots/StructureEdits stay undoable.
+        let restoreToBaseline = false;
+        if (state.wasContinuation) {
+          const prev = frame > 0 ? resolveCell(row, frame - 1) : undefined;
+          restoreToBaseline = row.frames[frame] !== null
+            && prev !== undefined
+            && sameStrokes(state.mountBaseline.strokes, prev.strokes)
+            && sameRasterCel(state.mountBaseline.raster, prev.raster);
+        } else {
+          restoreToBaseline = row.frames[frame] !== state.mountBaseline.was;
+        }
+        if (restoreToBaseline) {
+          this.#write((doc) => {
+            doc.layers[layerIdx].frames[frame] = state.mountBaseline.was;
+          });
+          state.target.ownedCell = state.mountBaseline.was;
+        }
+        if (!state.wasContinuation || row.frames[frame] === null) {
+          surface.setMountedCel(state.mountBaseline.raster);
+          this.tileFlush.resetBaseline(surface);
+          restoredNullBaseline = true;
+        }
+      }
+    }
+    state.hasMutated = state.hasMutated || history.canUndo;
+    this.tileSurfaceVersion += 1;
+    if (studioRasterSurface.current?.surface === surface) {
+      studioRasterSurface.current = {
+        ...studioRasterSurface.current,
+        ownedCell: state.target.ownedCell,
+        version: this.tileSurfaceVersion,
+      };
+      studioRasterSurface.notify();
+    }
+    if (clearRedo) {
+      this.undone = [];
+      this.redoStructure = null;
+      this.rasterRedo = [];
+      this.clearPendingRasterRedo();
+    }
+    if (!restoredNullBaseline) {
+      this.tileFlush.schedule();
+    }
+    this.syncTileDirtyFlag();
+    this.touched = true;
+    if (history.needsCompaction) {
+      const opened = this.docOpens;
+      void history.compact(async (rgba, bounds) => {
+        const imageData = typeof ImageData !== 'undefined'
+          ? new ImageData(rgba, bounds.width, bounds.height)
+          : ({ data: rgba, width: bounds.width, height: bounds.height } as ImageData);
+        const bytes = await encodeRasterPixels(imageData);
+        const hash = await hashRasterBytes(bytes.buffer);
+        const blob = new Blob([bytes], { type: 'image/webp' });
+        await withRasterStorage(() => keepRasterAsset(hash, blob));
+        return { ...bounds, hash };
+      }).then(() => {
+        if (this.docOpens === opened && this.activeTileState === state) {
+          this.tileSurfaceVersion += 1;
+        }
+      }, (err) => {
+        console.warn('raster tile history compaction failed:', err);
+      });
+    }
+  }
+
+  beginTileStrokeScratch(
+    layerIndex: number,
+    frame: number,
+    options: Omit<StrokeTileScratchOptions, 'surface'>,
+  ): StrokeTileScratch | null {
+    const row = this.doc.layers[layerIndex];
+    const state = this.activeTileState;
+    if (
+      !row
+      || !state
+      || state.target.row !== row
+      || state.target.frame !== frame
+      || row.frames[frame] !== state.target.ownedCell
+      || state.target.surface.disposed
+    ) {
+      return null;
+    }
+    const scratch = new StrokeTileScratch({ ...options, surface: state.target.surface });
+    this.activeTileScratches.add(scratch);
+    this.tileFlush.setPaused(true);
+    return scratch;
+  }
+
+  notifyLiveTileStroke(_surface: TileWorkingSurface): void {
+    // Only bump tileSurfaceVersion for the active FrameComposer canvas view; do NOT
+    // broadcast studioRasterSurface.notify() at pointermove frequency across LayerThumbs.
+    this.tileSurfaceVersion += 1;
+  }
+
+  commitActiveTileStroke(
+    layerIndex: number,
+    frame: number,
+    scratch: StrokeTileScratch | null,
+    fallbackDab?: DabStrokeCommitPayload,
+  ): void {
+    if (scratch) {
+      this.activeTileScratches.delete(scratch);
+    }
+    if (!this.mayEdit([layerIndex])) {
+      if (scratch) {
+        scratch.discard(scratch.surface);
+      }
+      this.tileFlush.setPaused(this.activeTileScratches.size > 0);
+      return;
+    }
+    const row = this.doc.layers[layerIndex];
+    const state = this.activeTileState;
+    if (
+      scratch
+      && row
+      && state
+      && state.target.row === row
+      && state.target.frame === frame
+      && row.frames[frame] === state.target.ownedCell
+      && scratch.surface === state.target.surface
+      && !state.target.surface.disposed
+    ) {
+      const entry = scratch.commitTo(state.target.surface, state.history);
+      this.tileFlush.setPaused(this.activeTileScratches.size > 0);
+      if (entry) {
+        this.afterTileMutation(state.target.surface, state.history, true);
+      } else {
+        this.tileSurfaceVersion += 1;
+      }
+      return;
+    }
+    if (scratch) {
+      scratch.discard(scratch.surface);
+    }
+    this.tileFlush.setPaused(this.activeTileScratches.size > 0);
+    if (fallbackDab) {
+      this.commitRasterDabStroke(layerIndex, fallbackDab, frame);
+    }
+  }
+
+  discardActiveTileStroke(scratch: StrokeTileScratch | null): void {
+    if (!scratch) return;
+    this.activeTileScratches.delete(scratch);
+    scratch.discard(scratch.surface);
+    this.tileFlush.setPaused(this.activeTileScratches.size > 0);
+    if (this.activeTileState?.target.surface === scratch.surface && !scratch.surface.disposed) {
+      this.tileSurfaceVersion += 1;
+    }
+  }
+
+  private get hasActiveTileUndo(): boolean {
+    return this.activeTileEntry?.history.canUndo ?? false;
+  }
+
+  private get hasActiveTileRedo(): boolean {
+    return this.activeTileEntry?.history.canRedo ?? false;
+  }
+
   private clearPendingRasterRedo(): void {
     for (const entry of this.pendingRasterRedo) {
       entry.releasePin?.();
@@ -3931,6 +4573,7 @@ export class EditorState {
     }
     if (this.playing) return false;
     return this.hasPendingActiveRasterJob
+      || this.hasActiveTileUndo
       || (this.activeCell?.strokes.length ?? 0) > 0
       || this.restorableStructure !== undefined
       || this.restorableEdit !== undefined;
@@ -3951,6 +4594,7 @@ export class EditorState {
       && (!last.at || (last.at.layer === this.activeLayer && last.at.frame === this.activeFrame));
     return !this.playing && (
       this.redoablePendingRaster !== undefined
+      || this.hasActiveTileRedo
       || (!this.rasterJobs.length
         && (this.redoableStructure !== undefined || this.redoableRaster !== undefined || here))
     );
@@ -3987,8 +4631,15 @@ export class EditorState {
     if (this.undoPendingRasterJob()) {
       return;
     }
+    if (this.undoActiveTileSurface()) {
+      return;
+    }
     if (this.rasterJobs.length) {
       this.afterRasterPaint(() => this.undo());
+      return;
+    }
+    if (this.activeTileState && !this.syncUnmountCleanTileSurface()) {
+      this.afterRasterPaint(() => this.undo(), false);
       return;
     }
     // ponytail: a block edit or a delete is undoable but not redoable —
@@ -4102,6 +4753,13 @@ export class EditorState {
     }
     // A move is structure: a hidden active layer does not refuse it.
     if (this.playing) return;
+    if (this.redoActiveTileSurface()) {
+      return;
+    }
+    if (this.activeTileState && (this.redoableStructure || this.redoableRaster) && !this.syncUnmountCleanTileSurface()) {
+      this.afterRasterPaint(() => this.redo(), false);
+      return;
+    }
     if (!this.rasterJobs.length) {
       const again = this.redoableStructure;
       if (again) {
@@ -4134,6 +4792,9 @@ export class EditorState {
         this.touched = true;
         return;
       }
+    }
+    if (this.redoablePendingRaster) {
+      // pending raster redo handled below
     }
     const pending = this.redoablePendingRaster;
     if (pending) {
@@ -4178,6 +4839,70 @@ export class EditorState {
     this.touched = true;
   }
 
+  private undoActiveTileSurface(): boolean {
+    const entry = this.activeTileEntry;
+    if (!entry || !entry.history.canUndo) return false;
+    if (!this.mayEdit(undefined, true)) return true;
+    const { surface } = entry.target;
+    const sync = entry.history.undoSync(surface);
+    if (sync === 'applied') {
+      this.afterTileMutation(surface, entry.history, false);
+      return true;
+    }
+    if (sync === 'needs-async') {
+      const opened = this.docOpens;
+      const op = entry.history.undo(surface, readRasterAsset).then((ok) => {
+        if (ok && this.docOpens === opened && this.activeTileState === entry && !surface.disposed) {
+          this.afterTileMutation(surface, entry.history, false);
+        }
+      }, (err) => {
+        console.warn('raster tile undo failed:', err);
+        if (this.docOpens === opened) {
+          this.canvasHint = { text: t('canvas.raster_unavailable') };
+        }
+      }).finally(() => {
+        if (this.pendingTileHistoryOp === op) {
+          this.pendingTileHistoryOp = null;
+        }
+      });
+      this.pendingTileHistoryOp = op;
+      return true;
+    }
+    return false;
+  }
+
+  private redoActiveTileSurface(): boolean {
+    const entry = this.activeTileEntry;
+    if (!entry || !entry.history.canRedo) return false;
+    if (!this.mayEdit(undefined, true)) return true;
+    const { surface } = entry.target;
+    const sync = entry.history.redoSync(surface);
+    if (sync === 'applied') {
+      this.afterTileMutation(surface, entry.history, false);
+      return true;
+    }
+    if (sync === 'needs-async') {
+      const opened = this.docOpens;
+      const op = entry.history.redo(surface, readRasterAsset).then((ok) => {
+        if (ok && this.docOpens === opened && this.activeTileState === entry && !surface.disposed) {
+          this.afterTileMutation(surface, entry.history, false);
+        }
+      }, (err) => {
+        console.warn('raster tile redo failed:', err);
+        if (this.docOpens === opened) {
+          this.canvasHint = { text: t('canvas.raster_unavailable') };
+        }
+      }).finally(() => {
+        if (this.pendingTileHistoryOp === op) {
+          this.pendingTileHistoryOp = null;
+        }
+      });
+      this.pendingTileHistoryOp = op;
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Appends a finished stroke to the frame it was begun on (the active one
    * unless the caller pinned it). The one place strokes
@@ -4191,7 +4916,21 @@ export class EditorState {
     const row = this.doc.layers[layerIndex];
     if (row?.kind === 'raster') {
       if (isRasterStrokeTool(stroke.tool)) {
-        this.queueRasterStroke(row, frame, stroke);
+        const state = this.activeTileState;
+        if (
+          state
+          && state.target.row === row
+          && state.target.frame === frame
+          && row.frames[frame] === state.target.ownedCell
+          && !state.target.surface.disposed
+        ) {
+          const entry = applyGeometryStrokeToSurface(state.target.surface, state.history, stroke);
+          if (entry) {
+            this.afterTileMutation(state.target.surface, state.history, true);
+          }
+        } else {
+          this.queueRasterStroke(row, frame, stroke);
+        }
       }
       return;
     }
@@ -4248,12 +4987,29 @@ export class EditorState {
     }
   }
 
-  settleRasterStrokes(): Promise<void> {
-    return this.rasterQueue.settle();
+  async settleRasterStrokes(): Promise<boolean> {
+    if (this.tileUnmountPromise) {
+      await this.tileUnmountPromise;
+    }
+    if (this.pendingTileHistoryOp) {
+      await this.pendingTileHistoryOp.catch(() => undefined);
+    }
+    if (this.pendingTileFills > 0) {
+      await this.tileFillChain.catch(() => undefined);
+    }
+    const [tileSettled] = await Promise.all([this.tileFlush.settle(), this.rasterQueue.settle()]);
+    this.syncTileDirtyFlag();
+    return tileSettled && !this.tileSurfaceDirty && this.pendingTileFills === 0 && this.pendingTileHistoryOp === null;
   }
 
   get rasterStrokePending(): boolean {
-    return this.rasterJobs.length > 0;
+    return (
+      this.rasterJobs.length > 0
+      || this.tileSurfaceDirty
+      || this.tileUnmountPromise !== null
+      || this.pendingTileFills > 0
+      || this.pendingTileHistoryOp !== null
+    );
   }
 
   /** The visible document, open edit history and clipboard can all restore an image. */
@@ -4286,12 +5042,27 @@ export class EditorState {
     keepStructure(this.redoStructure?.back);
     keepStructure(this.redoStructure?.edit.snap);
     keepStructure(this.redoStructure?.edit.redo?.snap);
+    if (this.activeTileState) {
+      for (const hash of this.activeTileState.history.referencedHashes()) {
+        hashes.add(hash);
+      }
+    }
     return hashes;
   }
 
-  /** Find the cell version that is actually in the row, including one restored by undo. */
+  /** Find the cell version that is actually in the row, including one restored by undo or flushed from a tile surface. */
   rasterCellIndex(frames: readonly Cell[], cell: Cell, frame: number): number {
-    return this.rasterQueue.cellIndex(frames, cell, frame);
+    const idx = this.rasterQueue.cellIndex(frames, cell, frame);
+    if (idx >= 0 || !cell) return idx;
+    let cur: NonNullable<Cell> | undefined = cell;
+    for (let depth = 0; cur && depth < 16; depth += 1) {
+      cur = this.tileCellRevisions.get(cur);
+      if (!cur) break;
+      if (frame >= 0 && frame < frames.length && frames[frame] === cur) return frame;
+      const moved = frames.indexOf(cur);
+      if (moved >= 0) return moved;
+    }
+    return -1;
   }
 
   private rasterStrokeTarget(job: RasterStrokeJob): { frame: number; cell: Cell } {
@@ -4302,19 +5073,39 @@ export class EditorState {
     return this.rasterQueue.jobFrame(job);
   }
 
+  private deferForTileSurface(action: () => void, requireSelection = false): boolean {
+    if (!this.activeTileState) return false;
+    if (this.syncUnmountCleanTileSurface()) return false;
+    this.afterRasterPaint(action, requireSelection);
+    return true;
+  }
+
   /** Clipboard and duplication take the selection after its released strokes land. */
   private afterRasterPaint(action: () => void, requireSelection = true): void {
-    if (!this.rasterStrokePending) {
+    if (!this.rasterStrokePending && !this.hasMountedTileSurface) {
+      action();
+      return;
+    }
+    if (!this.rasterStrokePending && this.syncUnmountCleanTileSurface()) {
       action();
       return;
     }
     const { selection, activeFrame, activeLayer, docOpens, timelineRevision } = this;
-    this.rasterQueue.after(() => {
+    const finish = () => {
       if (this.docOpens !== docOpens || this.timelineRevision !== timelineRevision) return;
       if (requireSelection && (this.selection !== selection ||
           this.activeFrame !== activeFrame || this.activeLayer !== activeLayer)) return;
       action();
-    }, (err) => console.warn('timeline edit failed:', err));
+    };
+    if (this.tileSurfaceDirty || this.tileUnmountPromise !== null || this.pendingTileFills > 0 || this.pendingTileHistoryOp !== null || this.hasMountedTileSurface) {
+      void this.settleRasterStrokes().then(async (settled) => {
+        if (!settled) return;
+        const unmounted = await this.unmountActiveTileSurface();
+        if (unmounted) finish();
+      }, (err) => console.warn('timeline edit failed:', err));
+      return;
+    }
+    this.rasterQueue.after(finish, (err) => console.warn('timeline edit failed:', err));
   }
 
   /**
@@ -4342,6 +5133,79 @@ export class EditorState {
     const row = this.doc.layers[layerIndex];
     if (row?.kind !== 'raster') {
       disposePreview();
+      return;
+    }
+    const state = this.activeTileState;
+    if (
+      state
+      && state.target.row === row
+      && state.target.frame === frame
+      && row.frames[frame] === state.target.ownedCell
+      && !state.target.surface.disposed
+      && this.rasterJobs.length === 0
+    ) {
+      const opened = this.docOpens;
+      const startRevision = state.target.surface.revision;
+      this.pendingTileFills += 1;
+      const run = this.tileFillChain.then(async () => {
+        try {
+          if (this.playing || this.docOpens !== opened || this.activeTileState !== state || state.target.surface.disposed) {
+            return;
+          }
+          const output = await resolve(() => {
+            const liveIdx = this.doc.layers.indexOf(row);
+            if (
+              this.playing
+              || this.docOpens !== opened
+              || liveIdx < 0
+              || row.frames[frame] !== state.target.ownedCell
+              || !this.mayEdit([liveIdx])
+            ) {
+              return null;
+            }
+            return { layerIndex: liveIdx, frameIndex: frame, cel: resolveCell(row, frame).raster };
+          });
+          if (!output) return;
+          const liveIdx = this.doc.layers.indexOf(row);
+          if (
+            this.playing
+            || this.docOpens !== opened
+            || this.activeTileState !== state
+            || state.target.surface.disposed
+            || liveIdx < 0
+            || row.frames[frame] !== state.target.ownedCell
+            || !this.mayEdit([liveIdx])
+          ) {
+            return;
+          }
+          // Never overwrite newer strokes drawn on the live surface while the fill resolved.
+          if (state.target.surface.revision !== startRevision) {
+            return;
+          }
+          const applied = applyFillToSurface(state.target.surface, state.history, output, {
+            doc: this.doc,
+            frame,
+            wholeCanvas: Boolean(meta?.wholeCanvas),
+            referenceKey: output.referenceKey ?? meta?.referenceKey,
+          });
+          if (applied.applied) {
+            this.afterTileMutation(state.target.surface, state.history, true);
+          }
+        } catch (err) {
+          console.warn('raster tile fill failed:', err);
+          if (this.docOpens === opened) {
+            this.canvasHint = {
+              text: err instanceof RasterMemoryLimitError
+                ? t('canvas.raster_memory_limit')
+                : t('canvas.raster_unavailable'),
+            };
+          }
+        } finally {
+          disposePreview();
+          this.pendingTileFills -= 1;
+        }
+      });
+      this.tileFillChain = run;
       return;
     }
     this.queueRasterJob(row, frame, { fill: { resolve, preview, ...meta } });
@@ -4634,8 +5498,16 @@ export class EditorState {
     void (async () => {
       await this.settleRasterStrokes();
       if (!stillHere() || !this.mayEdit([layer])) return;
+      const liveTile = this.activeTileState;
+      const usingTile = liveTile
+        && liveTile.target.row === row
+        && liveTile.target.frame === frame
+        && row.frames[frame] === liveTile.target.ownedCell
+        && !liveTile.target.surface.disposed;
       const source = resolveCell(row, frame).raster;
-      const raster = await prepareRasterSelection(source, box, outline?.loop, paste, outline?.adjustments);
+      const raster = usingTile
+        ? prepareRasterSelectionFromSurface(liveTile.target.surface, box, outline?.loop, paste, outline?.adjustments)
+        : await prepareRasterSelection(source, box, outline?.loop, paste, outline?.adjustments);
       // The canvas blocks artwork gestures during refinement but still allows view navigation.
       if (!stillHere() || (!previous && this.gestureHeld) || this.pendingRasterOps.length
         || !sameRasterCel(source, resolveCell(row, frame).raster) || !this.mayEdit([layer])) return;
@@ -4679,6 +5551,32 @@ export class EditorState {
     const frame = this.activeFrame;
     const row = this.doc.layers[layer];
     if (!this.mayEdit([layer]) || !sameRasterCel(raster.source, resolveCell(row, frame).raster)) return false;
+    const liveTile = this.activeTileState;
+    if (
+      liveTile
+      && liveTile.target.row === row
+      && liveTile.target.frame === frame
+      && row.frames[frame] === liveTile.target.ownedCell
+      && !liveTile.target.surface.disposed
+    ) {
+      try {
+        const matrix = remove ? null : sessionMatrix(open.session, open.box);
+        const entry = applySelectionTransformToSurface(liveTile.target.surface, liveTile.history, raster, matrix, remove);
+        if (entry) {
+          this.afterTileMutation(liveTile.target.surface, liveTile.history, true);
+          this.clearPendingRasterRedo();
+          const write = this.tileFlush.waitIdle();
+          this.rasterSelectionWrite = write;
+          void write.then(() => {
+            if (this.rasterSelectionWrite === write) this.rasterSelectionWrite = null;
+          });
+        }
+        return true;
+      } catch (err) {
+        this.reportRasterSelectionError(err);
+        return false;
+      }
+    }
     try {
       const { image: preview, pixels, box: { width, height } } = renderRasterSelection(raster,
         remove ? null : sessionMatrix(open.session, open.box), rasterSheetSize(this.doc));
@@ -4697,7 +5595,7 @@ export class EditorState {
       });
       if (queued) {
         this.clearPendingRasterRedo();
-        const write = this.settleRasterStrokes();
+        const write = this.settleRasterStrokes().then(() => undefined);
         this.rasterSelectionWrite = write;
         void write.then(() => {
           if (this.rasterSelectionWrite === write) this.rasterSelectionWrite = null;

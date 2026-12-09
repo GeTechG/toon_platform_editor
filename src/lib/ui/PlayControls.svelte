@@ -72,6 +72,16 @@
     if (!editor.leaveTransform()) {
       return;
     }
+    if (editor.rasterStrokePending || editor.hasMountedTileSurface) {
+      void editor.settleRasterStrokes()
+        .then(() => editor.unmountActiveTileSurface())
+        .then(() => {
+          if (!editor.playing && !editor.rasterStrokePending && !editor.hasMountedTileSurface) {
+            play(fromActive);
+          }
+        });
+      return;
+    }
     cancelAnimationFrame(rafId);
     resumeFrame = editor.activeFrame;
     const startFrame = span.first;

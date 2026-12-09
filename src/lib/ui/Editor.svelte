@@ -1498,8 +1498,11 @@
     const draft = currentLocalDraft();
     if (!shown && editor.rasterStrokePending) {
       const opened = editor.docOpens;
-      return editor.settleRasterStrokes().then(() => {
-        if (editor.docOpens !== opened || currentLocalDraft() !== draft) return false;
+      return editor.settleRasterStrokes().then((settled) => {
+        if (!settled || editor.docOpens !== opened || currentLocalDraft() !== draft) {
+          if (!settled) saveFailed = true;
+          return false;
+        }
         return saveNow(byHand, leaving, undefined, forPublication, leaving ? track : undefined);
       });
     }
@@ -1854,7 +1857,8 @@
     screenshots.pause();
     if (editor.rasterStrokePending) {
       const opened = editor.docOpens;
-      return editor.settleRasterStrokes().then(() => opened === editor.docOpens ? (flushOnHide(track) ?? true) : false);
+      return editor.settleRasterStrokes().then((settled) =>
+        settled && opened === editor.docOpens ? (flushOnHide(track) ?? true) : false);
     }
     if (editor.hasRasterTransformEdit) {
       const draft = currentLocalDraft();
@@ -2044,8 +2048,16 @@
     while (current()) {
       if (!editor.leaveTransform()) return false;
       if (editor.rasterStrokePending) {
-        await editor.settleRasterStrokes();
-        continue;
+        const settled = await editor.settleRasterStrokes();
+        if (!current()) return false;
+        if (settled) continue;
+        saveFailed = true;
+        if (!lossConfirmed && confirmLoss && discardOnFailure) {
+          if (!(await confirmLoss()) || !current()) return false;
+          lossConfirmed = true;
+        }
+        if (!(discardOnFailure && lossConfirmed)) return false;
+        break;
       }
       if (editor.touched || currentLocalDraft().audioWritePending) {
         const doc = editor.doc;

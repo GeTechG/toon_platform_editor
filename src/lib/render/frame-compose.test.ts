@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { addStroke, createDocument, addLayer, addFrame } from '../model/operations';
 import type { ToonDocument } from '../format/types';
-import { FrameComposer, type ComposeBuffer, type ComposeTarget } from './frame-compose';
+import { FrameComposer, type ComposeBuffer, type ComposeTarget, type FrameScene } from './frame-compose';
 import { CellWarmer, warmWay, type WarmCrew } from './cell-warm';
 import { CellCache } from './cell-cache';
 
@@ -946,6 +946,70 @@ describe('the composer lays each layer with its look', () => {
     expect(liveBuf!.log.some((entry) => entry.startsWith(`blit ${active!.name}`))).toBe(false);
     expect(liveBuf!.log.filter((entry) => entry.startsWith('blit '))).toEqual([]);
     expect(target.log).toEqual([`blit ${liveBuf!.name}`]);
+  });
+
+  it('draws activeRasterSurface directly onto the active layer without viewport.raster and skips when revision is unchanged', () => {
+    const built = doc(1);
+    built.layers[0].kind = 'raster';
+    built.layers[0].frames[0] = {
+      strokes: [],
+      raster: { x: 0, y: 0, width: 100, height: 50, hash: 'h'.repeat(64) },
+    };
+    const { instance, made } = composer();
+    const target = new Recorder('target');
+    const liveImage = { width: 100, height: 50 } as unknown as CanvasImageSource;
+    let syncCalls = 0;
+    let rasterLookups = 0;
+
+    const baseScene: FrameScene = {
+      doc: built,
+      frame: 0,
+      activeLayer: 0,
+      viewport: {
+        ...viewport,
+        raster: () => {
+          rasterLookups += 1;
+          return undefined;
+        },
+      },
+      tools: built.tools,
+      paper,
+      activeRasterSurface: {
+        revision: 1,
+        image: liveImage,
+        sync: () => {
+          syncCalls += 1;
+          return liveImage;
+        },
+      },
+    };
+
+    instance.compose(target.ctx, 100, 50, baseScene);
+    expect(syncCalls).toBe(1);
+    expect(rasterLookups).toBe(0);
+    const activeDrawn = made.find((b) => b.log.some((entry) => entry.startsWith('blit ')));
+    expect(activeDrawn).toBeDefined();
+
+    // Calling compose again with the same revision=1 does NOT redraw the active buffer
+    const logLenBefore = activeDrawn!.log.length;
+    instance.compose(target.ctx, 100, 50, baseScene);
+    expect(activeDrawn!.log.length).toBe(logLenBefore);
+
+    // Bumping revision=2 redraws the active buffer once
+    instance.compose(target.ctx, 100, 50, {
+      ...baseScene,
+      activeRasterSurface: {
+        revision: 2,
+        image: liveImage,
+        sync: () => {
+          syncCalls += 1;
+          return liveImage;
+        },
+      },
+    });
+    expect(syncCalls).toBe(2);
+    expect(activeDrawn!.log.length).toBeGreaterThan(logLenBefore);
+    expect(rasterLookups).toBe(0);
   });
 });
 

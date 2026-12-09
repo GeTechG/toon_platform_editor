@@ -749,7 +749,7 @@ function clearToBackground(target: Canvas2DLike, background: string | null = BAC
 }
 
 /** Maps document units to device pixels: k = scale × dpr, offset by the pan. */
-function applyDocTransform(target: Canvas2DLike, viewport: Viewport): void {
+export function applyDocTransform(target: Canvas2DLike, viewport: Viewport): void {
   const k = viewport.scale * viewport.dpr;
   target.setTransform(k, 0, 0, k, (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr);
 }

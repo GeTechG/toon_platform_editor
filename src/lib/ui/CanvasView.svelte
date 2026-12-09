@@ -16,6 +16,7 @@
   import { drawRasterSelection } from '../render/raster-selection';
   import { readRasterFillBuffers } from '../render/raster-paint';
   import { RasterDecodeGate, RasterDisplayHandoff, rasterReferenceStackKey } from '../render/raster-handoff';
+  import type { StrokeTileScratch } from '../render/raster-tile-stroke';
   import { buildLiveDabIncremental, buildPendingLayerOps } from '../render/raster-pending-ops';
   import { canPreviewBlur } from '../raster-brushes/blur-readback';
   import { docSampleToDabSample, StrokeInterpolator, type DabInputSample } from '../raster-brushes/interpolator';
@@ -1115,6 +1116,7 @@
     readonly texturePixels?: DabTipPixels;
     readonly maskingTipPixels?: DabTipPixels;
     readonly interpolator: StrokeInterpolator;
+    tileScratch: StrokeTileScratch | null;
     rebuildVersion: number;
     airbrushTimer?: ReturnType<typeof setInterval>;
   } | null = null;
@@ -1133,6 +1135,9 @@
     liveDabCursor = null;
     if (prev?.airbrushTimer) {
       clearInterval(prev.airbrushTimer);
+    }
+    if (prev?.tileScratch) {
+      editor.discardActiveTileStroke(prev.tileScratch);
     }
     prev?.interpolator.finish();
     prev?.releasePin();
@@ -1154,6 +1159,36 @@
       resetMixedPlayback();
       rasterHandoffBase = null;
     };
+  });
+  $effect(() => {
+    const playing = editor.playing;
+    const isRaster = editor.activeLayerIsRaster;
+    const layer = editor.activeLayer;
+    const frame = editor.activeFrame;
+    const opens = editor.docOpens;
+    const pending = editor.rasterStrokePending;
+    const mounted = editor.hasMountedTileSurface;
+    const held = editor.gestureHeld;
+    const openTransform = editor.transform;
+    void opens;
+    void mounted;
+    if (
+      destroyed
+      || playing
+      || !isRaster
+      || pending
+      || held
+      || openTransform
+      || activeDabSession
+      || rasterFillGesture
+      || shapeGesture
+      || pointer.session
+    ) {
+      return;
+    }
+    if (!editor.activeTileSurfaceReady(layer, frame)) {
+      void editor.ensureActiveTileSurface(layer, frame);
+    }
   });
 
   function draw(): void {
@@ -1240,7 +1275,10 @@
       composer.clearPlayback();
     }
     const sampleScale = editor.playing ? Math.min(raster.level, perPixel) : raster.level;
-    const visible = mixed ? visibleRasterCells(editor.doc, frame) : [];
+    const activeTileSurface = !editor.playing ? editor.activeRasterSurfaceView : null;
+    const visible = mixed
+      ? visibleRasterCells(editor.doc, frame, undefined, activeTileSurface ? editor.activeLayer : undefined)
+      : [];
     const visibleHashes = new Set(visible.map((cel) => cel.hash));
     const ghostCells = mixed && ghosts ? ghosts.frames.flatMap((ghost) =>
       visibleRasterCells(editor.doc, ghost.index, ghosts.layers).filter((cel) => !visibleHashes.has(cel.hash))) : [];
@@ -1289,7 +1327,7 @@
       retainViewport: images.retain,
       activePendingOps: editor.playing ? [] : editor.pendingRasterOps,
     });
-    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0 && !handoff.retainedMatchesLive) return;
+    if (!images.ready && !activeTileSurface && !handoff.fallback && handoff.pendingOps.length === 0 && !handoff.retainedMatchesLive) return;
     const drawViewport = images.ready ? images.viewport : handoff.viewport;
     if (images.ready && onionDecodeGate.shouldLoad(ghostImages.key, ghostImages.ready)) {
       const controller = new AbortController();
@@ -1328,6 +1366,7 @@
         ?? ghostImages.viewport.raster?.(cel) },
       pendingOps: pendingLayerOps,
       live,
+      activeRasterSurface: activeTileSurface,
       alpha: editor.playing ? 1 : editor.onionBlends ? ONION_BLEND_ALPHA : editor.ux.activeFrameAlpha,
       blend: editor.onionBlends,
       paper: BACKGROUND_COLOR,
@@ -1722,6 +1761,9 @@
       if (activeDabSession.layer !== editor.doc.layers[editor.activeLayer] || !stillActive(activeDabSession.cell)) {
         return null;
       }
+      if (activeDabSession.tileScratch) {
+        return null;
+      }
       return {
         id: nodeId(activeDabSession),
         incremental: buildLiveDabIncremental(
@@ -1924,6 +1966,11 @@
     void editor.pendingRasterOps;
     composer.invalidate();
     glComposer?.invalidate();
+    scheduleDraw();
+  });
+
+  $effect(() => {
+    void editor.tileSurfaceVersion;
     scheduleDraw();
   });
 
@@ -3341,6 +3388,36 @@
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
       const res = interpolator.pushBatch(batch);
+      const dabLayerIdx = editor.doc.layers.indexOf(strokeLayer);
+      const dabFrameIdx = frameOfMark(dabLayerIdx, strokeCell);
+      let tileScratch: StrokeTileScratch | null = null;
+      if (dabLayerIdx >= 0 && dabFrameIdx >= 0) {
+        if (editor.activeTileSurfaceReady(dabLayerIdx, dabFrameIdx)) {
+          tileScratch = editor.beginTileStrokeScratch(dabLayerIdx, dabFrameIdx, {
+            preset: pinned.presetBody,
+            color,
+            opacity: pinned.presetBody.paint.opacity,
+            smudge,
+            tipPixels,
+            texturePixels: extraAssets.texturePixels,
+            maskingTipPixels: extraAssets.maskingTipPixels,
+            strokeSeed: seed,
+          });
+          if (tileScratch && (res.toIndex > res.fromIndex || interpolator.maskingCount > 0)) {
+            const tileSurface = editor.activeTileSurface(dabLayerIdx, dabFrameIdx);
+            tileScratch.appendRange(
+              interpolator.dabs(),
+              0,
+              interpolator.count,
+              interpolator.maskingDabs(),
+              0,
+              interpolator.maskingCount,
+              tileSurface,
+            );
+            if (tileSurface) editor.notifyLiveTileStroke(tileSurface);
+          }
+        }
+      }
       const session: NonNullable<typeof activeDabSession> = {
         pointerId: e.pointerId,
         layer: strokeLayer,
@@ -3356,6 +3433,7 @@
         texturePixels: extraAssets.texturePixels,
         maskingTipPixels: extraAssets.maskingTipPixels,
         interpolator,
+        tileScratch,
         rebuildVersion: res.rebuilt ? 1 : 0,
       };
       const primaryAirbrush = pinned.presetBody.stroke.airbrush;
@@ -3373,6 +3451,38 @@
             || session.interpolator.maskingCount > prevMaskingCount
             || tickRes.rebuilt
           ) {
+            if (session.tileScratch) {
+              const lIdx = editor.doc.layers.indexOf(session.layer);
+              const fIdx = frameOfMark(lIdx, session.cell);
+              const tileSurface = editor.activeTileSurface(lIdx, fIdx);
+              if (tickRes.rebuilt) {
+                editor.discardActiveTileStroke(session.tileScratch);
+                session.tileScratch = tileSurface
+                  ? editor.beginTileStrokeScratch(lIdx, fIdx, {
+                      preset: session.preset,
+                      color: session.color,
+                      opacity: session.opacity,
+                      smudge: session.smudge,
+                      tipPixels: session.tipPixels,
+                      texturePixels: session.texturePixels,
+                      maskingTipPixels: session.maskingTipPixels,
+                      strokeSeed: session.seed,
+                    })
+                  : null;
+              }
+              if (session.tileScratch) {
+                session.tileScratch.appendRange(
+                  session.interpolator.dabs(),
+                  tickRes.rebuilt ? 0 : session.tileScratch.renderedDabCount,
+                  session.interpolator.count,
+                  session.interpolator.maskingDabs(),
+                  tickRes.rebuilt ? 0 : session.tileScratch.renderedMaskCount,
+                  session.interpolator.maskingCount,
+                  tileSurface,
+                );
+                if (tileSurface) editor.notifyLiveTileStroke(tileSurface);
+              }
+            }
             updateLiveDabCursor(session);
             scheduleDraw();
           }
@@ -3557,10 +3667,42 @@
     if (activeDabSession && e.isPrimary && e.pointerId === activeDabSession.pointerId) {
       const sample = toPointerSample(e, true);
       const batch = unpackPointerSamples(sample).map(docSampleToDabSample);
-      const hadMasking = activeDabSession.interpolator.maskingCount > 0;
+      const prevMaskingCount = activeDabSession.interpolator.maskingCount;
       const res = activeDabSession.interpolator.pushBatch(batch);
       if (res.rebuilt) activeDabSession.rebuildVersion += 1;
-      if (res.toIndex > res.fromIndex || res.rebuilt || (!hadMasking && activeDabSession.interpolator.maskingCount > 0)) {
+      if (res.toIndex > res.fromIndex || res.rebuilt || activeDabSession.interpolator.maskingCount > prevMaskingCount) {
+        if (activeDabSession.tileScratch) {
+          const dabLayerIdx = editor.doc.layers.indexOf(activeDabSession.layer);
+          const dabFrameIdx = frameOfMark(dabLayerIdx, activeDabSession.cell);
+          const tileSurface = editor.activeTileSurface(dabLayerIdx, dabFrameIdx);
+          if (res.rebuilt) {
+            editor.discardActiveTileStroke(activeDabSession.tileScratch);
+            activeDabSession.tileScratch = tileSurface
+              ? editor.beginTileStrokeScratch(dabLayerIdx, dabFrameIdx, {
+                  preset: activeDabSession.preset,
+                  color: activeDabSession.color,
+                  opacity: activeDabSession.opacity,
+                  smudge: activeDabSession.smudge,
+                  tipPixels: activeDabSession.tipPixels,
+                  texturePixels: activeDabSession.texturePixels,
+                  maskingTipPixels: activeDabSession.maskingTipPixels,
+                  strokeSeed: activeDabSession.seed,
+                })
+              : null;
+          }
+          if (activeDabSession.tileScratch) {
+            activeDabSession.tileScratch.appendRange(
+              activeDabSession.interpolator.dabs(),
+              res.rebuilt ? 0 : activeDabSession.tileScratch.renderedDabCount,
+              activeDabSession.interpolator.count,
+              activeDabSession.interpolator.maskingDabs(),
+              res.rebuilt ? 0 : activeDabSession.tileScratch.renderedMaskCount,
+              activeDabSession.interpolator.maskingCount,
+              tileSurface,
+            );
+            if (tileSurface) editor.notifyLiveTileStroke(tileSurface);
+          }
+        }
         updateLiveDabCursor(activeDabSession);
       }
       scheduleDraw();
@@ -3833,18 +3975,48 @@
       try {
         if (onlyDismissed(e)) {
           current.interpolator.finish();
+          if (current.tileScratch) editor.discardActiveTileStroke(current.tileScratch);
           scheduleDraw();
           return;
         }
         const rawUp = toPointerSample(e, true);
         const stripLift = (s: PointerSample): PointerSample => ({ ...s, pressure: undefined });
         const batch = unpackPointerSamples({ ...stripLift(rawUp), coalesced: rawUp.coalesced?.map(stripLift) }).map(docSampleToDabSample);
-        if (current.interpolator.pushBatch(batch).rebuilt) current.rebuildVersion += 1;
-        if (current.interpolator.finish(e.timeStamp).rebuilt) current.rebuildVersion += 1;
+        const rebuiltBatch = current.interpolator.pushBatch(batch).rebuilt;
+        const rebuiltFinish = current.interpolator.finish(e.timeStamp).rebuilt;
+        const rebuiltUp = rebuiltBatch || rebuiltFinish;
+        if (rebuiltUp) current.rebuildVersion += 1;
         const layerIdx = editor.doc.layers.indexOf(current.layer);
         const frameIdx = frameOfMark(layerIdx, current.cell);
         if (layerIdx >= 0 && frameIdx >= 0 && current.interpolator.count > 0) {
-          editor.commitRasterDabStroke(layerIdx, {
+          if (current.tileScratch) {
+            const tileSurface = editor.activeTileSurface(layerIdx, frameIdx);
+            if (rebuiltUp) {
+              editor.discardActiveTileStroke(current.tileScratch);
+              current.tileScratch = tileSurface
+                ? editor.beginTileStrokeScratch(layerIdx, frameIdx, {
+                    preset: current.preset,
+                    color: current.color,
+                    opacity: current.opacity,
+                    smudge: current.smudge,
+                    tipPixels: current.tipPixels,
+                    texturePixels: current.texturePixels,
+                    maskingTipPixels: current.maskingTipPixels,
+                    strokeSeed: current.seed,
+                  })
+                : null;
+            }
+            current.tileScratch?.appendRange(
+              current.interpolator.dabs(),
+              rebuiltUp ? 0 : current.tileScratch.renderedDabCount,
+              current.interpolator.count,
+              current.interpolator.maskingDabs(),
+              rebuiltUp ? 0 : current.tileScratch.renderedMaskCount,
+              current.interpolator.maskingCount,
+              tileSurface,
+            );
+          }
+          const dabPayload = {
             preset: current.preset,
             smudge: current.smudge,
             color: current.color,
@@ -3859,7 +4031,14 @@
             strokeSeed: current.seed,
             livePreview: { id: nodeId(current), rebuildVersion: current.rebuildVersion },
             pinned: current.pinned,
-          }, frameIdx);
+          };
+          if (current.tileScratch) {
+            editor.commitActiveTileStroke(layerIdx, frameIdx, current.tileScratch, dabPayload);
+          } else {
+            editor.commitRasterDabStroke(layerIdx, dabPayload, frameIdx);
+          }
+        } else if (current.tileScratch) {
+          editor.discardActiveTileStroke(current.tileScratch);
         }
         scheduleDraw();
         return;

@@ -23,6 +23,9 @@ export const STANDARD_TIP_MAX_DIMENSION = 1024;
 export const LOW_TIER_PENDING_QUEUE_BYTES = 4 * 1024 * 1024;
 export const LOW_TIER_PENDING_QUEUE_MAX_OPS = 16;
 
+export const LOW_TIER_TILE_HISTORY_BYTES = 16 * 1024 * 1024;
+export const STANDARD_TILE_HISTORY_BYTES = 64 * 1024 * 1024;
+
 /**
  * Single-file lossless WebP stroke workRect admission cap on low-tier devices:
  * 16 MiB covers full 1280×720 (~3.5 MiB), 1920×1080 (~7.9 MiB), and
@@ -65,6 +68,7 @@ export interface RasterMemoryBudgets {
   readonly pendingQueueMaxOps: number;
   readonly workRectMaxBytes: number;
   readonly bucketSheetMaxBytes: number;
+  readonly tileHistoryBytes: number;
 }
 
 export function rasterMemoryBudgets(deviceMemory: number | undefined = detectedDeviceMemory()): RasterMemoryBudgets {
@@ -80,6 +84,7 @@ export function rasterMemoryBudgets(deviceMemory: number | undefined = detectedD
     pendingQueueMaxOps: lowTier ? LOW_TIER_PENDING_QUEUE_MAX_OPS : 64,
     workRectMaxBytes: lowTier ? LOW_TIER_WORK_RECT_MAX_BYTES : Infinity,
     bucketSheetMaxBytes: lowTier ? LOW_TIER_BUCKET_SHEET_MAX_BYTES : Infinity,
+    tileHistoryBytes: lowTier ? LOW_TIER_TILE_HISTORY_BYTES : STANDARD_TILE_HISTORY_BYTES,
   };
 }
 

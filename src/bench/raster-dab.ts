@@ -2,20 +2,33 @@ import { keepRasterAsset, readRasterAsset } from '../lib/draft/raster-store';
 import { BACKGROUND_COLOR, FIXED_POINT_SCALE } from '../lib/format/constants';
 import type { ToonDocument } from '../lib/format/types';
 import { resolveCell } from '../lib/model/cells';
+import { hashRasterBytes } from '../lib/format/project';
 import { createDocument, replaceRasterCel } from '../lib/model/operations';
 import { LoopPlayer } from '../lib/player/player';
 import { BUILTIN_DAB_PRESETS } from '../lib/raster-brushes/builtins';
 import { StrokeInterpolator, type DabInputSample } from '../lib/raster-brushes/interpolator';
 import type { RasterBrushPresetBodyV1 } from '../lib/raster-brushes/schema';
 import { CELL_CACHE_BYTES, type FrameScene } from '../lib/render/frame-compose';
+import { RasterFlushCoordinator } from '../lib/render/raster-flush-coordinator';
 import { RasterDisplayHandoff } from '../lib/render/raster-handoff';
 import { rasterImages, visibleRasterCells } from '../lib/render/raster-images';
 import { buildLiveDabIncremental, buildPendingLayerOps } from '../lib/render/raster-pending-ops';
+import { encodeRasterEditWebp } from '../lib/render/raster-pixels';
 import { RasterWriteQueue } from '../lib/render/raster-queue';
+import { TileHistory } from '../lib/render/raster-tile-history';
+import { StrokeTileScratch } from '../lib/render/raster-tile-stroke';
+import { TileWorkingSurface } from '../lib/render/raster-tile-surface';
 import { Canvas2DSheetComposer } from '../lib/render/sheet-composer';
 import type { BenchConfig } from './config';
 import { frameTiming, percentile } from './metrics';
 import type { BenchResult, MetricResult } from './run';
+
+export interface FlushPhasesBreakdownMs {
+  readonly decode: number;
+  readonly render: number;
+  readonly bounds: number;
+  readonly encode: number;
+}
 
 export interface RasterDabRawSamples {
   readonly latenciesMs: readonly number[];
@@ -31,6 +44,10 @@ export interface RasterDabRawSamples {
   readonly rejectedJobs?: number;
   readonly presentFailures?: number;
   readonly handoffReady?: boolean;
+  readonly pointerupToCommitMs?: readonly number[];
+  readonly undoLatencyMs?: readonly number[];
+  readonly coalescedWebpEncodes?: number;
+  readonly flushPhasesMs?: FlushPhasesBreakdownMs;
 }
 
 export interface RasterDabSummary {
@@ -50,6 +67,10 @@ export interface RasterDabSummary {
   readonly handoffReady: boolean;
   readonly peakMemoryBytes: number | null;
   readonly playbackFps: number;
+  readonly pointerupCommitP95Ms?: number;
+  readonly undoLatencyP95Ms?: number;
+  readonly coalescedWebpEncodes?: number;
+  readonly flushPhasesMs?: FlushPhasesBreakdownMs;
 }
 
 const nextFrame = (): Promise<number> => new Promise((r) => requestAnimationFrame(r));
@@ -71,7 +92,7 @@ export function generateDabStrokeSamples(
   seed = 1,
   stepPx = 2.5,
 ): DabInputSample[] {
-  const count = Math.max(50, Math.min(1000, Math.round(targetDabs)));
+  const count = Math.max(50, Math.min(6000, Math.round(targetDabs)));
   const step = Math.max(0.5, stepPx);
   const marginX = Math.min(width * 0.12, 80);
   const marginY = Math.min(height * 0.12, 80);
@@ -200,6 +221,47 @@ export function buildRasterDabMetrics(
     },
   ];
 
+  const pointerupCommitP95Ms = raw.pointerupToCommitMs?.length
+    ? percentile(raw.pointerupToCommitMs, 95)
+    : undefined;
+  const undoLatencyP95Ms = raw.undoLatencyMs?.length
+    ? percentile(raw.undoLatencyMs, 95)
+    : undefined;
+
+  if (pointerupCommitP95Ms !== undefined) {
+    metrics.push({
+      name: 'pointerup_to_commit_ms',
+      value: `${pointerupCommitP95Ms.toFixed(2)} ms p95`,
+      threshold: '≤ 16 ms',
+      verdict: pointerupCommitP95Ms <= 16 ? 'PASS' : 'FAIL',
+    });
+  }
+  if (undoLatencyP95Ms !== undefined) {
+    metrics.push({
+      name: 'undo_latency_ms',
+      value: `${undoLatencyP95Ms.toFixed(2)} ms p95`,
+      threshold: '≤ 16 ms',
+      verdict: undoLatencyP95Ms <= 16 ? 'PASS' : 'FAIL',
+    });
+  }
+  if (raw.coalescedWebpEncodes !== undefined) {
+    metrics.push({
+      name: 'coalesced_webp_encodes',
+      value: String(raw.coalescedWebpEncodes),
+      threshold: '= 1 (coalesced burst)',
+      verdict: raw.coalescedWebpEncodes === 1 ? 'PASS' : 'FAIL',
+    });
+  }
+  if (raw.flushPhasesMs !== undefined) {
+    const p = raw.flushPhasesMs;
+    metrics.push({
+      name: 'flush_phases_ms',
+      value: `decode=${p.decode.toFixed(1)} render=${p.render.toFixed(1)} bounds=${p.bounds.toFixed(1)} encode=${p.encode.toFixed(1)}`,
+      threshold: 'observed',
+      verdict: 'PASS',
+    });
+  }
+
   const summary: RasterDabSummary = {
     sheetWidth: cfg.sheetWidth,
     sheetHeight: cfg.sheetHeight,
@@ -217,6 +279,10 @@ export function buildRasterDabMetrics(
     handoffReady,
     peakMemoryBytes: raw.peakMemoryBytes,
     playbackFps: timing.achievedFps,
+    ...(pointerupCommitP95Ms !== undefined ? { pointerupCommitP95Ms } : {}),
+    ...(undoLatencyP95Ms !== undefined ? { undoLatencyP95Ms } : {}),
+    ...(raw.coalescedWebpEncodes !== undefined ? { coalescedWebpEncodes: raw.coalescedWebpEncodes } : {}),
+    ...(raw.flushPhasesMs !== undefined ? { flushPhasesMs: raw.flushPhasesMs } : {}),
   };
 
   return {
@@ -229,6 +295,207 @@ export function buildRasterDabMetrics(
 function selectBenchPreset(mode: 'build-up' | 'wash'): RasterBrushPresetBodyV1 {
   const found = BUILTIN_DAB_PRESETS.find((p) => p.paint.mode === mode && p.paint.op === 'normal');
   return found ?? BUILTIN_DAB_PRESETS[0];
+}
+
+export interface TileSurfaceBenchSuiteResult {
+  readonly longStrokeDabs: number;
+  readonly pointerupToCommitMs: readonly number[];
+  readonly pointerupCommitP95Ms: number;
+  readonly undoLatencyMs: readonly number[];
+  readonly undoLatencyP95Ms: number;
+  readonly coalescedWebpEncodes: number;
+  readonly flushPhasesMs: FlushPhasesBreakdownMs;
+}
+
+/**
+ * Benchmarks the tile working surface pipeline (`TileWorkingSurface` +
+ * `StrokeTileScratch` + `TileHistory` + `RasterFlushCoordinator`) on a
+ * pre-filled sheet with a 2000+ dab long pen stroke, a 5-stroke coalesced
+ * burst, and Undo/Redo operations.
+ */
+export async function runTileSurfaceBenchSuite(options: {
+  readonly sheetWidth?: number;
+  readonly sheetHeight?: number;
+  readonly dabMode?: 'build-up' | 'wash';
+  readonly targetDabs?: number;
+  readonly burstStrokes?: number;
+  readonly deviceMemory?: number;
+} = {}): Promise<TileSurfaceBenchSuiteResult> {
+  const sheetWidth = options.sheetWidth ?? 1280;
+  const sheetHeight = options.sheetHeight ?? 720;
+  const dabMode = options.dabMode ?? 'wash';
+  const targetDabs = options.targetDabs ?? 2200;
+  const burstStrokes = options.burstStrokes ?? 5;
+  const deviceMemory = options.deviceMemory ?? 2;
+
+  const preset = selectBenchPreset(dabMode);
+  const fillW = Math.max(64, Math.floor(sheetWidth * 0.85));
+  const fillH = Math.max(64, Math.floor(sheetHeight * 0.85));
+  const fillX = Math.floor((sheetWidth - fillW) / 2);
+  const fillY = Math.floor((sheetHeight - fillH) / 2);
+  const basePixels = new Uint8ClampedArray(fillW * fillH * 4);
+  for (let y = 0; y < fillH; y++) {
+    for (let x = 0; x < fillW; x++) {
+      const idx = (y * fillW + x) * 4;
+      basePixels[idx] = (x * 3) & 255;
+      basePixels[idx + 1] = (y * 5) & 255;
+      basePixels[idx + 2] = 160;
+      basePixels[idx + 3] = 220;
+    }
+  }
+  const baseWebp = await encodeRasterEditWebp({
+    data: basePixels,
+    width: fillW,
+    height: fillH,
+  } as ImageData);
+  const baseHash = await hashRasterBytes(baseWebp.buffer);
+  const blobs = new Map<string, Blob>([[baseHash, new Blob([baseWebp], { type: 'image/webp' })]]);
+
+  const doc = createDocument();
+  doc.width = sheetWidth * FIXED_POINT_SCALE;
+  doc.height = sheetHeight * FIXED_POINT_SCALE;
+  doc.layers[0].kind = 'raster';
+  const baseCel = { x: fillX, y: fillY, width: fillW, height: fillH, hash: baseHash };
+  replaceRasterCel(doc, 0, 0, baseCel);
+
+  const tDecode0 = performance.now();
+  const surface = await TileWorkingSurface.mount({
+    width: sheetWidth,
+    height: sheetHeight,
+    cel: baseCel,
+    deviceMemory,
+    readAsset: async (h) => blobs.get(h),
+  });
+  const decodeMs = performance.now() - tDecode0;
+
+  const history = new TileHistory(surface.grid);
+  const target = {
+    surface,
+    row: doc.layers[0],
+    frame: 0,
+    ownedCell: doc.layers[0].frames[0],
+    layerIndex: 0,
+  };
+
+  let encodeCalls = 0;
+  const coordinator = new RasterFlushCoordinator({
+    debounceMs: 35,
+    target: () => target,
+    doc: () => doc,
+    encodeWebp: async (rgba, width, height) => {
+      encodeCalls += 1;
+      return await encodeRasterEditWebp({ data: rgba, width, height } as ImageData);
+    },
+    keepAsset: async (hash, blob) => {
+      blobs.set(hash, blob);
+      return true;
+    },
+    applyCel: (layer, frame, cel) => {
+      replaceRasterCel(doc, layer, frame, cel);
+    },
+  });
+
+  const pointerupToCommitMs: number[] = [];
+  const undoLatencyMs: number[] = [];
+
+  try {
+    // 1. Long pen stroke (2000+ dabs) rendered incrementally per move batch, committed on pointerup
+    const calibratedStepPx = Math.max(0.5, preset.size.default * preset.stroke.spacing * 0.9);
+    const longSamples = generateDabStrokeSamples(sheetWidth, sheetHeight, targetDabs, 1, calibratedStepPx);
+    const longInterp = new StrokeInterpolator(preset, {
+      size: preset.size.default,
+      opacity: preset.paint.opacity,
+      flow: preset.paint.flow,
+      seed: 1337,
+      pressureEnabled: true,
+    });
+    const longScratch = new StrokeTileScratch({
+      surface,
+      preset,
+      color: '#1b263b',
+      opacity: preset.paint.opacity,
+      strokeSeed: 1337,
+    });
+    const batchSize = Math.max(1, Math.ceil(longSamples.length / 80));
+    for (let i = 0; i < longSamples.length; i += batchSize) {
+      longInterp.pushBatch(longSamples.slice(i, i + batchSize));
+      const nextCount = longInterp.count;
+      if (nextCount > longScratch.renderedDabCount) {
+        longScratch.appendRange(longInterp.dabs(), longScratch.renderedDabCount, nextCount, undefined, 0, 0, surface);
+      }
+    }
+    longInterp.finish();
+    if (longInterp.count > longScratch.renderedDabCount) {
+      longScratch.appendRange(longInterp.dabs(), longScratch.renderedDabCount, longInterp.count, undefined, 0, 0, surface);
+    }
+    const longStrokeDabs = longInterp.count;
+    const tCommit0 = performance.now();
+    longScratch.commitTo(surface, history);
+    pointerupToCommitMs.push(performance.now() - tCommit0);
+    await coordinator.settle();
+
+    // 2. Rapid burst of strokes coalesced into 1 WebP encode
+    encodeCalls = 0;
+    for (let s = 0; s < burstStrokes; s++) {
+      const interp = new StrokeInterpolator(preset, {
+        size: preset.size.default,
+        opacity: preset.paint.opacity,
+        flow: preset.paint.flow,
+        seed: 2000 + s,
+        pressureEnabled: true,
+      });
+      const samples = generateDabStrokeSamples(sheetWidth, sheetHeight, 80, s + 2, calibratedStepPx);
+      const scratch = new StrokeTileScratch({
+        surface,
+        preset,
+        color: s % 2 === 0 ? '#1b263b' : '#e63946',
+        opacity: preset.paint.opacity,
+        strokeSeed: 2000 + s,
+      });
+      interp.pushBatch(samples);
+      interp.finish();
+      scratch.appendRange(interp.dabs(), 0, interp.count, undefined, 0, 0, surface);
+      const tBurst0 = performance.now();
+      scratch.commitTo(surface, history);
+      pointerupToCommitMs.push(performance.now() - tBurst0);
+      coordinator.schedule();
+      if (s + 1 < burstStrokes) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await coordinator.settle();
+    const coalescedWebpEncodes = encodeCalls;
+    const phases = coordinator.stats.lastPhasesMs;
+
+    // 3. Undo & Redo latency measurements
+    for (let u = 0; u < burstStrokes; u++) {
+      const tUndo0 = performance.now();
+      history.undoSync(surface);
+      undoLatencyMs.push(performance.now() - tUndo0);
+    }
+    for (let r = 0; r < burstStrokes; r++) {
+      const tRedo0 = performance.now();
+      history.redoSync(surface);
+      undoLatencyMs.push(performance.now() - tRedo0);
+    }
+
+    return {
+      longStrokeDabs,
+      pointerupToCommitMs,
+      pointerupCommitP95Ms: percentile(pointerupToCommitMs, 95),
+      undoLatencyMs,
+      undoLatencyP95Ms: percentile(undoLatencyMs, 95),
+      coalescedWebpEncodes,
+      flushPhasesMs: {
+        decode: decodeMs,
+        render: 0,
+        bounds: phases.boundsMs,
+        encode: phases.encodeMs,
+      },
+    };
+  } finally {
+    coordinator.cancel();
+    surface.dispose();
+  }
 }
 
 /**
@@ -558,6 +825,15 @@ export async function runRasterDabBench(
       playbackIntervalsMs.push(deliveries[i] - deliveries[i - 1]);
     }
 
+    const tileSuite = await runTileSurfaceBenchSuite({
+      sheetWidth: cfg.sheetWidth,
+      sheetHeight: cfg.sheetHeight,
+      dabMode: cfg.dabMode,
+      targetDabs: Math.max(2500, cfg.dabCount),
+      burstStrokes: 5,
+      deviceMemory: cfg.deviceMemory,
+    });
+
     const built = buildRasterDabMetrics({
       latenciesMs,
       emittedDabs,
@@ -572,6 +848,10 @@ export async function runRasterDabBench(
       handoffReady,
       peakMemoryBytes: peakMemory,
       playbackIntervalsMs,
+      pointerupToCommitMs: tileSuite.pointerupToCommitMs,
+      undoLatencyMs: tileSuite.undoLatencyMs,
+      coalescedWebpEncodes: tileSuite.coalescedWebpEncodes,
+      flushPhasesMs: tileSuite.flushPhasesMs,
     }, cfg);
 
     return {

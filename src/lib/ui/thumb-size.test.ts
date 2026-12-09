@@ -132,5 +132,17 @@ describe('raster thumbnails keep previous pixels until async decode finishes', (
     expect(rasterBranch.indexOf('ctx.clearRect')).toBeGreaterThan(rasterBranch.indexOf('const draw = () =>'));
     expect(rasterBranch.indexOf('ctx.clearRect')).toBeLessThan(rasterBranch.indexOf('renderStrokesLayer'));
   });
+
+  it('draws active live TileWorkingSurface directly without async decode or flicker', async () => {
+    const thumb = await Bun.file(new URL('./LayerThumb.svelte', import.meta.url)).text();
+    expect(thumb).toContain('studioRasterSurface');
+    expect(thumb).toContain('syncDisplaySurface');
+    const paintStart = thumb.indexOf('function paintWhole(): void');
+    const paintBody = thumb.slice(paintStart, thumb.indexOf('\n  $effect(', paintStart + 1));
+    const liveIdx = paintBody.indexOf('paintLiveSurface');
+    const rasterIdx = paintBody.indexOf('if (cell.raster)');
+    expect(liveIdx).toBeGreaterThan(-1);
+    expect(liveIdx).toBeLessThan(rasterIdx);
+  });
 });
 

@@ -9,7 +9,10 @@ import {
   admitsBucketSheet,
   admitsWorkRect,
   isLowTierMemory,
+  LOW_TIER_TILE_HISTORY_BYTES,
+  LOW_TIER_WORK_RECT_MAX_BYTES,
   rasterMemoryBudgets,
+  STANDARD_TILE_HISTORY_BYTES,
 } from '../raster-brushes/memory-tier';
 import { DAB_FLOW, DAB_HARDNESS, DAB_OPACITY, DAB_SIZE, DAB_STRIDE, DAB_X, DAB_Y } from '../raster-brushes/interpolator';
 import type { RasterBrushPresetBodyV1 } from '../raster-brushes/schema';
@@ -421,6 +424,14 @@ describe('conservative low-tier budgets and 16 MiB workRect / bucket admission',
     expect(low.tipCacheBytes).toBe(8 * 1024 * 1024);
     expect(low.workRectMaxBytes).toBe(16 * 1024 * 1024);
     expect(low.bucketSheetMaxBytes).toBe(16 * 1024 * 1024);
+    expect(LOW_TIER_TILE_HISTORY_BYTES).toBe(16 * 1024 * 1024);
+    expect(STANDARD_TILE_HISTORY_BYTES).toBe(64 * 1024 * 1024);
+    expect(LOW_TIER_WORK_RECT_MAX_BYTES).toBe(16 * 1024 * 1024);
+    expect(low.tileHistoryBytes).toBe(LOW_TIER_TILE_HISTORY_BYTES);
+    expect(rasterMemoryBudgets(2).tileHistoryBytes).toBe(LOW_TIER_TILE_HISTORY_BYTES);
+    const standard = rasterMemoryBudgets(4);
+    expect(standard.tileHistoryBytes).toBe(STANDARD_TILE_HISTORY_BYTES);
+    expect(standard.workRectMaxBytes).toBe(Infinity);
 
     // 1920x1920 = 14.06 MiB passes; 4096x4096 = 64 MiB is rejected on low-tier
     expect(admitsWorkRect(1920, 1920, 2).ok).toBe(true);

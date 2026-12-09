@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test';
-import { rasterImages } from './raster-images';
+import { rasterImages, seedDecodedRaster } from './raster-images';
 
 it('decodes two small foreground raster cells together under a bounded memory budget', async () => {
   const original = globalThis.createImageBitmap;
@@ -151,4 +151,21 @@ it('publishes healthy onion bitmaps even when a sibling asset fails first', asyn
   } finally {
     globalThis.createImageBitmap = original;
   }
+});
+
+it('seeds decoded raster bitmaps into cache so rasterImages is immediately ready without async decode', async () => {
+  const cel = { hash: 'seed-hash-1'.padEnd(64, '0'), x: 0, y: 0, width: 120, height: 80 };
+  const bitmap = { width: 120, height: 80, close() {} } as ImageBitmap;
+  let readCalls = 0;
+
+  seedDecodedRaster(cel, bitmap);
+  const images = rasterImages([cel], { scale: 1 / 8, dpr: 1 }, 1, async () => {
+    readCalls += 1;
+    return new Blob();
+  });
+
+  expect(images.ready).toBe(true);
+  expect(images.viewport.raster?.(cel)).toBe(bitmap);
+  await images.load({ priority: 2 });
+  expect(readCalls).toBe(0);
 });

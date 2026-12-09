@@ -7,6 +7,7 @@
   import { renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike } from '../render/canvas2d';
   import { cellStamp, fitThumb, thumbStep } from './thumb-size';
   import { studioCells } from '../render/studio-cells';
+  import { studioRasterSurface } from '../render/studio-raster-surface';
   import { whenOnScreen } from './on-screen';
   import { thumbPaints } from './paint-queue';
   import { renderDensity } from './viewport';
@@ -62,6 +63,17 @@
   let painted: number | undefined;
   let paintedBox = '';
   let paintedRaster: Frame['raster'];
+  let paintedSurfaceVersion = -1;
+  let liveSurfaceTick = $state(0);
+  let hadLiveSurface = false;
+  $effect(() => studioRasterSurface.subscribe(() => {
+    const row = doc.layers[layerIndex];
+    const hasLive = Boolean(studioRasterSurface.getFor(row, frameIndex));
+    if (hasLive || hadLiveSurface) {
+      hadLiveSurface = hasLive;
+      liveSurfaceTick += 1;
+    }
+  }));
   /** The strokes on the thumbnail now: a line put at the end of them is only added. */
   let onThumb: Frame['strokes'] | null = null;
 
@@ -76,6 +88,19 @@
   };
 
   const context = (): ThumbContext | null => canvasEl.getContext('2d') as unknown as ThumbContext | null;
+
+  function paintLiveSurface(ctx: ThumbContext, row: ToonDocument['layers'][number] | undefined, frame: number): boolean {
+    const liveSurface = studioRasterSurface.getFor(row, frame);
+    if (!liveSurface) return false;
+    const liveCanvas = liveSurface.syncDisplaySurface();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    if (liveCanvas) {
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(liveCanvas as CanvasImageSource, 0, 0, canvasEl.width, canvasEl.height);
+    }
+    return true;
+  }
 
   /**
    * The cell drawn whole, as it is when the queue gets to it — a stroke added
@@ -96,6 +121,7 @@
     onThumb = cell.strokes.slice();
     const dpr = renderDensity(window.devicePixelRatio || 1);
     const viewport = { scale: box.w / doc.width, dpr };
+    if (paintLiveSurface(ctx, row, frameIndex)) return;
     if (cell.raster) {
       const images = rasterImages([cell.raster], viewport);
       const draw = () => {
@@ -123,6 +149,7 @@
   }
 
   $effect(() => {
+    void liveSurfaceTick;
     // A continuation shows the drawing it continues.
     const row = doc.layers[layerIndex];
     const cell = row && frameIndex < row.frames.length ? resolveCell(row, frameIndex) : undefined;
@@ -131,7 +158,9 @@
     }
     const shape = `${box.w}x${box.h}`;
     const stamp = cellStamp(cell);
-    if (stamp === painted && shape === paintedBox && cell.raster === paintedRaster) {
+    const liveSurface = studioRasterSurface.getFor(row, frameIndex);
+    const surfaceVersion = liveSurface ? (studioRasterSurface.current?.version ?? liveSurface.revision) : -1;
+    if (stamp === painted && shape === paintedBox && cell.raster === paintedRaster && surfaceVersion === paintedSurfaceVersion) {
       return;
     }
     const dpr = renderDensity(window.devicePixelRatio || 1);
@@ -143,11 +172,12 @@
       canvasEl.width = width;
       canvasEl.height = height;
     }
-    const whole = resized || shape !== paintedBox || thumbPaints.waiting(me) || cell.raster !== paintedRaster;
+    const whole = resized || shape !== paintedBox || thumbPaints.waiting(me) || cell.raster !== paintedRaster || surfaceVersion !== paintedSurfaceVersion;
     const step = whole ? { whole: true as const } : thumbStep(onThumb, cell.strokes, doc.tools);
     painted = stamp;
     paintedBox = shape;
     paintedRaster = cell.raster;
+    paintedSurfaceVersion = surfaceVersion;
     if (!step.whole) {
       const ctx = context();
       if (!ctx) {
