@@ -118,3 +118,19 @@ describe('a cell thumbnail does not walk the whole cell again', () => {
   });
 });
 
+describe('raster thumbnails keep previous pixels until async decode finishes', () => {
+  it('clears the canvas inside draw() for cell.raster instead of before images.load()', async () => {
+    const thumb = await Bun.file(new URL('./LayerThumb.svelte', import.meta.url)).text();
+    const paintStart = thumb.indexOf('function paintWhole(): void');
+    const paintBody = thumb.slice(paintStart, thumb.indexOf('\n  function ', paintStart + 1));
+    const rasterBranchIdx = paintBody.indexOf('if (cell.raster)');
+    expect(rasterBranchIdx).toBeGreaterThan(-1);
+    const beforeRaster = paintBody.slice(0, rasterBranchIdx);
+    const rasterBranch = paintBody.slice(rasterBranchIdx, paintBody.indexOf('return;\n    }', rasterBranchIdx));
+    expect(beforeRaster).not.toContain('clearRect');
+    expect(rasterBranch).toContain('ctx.clearRect(0, 0, canvasEl.width, canvasEl.height)');
+    expect(rasterBranch.indexOf('ctx.clearRect')).toBeGreaterThan(rasterBranch.indexOf('const draw = () =>'));
+    expect(rasterBranch.indexOf('ctx.clearRect')).toBeLessThan(rasterBranch.indexOf('renderStrokesLayer'));
+  });
+});
+

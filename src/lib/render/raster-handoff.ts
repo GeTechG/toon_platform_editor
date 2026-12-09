@@ -31,6 +31,7 @@ export interface DisplayHandoffView {
   readonly viewport: Viewport;
   readonly pendingOps: readonly PendingRasterOp[];
   readonly fallback: boolean;
+  readonly retainedMatchesLive: boolean;
 }
 
 interface CommittedEntry {
@@ -153,6 +154,7 @@ export class RasterDisplayHandoff {
         viewport: input.viewport,
         pendingOps: input.activePendingOps,
         fallback: false,
+        retainedMatchesLive: true,
       };
     }
 
@@ -163,7 +165,34 @@ export class RasterDisplayHandoff {
         viewport: this.#readyViewport ?? input.viewport,
         pendingOps: input.activePendingOps,
         fallback: true,
+        retainedMatchesLive: false,
       };
+    }
+
+    const baseCel = this.#displayBase.kind === 'cel' ? this.#displayBase.cel : undefined;
+    const matchesBase = sameRasterCel(input.liveCel, baseCel);
+    const retainedMatchesLive = this.#readyViewport !== undefined && matchesBase;
+
+    if (this.#committed.length > 0) {
+      if (matchesBase) {
+        this.#clearCommitted();
+      } else {
+        let match = -1;
+        for (let i = this.#committed.length - 1; i >= 0; i--) {
+          if (sameRasterCel(this.#committed[i].targetCel, input.liveCel)) {
+            match = i;
+            break;
+          }
+        }
+        if (match < 0) {
+          this.#clearCommitted();
+        } else if (match < this.#committed.length - 1) {
+          for (const entry of this.#committed.slice(match + 1)) {
+            releaseFillPreview(entry.op);
+          }
+          this.#committed = this.#committed.slice(0, match + 1);
+        }
+      }
     }
 
     const prefix = this.#committed.map((c) => c.op);
@@ -172,6 +201,7 @@ export class RasterDisplayHandoff {
       viewport: this.#readyViewport ?? input.viewport,
       pendingOps: prefix.length > 0 ? [...prefix, ...input.activePendingOps] : input.activePendingOps,
       fallback: false,
+      retainedMatchesLive,
     };
   }
 }

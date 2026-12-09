@@ -517,3 +517,263 @@ describe('raster handoff edge cases (F3, F4, F5, F6)', () => {
     expect(applied).toHaveLength(0);
   });
 });
+
+describe('RasterWriteQueue synchronous commit removal & LIFO cancellation', () => {
+  it('removes committed job synchronously before onCommitted even when withStorage awaits after work()', async () => {
+    const doc = createDocument();
+    doc.width = 4 * 8;
+    doc.height = 4 * 8;
+    doc.layers[0].kind = 'raster';
+    const row = doc.layers[0];
+
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    let jobsInsideOnCommitted = -1;
+    let pendingInsideOnCommitted = -1;
+    let committedSignal!: () => void;
+    const onCommittedCalled = new Promise<void>((resolve) => {
+      committedSignal = resolve;
+    });
+
+    const queue = new RasterWriteQueue({
+      doc: () => doc,
+      deviceMemory: 2,
+      keepAsset: async () => true,
+      withStorage: async (fn) => {
+        const res = await fn();
+        // Simulate navigator.locks.request cleanup/delay after applySync already ran
+        await lockReleased;
+        return res;
+      },
+      applyCel: (layer, frame, cel) => {
+        doc.layers[layer].frames[frame] = { strokes: [], ...(cel ? { raster: cel } : {}) };
+      },
+      onCommitted: () => {
+        jobsInsideOnCommitted = queue.jobs.length;
+        pendingInsideOnCommitted = queue.pendingOpsFor(row, 0).length;
+        committedSignal();
+      },
+    });
+
+    const pixels = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+    queue.enqueue(row, 0, {
+      fill: {
+        wholeCanvas: false,
+        resolve: async () => ({ pixels, width: 4, height: 4, changed: true }),
+      },
+    });
+
+    await onCommittedCalled;
+    // Before withStorage finishes releasing the lock, job must already be removed
+    expect(jobsInsideOnCommitted).toBe(0);
+    expect(pendingInsideOnCommitted).toBe(0);
+    expect(queue.jobs).toHaveLength(0);
+    expect(queue.pendingOpsFor(row, 0)).toHaveLength(0);
+
+    releaseLock();
+    await queue.settle();
+  });
+
+  it('hasPendingFor and cancelLastFor cancel the newest pending job on (row, frame) in LIFO order', async () => {
+    const doc = createDocument();
+    doc.width = 4 * 8;
+    doc.height = 4 * 8;
+    doc.layers[0].kind = 'raster';
+    doc.layers[0].frames.push({ strokes: [] });
+    const row = doc.layers[0];
+
+    let releaseFirst!: () => void;
+    const firstPaused = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const applied: Array<{ layer: number; frame: number; cel: RasterCel | undefined }> = [];
+    const errors: unknown[] = [];
+    let keepCalls = 0;
+
+    const queue = new RasterWriteQueue({
+      doc: () => doc,
+      deviceMemory: 2,
+      keepAsset: async () => {
+        keepCalls++;
+        return true;
+      },
+      applyCel: (layer, frame, cel) => {
+        doc.layers[layer].frames[frame] = { strokes: [], ...(cel ? { raster: cel } : {}) };
+        applied.push({ layer, frame, cel });
+      },
+      onError: (err) => {
+        errors.push(err);
+      },
+    });
+
+    const pixels = new Uint8ClampedArray(4 * 4 * 4).fill(255);
+    const makeMockPreview = () => ({ width: 4, height: 4, getContext: () => null }) as unknown as HTMLCanvasElement;
+    const preview1 = makeMockPreview();
+    const preview2 = makeMockPreview();
+
+    queue.enqueue(row, 0, {
+      fill: {
+        preview: preview1,
+        wholeCanvas: false,
+        resolve: async () => {
+          await firstPaused;
+          return { pixels, width: 4, height: 4, changed: true };
+        },
+      },
+    });
+
+    queue.enqueue(row, 0, {
+      fill: {
+        preview: preview2,
+        wholeCanvas: false,
+        resolve: async () => ({ pixels, width: 4, height: 4, changed: true }),
+      },
+    });
+
+    expect(queue.hasPendingFor(row, 0)).toBe(true);
+    expect(queue.hasPendingFor(row, 1)).toBe(false);
+    expect(queue.pendingOpsFor(row, 0)).toHaveLength(2);
+
+    // Cancelling another frame touches nothing
+    expect(queue.cancelLastFor(row, 1)).toBeNull();
+    expect(queue.jobs).toHaveLength(2);
+
+    // Cancel newest job (job 2) while job 1 is still running
+    const cancelled2 = queue.cancelLastFor(row, 0);
+    expect(cancelled2).not.toBeNull();
+    expect(cancelled2!.invalidated).toBe(true);
+    expect(preview2.width).toBe(0);
+    expect(preview2.height).toBe(0);
+    expect(queue.jobs).toHaveLength(1);
+    expect(queue.pendingOpsFor(row, 0)).toHaveLength(1);
+    expect(queue.hasPendingFor(row, 0)).toBe(true);
+
+    // Let job 1 complete -> only job 1 commits, job 2 never runs keepAsset/applyCel
+    releaseFirst();
+    await queue.settle();
+
+    expect(errors).toEqual([]);
+    expect(applied).toHaveLength(1);
+    expect(keepCalls).toBe(1);
+    expect(queue.hasPendingFor(row, 0)).toBe(false);
+
+    // Now test cancelling the sole in-flight job before keepAsset
+    let releaseSlow!: () => void;
+    const slowPaused = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const preview3 = makeMockPreview();
+    queue.enqueue(row, 1, {
+      fill: {
+        preview: preview3,
+        wholeCanvas: false,
+        resolve: async () => {
+          await slowPaused;
+          return { pixels, width: 4, height: 4, changed: true };
+        },
+      },
+    });
+
+    expect(queue.hasPendingFor(row, 1)).toBe(true);
+    const cancelled3 = queue.cancelLastFor(row, 1);
+    expect(cancelled3).not.toBeNull();
+    expect(queue.hasPendingFor(row, 1)).toBe(false);
+    expect(queue.jobs).toHaveLength(0);
+    expect(preview3.width).toBe(0);
+
+    releaseSlow();
+    await queue.settle();
+    expect(applied).toHaveLength(1);
+    expect(keepCalls).toBe(1);
+  });
+});
+
+describe('RasterDisplayHandoff reconciliation on undo/redo', () => {
+  it('truncates #committed prefix on partial undo, clears on undo to base, and reports retainedMatchesLive', () => {
+    const doc = createDocument();
+    doc.layers[0].kind = 'raster';
+    const row = doc.layers[0];
+    const cel0: RasterCel = { hash: '0'.repeat(64), x: 0, y: 0, width: 10, height: 10 };
+    const cel1: RasterCel = { hash: '1'.repeat(64), x: 0, y: 0, width: 12, height: 12 };
+    const cel2: RasterCel = { hash: '2'.repeat(64), x: 0, y: 0, width: 14, height: 14 };
+    const celOther: RasterCel = { hash: '9'.repeat(64), x: 0, y: 0, width: 8, height: 8 };
+    const vp0: Viewport = { scale: 1 / 8, dpr: 1 };
+    const retain0 = () => ({ viewport: vp0, release: () => {} });
+
+    const handoff = new RasterDisplayHandoff();
+    const s0 = handoff.sync({
+      layer: row,
+      frame: 0,
+      liveCel: cel0,
+      imagesReady: true,
+      viewport: vp0,
+      retainViewport: retain0,
+      activePendingOps: [],
+    });
+    expect(s0.retainedMatchesLive).toBe(true);
+
+    // Commit op1 -> cel1 and op2 (fill with preview) -> cel2 while imagesReady === false
+    const op1 = makeDabOp(1, 'normal');
+    const preview2 = { width: 14, height: 14 };
+    const op2: PendingRasterOp = {
+      kind: 'fill',
+      id: 2,
+      preview: preview2 as unknown as CanvasImageSource,
+      width: 14,
+      height: 14,
+      valid: true,
+      committed: true,
+    };
+    // Note: use a non-fill op2 or fill? Remember recordCommitted clears earlier committed ops when op2 is a valid fill!
+    // Use op2 as dab/erase so both op1 and op2 stay in #committed, and test fill disposal on another op or separate test.
+    const op2Dab = makeDabOp(2, 'erase');
+    handoff.recordCommitted(row, 0, cel1, op1);
+    handoff.recordCommitted(row, 0, cel2, op2Dab);
+
+    // Undo cel2 -> liveCel is cel1 while imagesReady === false: should truncate #committed to [op1]
+    const afterUndoOne = handoff.sync({
+      layer: row,
+      frame: 0,
+      liveCel: cel1,
+      imagesReady: false,
+      viewport: vp0,
+      activePendingOps: [],
+    });
+    expect(afterUndoOne.displayBase).toEqual({ kind: 'cel', cel: cel0 });
+    expect(afterUndoOne.pendingOps.map((o) => o.id)).toEqual([1]);
+    expect(afterUndoOne.retainedMatchesLive).toBe(false);
+
+    // Undo cel1 -> liveCel is cel0 (matches displayBase!) while imagesReady === false:
+    // clears #committed and sets retainedMatchesLive: true
+    const afterUndoAll = handoff.sync({
+      layer: row,
+      frame: 0,
+      liveCel: cel0,
+      imagesReady: false,
+      viewport: vp0,
+      activePendingOps: [],
+    });
+    expect(afterUndoAll.displayBase).toEqual({ kind: 'cel', cel: cel0 });
+    expect(afterUndoAll.pendingOps).toEqual([]);
+    expect(afterUndoAll.retainedMatchesLive).toBe(true);
+
+    // Re-commit op2 (fill with preview), then jump liveCel to unrelated celOther -> clears #committed & disposes preview2
+    handoff.recordCommitted(row, 0, cel2, op2);
+    const afterJump = handoff.sync({
+      layer: row,
+      frame: 0,
+      liveCel: celOther,
+      imagesReady: false,
+      viewport: vp0,
+      activePendingOps: [],
+    });
+    expect(afterJump.pendingOps).toEqual([]);
+    expect(afterJump.retainedMatchesLive).toBe(false);
+    expect(preview2.width).toBe(0);
+    expect(preview2.height).toBe(0);
+  });
+});

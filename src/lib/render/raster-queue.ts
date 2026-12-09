@@ -164,12 +164,48 @@ export class RasterWriteQueue {
     this.#revisions = new WeakMap<Frame, Frame>();
   }
 
+  #removeJob(target: RasterQueueJob): boolean {
+    if (!this.#jobs.includes(target)) return false;
+    this.#jobs = this.#jobs.filter((pending) => pending !== target);
+    this.#host.onJobsChange?.(this.#jobs);
+    return true;
+  }
+
   invalidate(predicate?: (job: RasterQueueJob) => boolean): void {
     for (const job of this.#jobs) {
       if (!predicate || predicate(job)) {
         job.invalidated = true;
       }
     }
+  }
+
+  hasPendingFor(row: Layer | undefined, frame: number): boolean {
+    if (row?.kind !== 'raster' || frame < 0 || frame >= row.frames.length || this.#jobs.length === 0) {
+      return false;
+    }
+    return this.#jobs.some((job) => job.row === row && this.jobFrame(job) === frame);
+  }
+
+  /**
+   * Cancels the newest queued/in-flight job on `(row, frame)` in LIFO order
+   * so an instant Undo removes it before WebP encoding or storage finishes.
+   */
+  cancelLastFor(row: Layer | undefined, frame: number): RasterQueueJob | null {
+    if (row?.kind !== 'raster' || frame < 0 || frame >= row.frames.length || this.#jobs.length === 0) {
+      return null;
+    }
+    for (let i = this.#jobs.length - 1; i >= 0; i--) {
+      const job = this.#jobs[i];
+      if (job.row !== row || this.jobFrame(job) !== frame) continue;
+      job.invalidated = true;
+      if (job.fill?.preview) {
+        disposePreviewCanvas(job.fill.preview);
+        job.fill.preview = null;
+      }
+      this.#removeJob(job);
+      return job;
+    }
+    return null;
   }
 
   cellIndex(frames: readonly Cell[], cell: Cell, preferred: number): number {
@@ -354,7 +390,7 @@ export class RasterWriteQueue {
             }
           }
         }
-        if (!paint.changed) return;
+        if (job.invalidated || !paint.changed) return;
 
         const base = job.result.cell;
         let refStackDrifted = false;
@@ -406,7 +442,10 @@ export class RasterWriteQueue {
                     job.fill.preview = null;
                   }
                 }
+                this.#removeJob(job);
                 this.#host.onCommitted(row, at, paint.cel, committedOp);
+              } else {
+                this.#removeJob(job);
               }
             },
           });
@@ -432,8 +471,7 @@ export class RasterWriteQueue {
         disposePreviewCanvas(job.fill.preview);
         job.fill.preview = null;
       }
-      this.#jobs = this.#jobs.filter((pending) => pending !== job);
-      this.#host.onJobsChange?.(this.#jobs);
+      this.#removeJob(job);
     });
 
     return true;

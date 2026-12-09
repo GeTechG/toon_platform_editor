@@ -1245,9 +1245,10 @@
     const ghostCells = mixed && ghosts ? ghosts.frames.flatMap((ghost) =>
       visibleRasterCells(editor.doc, ghost.index, ghosts.layers).filter((cel) => !visibleHashes.has(cel.hash))) : [];
     const decodedBytes = mixedStillBytes * 2;
+    const reserveThumbs = Math.min(2 * 1024 * 1024, decodedBytes / 16);
     const reserveGhost = ghostCells.length ? decodedBytes / 16 : 0;
-    const images = rasterImages(visible, viewport, sampleScale, undefined, decodedBytes - reserveGhost);
-    const ghostBytes = Math.min(decodedBytes / 4, decodedBytes - images.bitmapBytes);
+    const images = rasterImages(visible, viewport, sampleScale, undefined, Math.max(0, decodedBytes - reserveGhost - reserveThumbs));
+    const ghostBytes = Math.min(decodedBytes / 4, Math.max(0, decodedBytes - reserveThumbs - images.bitmapBytes));
     const ghostImages = rasterImages(ghostCells, viewport, sampleScale / 2, undefined, ghostBytes);
     if (onionDecodeGate.pendingKey && onionDecodeGate.pendingKey !== ghostImages.key) {
       cancelOnionLoad?.abort();
@@ -1288,7 +1289,7 @@
       retainViewport: images.retain,
       activePendingOps: editor.playing ? [] : editor.pendingRasterOps,
     });
-    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0) return;
+    if (!images.ready && !handoff.fallback && handoff.pendingOps.length === 0 && !handoff.retainedMatchesLive) return;
     const drawViewport = images.ready ? images.viewport : handoff.viewport;
     if (images.ready && onionDecodeGate.shouldLoad(ghostImages.key, ghostImages.ready)) {
       const controller = new AbortController();

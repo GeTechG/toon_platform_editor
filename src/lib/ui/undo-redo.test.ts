@@ -72,6 +72,22 @@ describe('undo/redo availability', () => {
     expect(canvasView).toContain('editor.commitStroke(');
     expect(canvasView).not.toContain('addStroke(editor.doc');
   });
+
+  it('allows instant undo/redo of pending raster strokes while encoding/saving without waiting for rasterJobs', () => {
+    const canUndo = member(state, 'get canUndo');
+    expect(canUndo).toContain('this.hasPendingActiveRasterJob');
+    expect(canUndo).not.toContain('!this.rasterJobs.length');
+
+    const undo = member(state, 'undo');
+    expect(undo).toContain('this.undoPendingRasterJob()');
+    expect(undo).toContain('this.afterRasterPaint(');
+
+    const canRedo = member(state, 'get canRedo');
+    expect(canRedo).toContain('this.redoablePendingRaster !== undefined');
+
+    const redo = member(state, 'redo');
+    expect(redo).toContain('this.redoablePendingRaster');
+  });
 });
 
 describe('editor toolbar and hotkeys', () => {

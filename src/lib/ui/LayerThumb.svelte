@@ -94,8 +94,6 @@
       return;
     }
     onThumb = cell.strokes.slice();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
     const dpr = renderDensity(window.devicePixelRatio || 1);
     const viewport = { scale: box.w / doc.width, dpr };
     if (cell.raster) {
@@ -103,6 +101,8 @@
       const draw = () => {
         const current = doc.layers[layerIndex];
         if (canvasEl && current && resolveCell(current, frameIndex) === cell && paintedBox === `${box.w}x${box.h}`) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
           renderStrokesLayer(cell, doc.tools, ctx, images.viewport);
         }
       };
@@ -110,6 +110,8 @@
       else void images.load().then(draw, () => { painted = undefined; });
       return;
     }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
     // The canvas has the cell rasterized already: shrunk, it is the thumbnail.
     const kept = studioCells.current?.anyOf(cell, doc.tools);
     if (kept) {

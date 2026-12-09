@@ -412,6 +412,14 @@ interface RasterRedo {
   restored: Cell[];
 }
 
+interface PendingRasterRedo {
+  row: Layer;
+  frame: number;
+  cell: Cell;
+  payload: { dab: DabStrokeCommitPayload } | { stroke: ResolvedStroke };
+  releasePin?: () => void;
+}
+
 /** A frame or layer delete, as undo puts it back: the shape and what the studio pointed at. */
 interface StructureEdit {
   snap: StructureSnapshot;
@@ -654,6 +662,7 @@ export class EditorState {
   /** A layer move undo took back, with the shape undo left — redo offers it while that stands. */
   redoStructure = $state.raw<{ edit: StructureEdit; back: StructureSnapshot } | null>(null);
   private rasterRedo = $state.raw<RasterRedo[]>([]);
+  private pendingRasterRedo = $state.raw<PendingRasterRedo[]>([]);
   private rasterJobs = $state.raw<readonly RasterStrokeJob[]>([]);
   /** True while at least one committed raster cel is held session-only in memory pending IDB flush. */
   hasSessionOnlyRasterAssets = $state(false);
@@ -664,9 +673,18 @@ export class EditorState {
     keepAsset: keepRasterAsset,
     withStorage: withRasterStorage,
     applyCel: (layer, at, cel, durable) => {
+      const row = this.doc.layers[layer];
+      const prevCell = row.frames[at];
       const snapshots = this.snapshotCells({ layers: [layer], frames: [at] });
       this.#write((doc) => replaceRasterCel(doc, layer, at, cel));
-      this.pushEdit(snapshots);
+      const nextCell = this.doc.layers[layer].frames[at];
+      if (this.pendingRasterRedo.length > 0) {
+        this.pendingRasterRedo = this.pendingRasterRedo.map((entry) =>
+          entry.row === row && entry.frame === at && entry.cell === prevCell
+            ? { ...entry, cell: nextCell }
+            : entry);
+      }
+      this.pushEdit(snapshots, true);
       if (!durable) {
         this.hasSessionOnlyRasterAssets = true;
         this.canvasHint = { text: t('canvas.raster_storage') };
@@ -2991,7 +3009,7 @@ export class EditorState {
 
   /** Whether the sheet can still be given another size (`sheet-size.ts`). */
   get sheetOpen(): boolean {
-    const history = this.edits.length + this.undone.length + this.rasterRedo.length;
+    const history = this.edits.length + this.undone.length + this.rasterRedo.length + this.pendingRasterRedo.length;
     return sheetOpen(this.doc, history) && !this.transform && !this.rasterStrokePending;
   }
 
@@ -3033,6 +3051,7 @@ export class EditorState {
     this.playbackFrame = 0;
     this.undone = [];
     this.rasterRedo = [];
+    this.clearPendingRasterRedo();
     this.selection = { frames: [0], layers: [0] };
     this.copiedCells = null;
     this.copiedMarks = new Set();
@@ -3748,7 +3767,7 @@ export class EditorState {
    * objects, so the snapshot takes them (and their stroke counts) after the
    * write — that pair is what tells undo the cells are untouched since.
    */
-  private pushEdit(snapshots: CellSnapshot[]): void {
+  private pushEdit(snapshots: CellSnapshot[], fromRasterQueue = false): void {
     // An edit that left every cell as it was — Ctrl+X on empty cells, M a
     // second time — is not a step: filed, it undid nothing and threw the redo
     // stack away. The cells it rewrote get their own objects back, so the
@@ -3785,6 +3804,9 @@ export class EditorState {
     this.undone = [];
     this.redoStructure = null;
     this.rasterRedo = [];
+    if (!fromRasterQueue) {
+      this.clearPendingRasterRedo();
+    }
     this.touched = true;
   }
 
@@ -3810,6 +3832,7 @@ export class EditorState {
     this.undone = [];
     this.redoStructure = null;
     this.rasterRedo = [];
+    this.clearPendingRasterRedo();
     this.touched = true;
   }
 
@@ -3856,16 +3879,61 @@ export class EditorState {
     return restorableBlock<CellSnapshot>(this.doc, this.edits, this.activeCell);
   }
 
+  private clearPendingRasterRedo(): void {
+    for (const entry of this.pendingRasterRedo) {
+      entry.releasePin?.();
+    }
+    this.pendingRasterRedo = [];
+  }
+
+  private get hasPendingActiveRasterJob(): boolean {
+    void this.rasterJobs;
+    return this.rasterQueue.hasPendingFor(this.doc.layers[this.activeLayer], this.activeFrame);
+  }
+
+  private undoPendingRasterJob(): boolean {
+    if (!this.hasPendingActiveRasterJob) return false;
+    if (!this.mayEdit(undefined, true)) return true;
+    const row = this.doc.layers[this.activeLayer];
+    const frame = this.activeFrame;
+    const cell = this.activeCell;
+    if (!row || cell === undefined) return false;
+    const cancelled = this.rasterQueue.cancelLastFor(row, frame);
+    if (!cancelled) return false;
+    if (cancelled.dab) {
+      const releasePin = cancelled.dab.pinned ? this.pinRasterStroke(cancelled.dab.pinned) : undefined;
+      const next = [...this.pendingRasterRedo, { row, frame, cell, payload: { dab: cancelled.dab }, releasePin }];
+      if (next.length > EDIT_HISTORY_LIMIT) {
+        const dropped = next.splice(0, next.length - EDIT_HISTORY_LIMIT);
+        for (const entry of dropped) entry.releasePin?.();
+      }
+      this.pendingRasterRedo = next;
+    } else if (cancelled.stroke) {
+      const next = [...this.pendingRasterRedo, { row, frame, cell, payload: { stroke: cancelled.stroke } }];
+      if (next.length > EDIT_HISTORY_LIMIT) {
+        const dropped = next.splice(0, next.length - EDIT_HISTORY_LIMIT);
+        for (const entry of dropped) entry.releasePin?.();
+      }
+      this.pendingRasterRedo = next;
+    } else {
+      this.clearPendingRasterRedo();
+    }
+    this.undone = [];
+    this.redoStructure = null;
+    return true;
+  }
+
   get canUndo(): boolean {
     // Inside a transform every undo — key or toolbar — walks the session:
     // the document's would take a stroke from under the live selection.
     if (this.transform) {
       return this.canUndoTransform;
     }
-    return !this.playing && !this.rasterJobs.length
-      && ((this.activeCell?.strokes.length ?? 0) > 0
-        || this.restorableStructure !== undefined
-        || this.restorableEdit !== undefined);
+    if (this.playing) return false;
+    return this.hasPendingActiveRasterJob
+      || (this.activeCell?.strokes.length ?? 0) > 0
+      || this.restorableStructure !== undefined
+      || this.restorableEdit !== undefined;
   }
 
   /**
@@ -3881,8 +3949,17 @@ export class EditorState {
     const last = this.undone[this.undone.length - 1];
     const here = last !== undefined && last.cell === this.activeCell
       && (!last.at || (last.at.layer === this.activeLayer && last.at.frame === this.activeFrame));
-    return !this.playing && !this.rasterJobs.length &&
-      (this.redoableStructure !== undefined || this.redoableRaster !== undefined || here);
+    return !this.playing && (
+      this.redoablePendingRaster !== undefined
+      || (!this.rasterJobs.length
+        && (this.redoableStructure !== undefined || this.redoableRaster !== undefined || here))
+    );
+  }
+
+  private get redoablePendingRaster(): PendingRasterRedo | undefined {
+    const entry = this.pendingRasterRedo.at(-1);
+    if (!entry || entry.row !== this.doc.layers[this.activeLayer] || entry.frame !== this.activeFrame) return undefined;
+    return this.rasterQueue.cellIndex(entry.row.frames, entry.cell, entry.frame) === entry.frame ? entry : undefined;
   }
 
   private get redoableRaster(): RasterRedo | undefined {
@@ -3907,6 +3984,13 @@ export class EditorState {
     if (!this.canUndo) {
       return;
     }
+    if (this.undoPendingRasterJob()) {
+      return;
+    }
+    if (this.rasterJobs.length) {
+      this.afterRasterPaint(() => this.undo());
+      return;
+    }
     // ponytail: a block edit or a delete is undoable but not redoable —
     // restoring it retires the redo stack. A layer move has its redo (owner,
     // 14th audit); give the others one if anyone asks.
@@ -3922,6 +4006,7 @@ export class EditorState {
       this.undone = [];
       this.redoStructure = null;
       this.rasterRedo = [];
+      this.clearPendingRasterRedo();
       if (structure.redo) {
         const back = takeStructure(this.doc);
         back.seal(this.doc);
@@ -4016,38 +4101,53 @@ export class EditorState {
       return;
     }
     // A move is structure: a hidden active layer does not refuse it.
-    if (this.playing || this.rasterJobs.length) return;
-    const again = this.redoableStructure;
-    if (again) {
-      const wasRaster = this.activeLayerIsRaster;
-      const { edit } = again;
-      const after = edit.redo!;
-      this.redoStructure = null;
-      this.#write((doc) => restoreStructure(doc, after.snap));
-      ({ layerColors: this.layerColors, layerLocks: this.layerLocks } = deskAfter({ ...after, looked: edit.looked }, this));
-      this.activeFrame = after.activeFrame;
-      this.activeLayer = after.activeLayer;
-      this.collapseSelection();
-      edit.snap.seal(this.doc);
-      this.edits = [...this.edits, edit].slice(-EDIT_HISTORY_LIMIT);
-      if (edit.moved) {
-        this.layerMoved = { layer: edit.moved.to };
+    if (this.playing) return;
+    if (!this.rasterJobs.length) {
+      const again = this.redoableStructure;
+      if (again) {
+        const wasRaster = this.activeLayerIsRaster;
+        const { edit } = again;
+        const after = edit.redo!;
+        this.redoStructure = null;
+        this.#write((doc) => restoreStructure(doc, after.snap));
+        ({ layerColors: this.layerColors, layerLocks: this.layerLocks } = deskAfter({ ...after, looked: edit.looked }, this));
+        this.activeFrame = after.activeFrame;
+        this.activeLayer = after.activeLayer;
+        this.collapseSelection();
+        edit.snap.seal(this.doc);
+        this.edits = [...this.edits, edit].slice(-EDIT_HISTORY_LIMIT);
+        if (edit.moved) {
+          this.layerMoved = { layer: edit.moved.to };
+        }
+        this.syncToolForLayerKind(wasRaster);
+        this.touched = true;
+        return;
       }
-      this.syncToolForLayerKind(wasRaster);
-      this.touched = true;
+      const raster = this.redoableRaster;
+      if (raster) {
+        if (!this.mayEdit(raster.snapshots.map(({ layer }) => layer), true)) return;
+        this.#write((doc) => raster.snapshots.forEach(({ layer, frame, cell }) => {
+          doc.layers[layer].frames[frame] = cell;
+        }));
+        this.rasterRedo = this.rasterRedo.slice(0, -1);
+        this.edits = [...this.edits, raster.snapshots].slice(-EDIT_HISTORY_LIMIT);
+        this.touched = true;
+        return;
+      }
+    }
+    const pending = this.redoablePendingRaster;
+    if (pending) {
+      if (!this.mayEdit(undefined, true)) return;
+      this.pendingRasterRedo = this.pendingRasterRedo.slice(0, -1);
+      const queued = this.queueRasterJob(pending.row, pending.frame, pending.payload, false);
+      if (queued && pending.releasePin) {
+        this.rasterQueue.after(pending.releasePin);
+      } else {
+        pending.releasePin?.();
+      }
       return;
     }
-    const raster = this.redoableRaster;
-    if (raster) {
-      if (!this.mayEdit(raster.snapshots.map(({ layer }) => layer), true)) return;
-      this.#write((doc) => raster.snapshots.forEach(({ layer, frame, cell }) => {
-        doc.layers[layer].frames[frame] = cell;
-      }));
-      this.rasterRedo = this.rasterRedo.slice(0, -1);
-      this.edits = [...this.edits, raster.snapshots].slice(-EDIT_HISTORY_LIMIT);
-      this.touched = true;
-      return;
-    }
+    if (this.rasterJobs.length) return;
     if (!this.canRedo || !this.mayEdit(undefined, true)) {
       return;
     }
@@ -4108,6 +4208,7 @@ export class EditorState {
     }
     this.undone = [];
     this.rasterRedo = [];
+    this.clearPendingRasterRedo();
     // The reference drops the "copied" mark off a cell as soon as it is drawn
     // into (`bundle:8143-8151`); the rest of the block keeps it.
     const drawn = this.doc.layers[layerIndex]?.frames[frame];
@@ -4140,8 +4241,11 @@ export class EditorState {
       assetHashes: referencedAssetHashes(dab.preset),
     };
     const release = this.pinRasterStroke(pinned);
-    this.queueRasterJob(row, frame, { dab: { ...dab, pinned } });
-    this.rasterQueue.after(release);
+    if (this.queueRasterJob(row, frame, { dab: { ...dab, pinned } })) {
+      this.rasterQueue.after(release);
+    } else {
+      release();
+    }
   }
 
   settleRasterStrokes(): Promise<void> {
@@ -4251,8 +4355,16 @@ export class EditorState {
     row: Layer,
     frame: number,
     payload: Pick<RasterStrokeJob, 'stroke' | 'dab' | 'fill'>,
-  ): void {
-    this.rasterQueue.enqueue(row, frame, payload);
+    clearRedo = true,
+  ): boolean {
+    const queued = this.rasterQueue.enqueue(row, frame, payload);
+    if (queued && clearRedo) {
+      this.clearPendingRasterRedo();
+      this.undone = [];
+      this.redoStructure = null;
+      this.rasterRedo = [];
+    }
+    return queued;
   }
 
   /** Whether the timeline still marks this cell as copied from. */
@@ -4584,6 +4696,7 @@ export class EditorState {
         },
       });
       if (queued) {
+        this.clearPendingRasterRedo();
         const write = this.settleRasterStrokes();
         this.rasterSelectionWrite = write;
         void write.then(() => {
