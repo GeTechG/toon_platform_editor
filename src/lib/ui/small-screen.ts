@@ -240,7 +240,7 @@ export function phoneLayout(layout: PanelLayout, _base: PanelLayout, keep: Phone
   };
   // Off the panels, as toonop keeps them: a tool's key opens the brush only where no brush control is placed.
   panels.hidden = BEHIND_A_KEY.filter((id) => !panels.top.includes(id) && !panels.left.includes(id));
-  const drawn = [...PHONE_SIDE, ...rows.flat(), 'publish', 'spring', 'audio', 'onion', ...BEHIND_A_KEY, ...ON_THE_STRIP];
+  const drawn = [...PHONE_SIDE, ...rows.flat(), 'publish', 'spring', 'audio', 'onion', 'tool-box', ...BEHIND_A_KEY, ...ON_THE_STRIP];
   // The frame rate is always there: the row it stood in has no room for it.
   // So are saving, export and the drafts, placed or not: a phone has no shelf
   // to fetch a key from and no arranger, and an arrangement that places none

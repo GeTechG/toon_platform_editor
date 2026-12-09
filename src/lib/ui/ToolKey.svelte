@@ -9,17 +9,20 @@
   import Icon from './Icon.svelte';
   import ToolBox from './ToolBox.svelte';
   import PopKey from './PopKey.svelte';
+  import type { PopKeyHandle } from './tool-box-toggle';
   import { t } from '../i18n';
 
   let {
     editor,
     tool,
     brush = false,
+    onPopHandle,
   }: {
     editor: EditorState;
     tool: string;
     /** Pressed while in hand, the key opens the brush box under itself (panels.ts `toolOpensBrush`). */
     brush?: boolean;
+    onPopHandle?: (api: PopKeyHandle | null) => void;
   } = $props();
 
   // The register is no state: an updated plugin's icon and label are heard
@@ -51,6 +54,7 @@
     label={spec.label}
     title={t(tool === 'bucket' ? 'tool.again_fill' : tool === 'magnet' ? 'tool.again_magnet' : tool === 'shapes' ? 'tool.again_shapes' : 'tool.again_brush', { title: editor.keyHint(title, command) })}
     active={editor.tool === tool}
+    onHandle={onPopHandle}
     gate={() => {
       if (editor.tool === tool) return true;
       editor.selectTool(tool);

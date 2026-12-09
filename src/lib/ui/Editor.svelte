@@ -75,6 +75,8 @@
     SIDE_WIDTH_MIN,
   } from './presets';
   import { columnDraws, itemDrawn, panelItem as panelItemSpec, stageRailShown, toolOfItem, toolOpensBrush, toolSlot, toolSpec, type PanelSlot } from './panels';
+  import { plateAt, plateAtPoint, type PlatePlace } from './pop-place';
+  import { toggleActiveToolBox, type PopKeyHandle } from './tool-box-toggle';
   import { DEFAULT_PRESET, presetPanels, type SideId } from './presets';
   import { rowHeight, rowOver } from './thumb-size';
   import { boxRow, canvasFloor, foldColumn, oneRowTop, panelByLayers, phoneLayout, phoneTools, pickStep, railLiesFor, rowKeySize, sheetScrollsWhole, toolRoom, yieldToCanvas, type LayoutStep, type TopCut } from './small-screen';
@@ -157,6 +159,149 @@
   // Components the keyboard drives: Space is play/stop, Alt+S the export.
   let playControls = $state<PlayControls | undefined>();
   let exportButton = $state<ExportSheet | undefined>();
+  const toolPopHandles = new Map<string, PopKeyHandle>();
+  let toolBoxPopHandle: PopKeyHandle | null = null;
+  let canvasPointer: { x: number; y: number } | null = null;
+  let quickToolOpen = $state(false);
+  let quickToolAnchor = $state<{ x: number; y: number } | null>(null);
+  let quickToolEl = $state<HTMLDivElement | undefined>();
+  let quickToolAt = $state<PlatePlace | undefined>();
+
+  function trackCanvasPointer(e: PointerEvent): void {
+    if (e.pointerType === 'touch') return;
+    const surface = editorEl?.querySelector<HTMLElement>('[data-drawing-surface]');
+    if (surface && e.target instanceof Node && surface.contains(e.target)) {
+      canvasPointer = { x: e.clientX, y: e.clientY };
+    } else {
+      canvasPointer = null;
+    }
+  }
+
+  function currentCanvasPoint(): { x: number; y: number } | null {
+    if (!canvasPointer) return null;
+    const surface = editorEl?.querySelector<HTMLElement>('[data-drawing-surface]');
+    if (!surface) return null;
+    const r = surface.getBoundingClientRect();
+    const { x, y } = canvasPointer;
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
+    return { x, y };
+  }
+
+  function findToolAnchorKey(): HTMLElement | null {
+    if (!editorEl) return null;
+    const candidates = [
+      editorEl.querySelector<HTMLElement>(`[data-tool="${CSS.escape(editor.tool)}"]`),
+      editorEl.querySelector<HTMLElement>('[data-tool-box]'),
+    ];
+    for (const el of candidates) {
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return el;
+    }
+    return null;
+  }
+
+  function samePlace(a: PlatePlace | undefined, b: PlatePlace): boolean {
+    return a?.x === b.x && a?.top === b.top && a?.bottom === b.bottom && a?.max === b.max;
+  }
+
+  function closeQuickTool(): void {
+    quickToolOpen = false;
+  }
+
+  function openQuickTool(): void {
+    for (const handle of toolPopHandles.values()) {
+      if (handle.isOpen()) handle.close();
+    }
+    if (toolBoxPopHandle?.isOpen()) toolBoxPopHandle.close();
+    const spec = toolSpec(editor.tool);
+    if (editor.playing || editor.transform !== null || !spec || spec.help) return;
+    quickToolAnchor = currentCanvasPoint();
+    quickToolAt = undefined;
+    quickToolOpen = true;
+  }
+
+  const quickToolPopHandle: PopKeyHandle = {
+    isOpen: () => quickToolOpen,
+    open: () => openQuickTool(),
+    close: closeQuickTool,
+    toggle: () => {
+      if (quickToolOpen) closeQuickTool();
+      else openQuickTool();
+    },
+  };
+
+  function positionQuickTool(): void {
+    if (!quickToolOpen || !quickToolEl) return;
+    const view = { w: window.innerWidth, h: window.innerHeight };
+    const studioRect = editorEl?.getBoundingClientRect();
+    let next: PlatePlace;
+    if (quickToolAnchor) {
+      const roomH = studioRect ? Math.min(view.h, studioRect.bottom) - Math.max(0, studioRect.top) : view.h;
+      quickToolEl.style.setProperty('--room', `${Math.max(160, roomH - 28)}px`);
+      const plateSize = { w: quickToolEl.offsetWidth, h: Math.max(quickToolEl.offsetHeight, quickToolEl.scrollHeight) };
+      next = plateAtPoint(quickToolAnchor, plateSize, view, studioRect);
+    } else {
+      const keyEl = findToolAnchorKey();
+      const k = keyEl?.getBoundingClientRect();
+      if (keyEl && k && k.width > 0 && k.height > 0) {
+        const column = keyEl.closest('aside:not(.lies)')?.getBoundingClientRect();
+        quickToolEl.style.setProperty('--room', `${column ? view.h - 28 : Math.max(k.top - 14, view.h - k.bottom - 14)}px`);
+        const plateSize = { w: quickToolEl.offsetWidth, h: Math.max(quickToolEl.offsetHeight, quickToolEl.scrollHeight) };
+        next = plateAt(k, plateSize, view, column);
+      } else {
+        const roomH = studioRect ? Math.min(view.h, studioRect.bottom) - Math.max(0, studioRect.top) : view.h;
+        quickToolEl.style.setProperty('--room', `${Math.max(160, roomH - 28)}px`);
+        const plateSize = { w: quickToolEl.offsetWidth, h: Math.max(quickToolEl.offsetHeight, quickToolEl.scrollHeight) };
+        next = plateAtPoint(null, plateSize, view, studioRect);
+      }
+    }
+    if (!samePlace(untrack(() => quickToolAt), next)) {
+      quickToolAt = next;
+    }
+  }
+
+  $effect(() => {
+    void viewportWidth;
+    void viewportHeight;
+    void editor.tool;
+    void editor.activeLayerIsRaster;
+    if (!quickToolOpen || !quickToolEl) return;
+    positionQuickTool();
+    const ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          positionQuickTool();
+        })
+      : null;
+    if (ro) {
+      ro.observe(quickToolEl);
+      if (quickToolEl.firstElementChild) {
+        ro.observe(quickToolEl.firstElementChild);
+      }
+    }
+    return () => ro?.disconnect();
+  });
+
+  $effect(() => {
+    if (!quickToolOpen) return;
+    const spec = toolSpec(editor.tool);
+    if (editor.playing || editor.arranging || editor.transform !== null || !spec || spec.help) {
+      quickToolOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!quickToolOpen) return;
+    const onQuickAway = (e: PointerEvent) => {
+      const hit = e.target as Node | null;
+      if (hit && !quickToolEl?.contains(hit)) {
+        quickToolOpen = false;
+        notePopupClosed(e);
+      }
+    };
+    window.addEventListener('pointerdown', onQuickAway, true);
+    return () => window.removeEventListener('pointerdown', onQuickAway, true);
+  });
 
   // The two sheets the editor draws itself. `showModal()` is what makes them
   // modal in fact and not only in the accessibility tree; `onclose` puts the
@@ -522,6 +667,7 @@
   }
 
   function onDividerMove(e: PointerEvent): void {
+    trackCanvasPointer(e);
     if (!resize || e.pointerId !== resize.pointerId) return;
     // A mouse or pen moving with nothing pressed let go where its release never came.
     if (lostRelease(e)) {
@@ -933,6 +1079,7 @@
   let timeline = $state.raw<ReturnType<typeof Timeline>>();
 
   function onFocusPointer(e: PointerEvent): void {
+    trackCanvasPointer(e);
     const active = document.activeElement;
     focusFrom.pointer(e.target instanceof Node && active?.contains(e.target) ? active : null);
   }
@@ -989,6 +1136,19 @@
     const modalOpen = document.querySelector(SHEET_UP) !== null;
     // A small screen's window closes on Esc wherever the focus is — except
     // under a sheet, and in a live transform, whose Esc is the cancel.
+    if (key === 'Escape' && quickToolOpen && !modalOpen && !editor.transform && !e.defaultPrevented) {
+      let hasPopover = false;
+      try {
+        hasPopover = !!quickToolEl?.querySelector(':popover-open');
+      } catch {
+        // Ignore browsers without :popover-open support
+      }
+      if (!hasPopover) {
+        e.preventDefault();
+        closeQuickTool();
+        return;
+      }
+    }
     if (key === 'Escape' && moreOpen && !modalOpen && !editor.transform && !e.defaultPrevented) {
       e.preventDefault();
       closeMore();
@@ -1251,6 +1411,16 @@
       case 'brush-smaller':
         editor.decreaseBrushSize();
         break;
+      case 'tool-box': {
+        const spec = toolSpec(editor.tool);
+        toggleActiveToolBox({
+          hasBox: !editor.playing && editor.transform === null && !!spec && !spec.help,
+          arranging: editor.arranging,
+          quickPop: quickToolPopHandle,
+          openToolPops: [...toolPopHandles.values(), ...(toolBoxPopHandle ? [toolBoxPopHandle] : [])],
+        });
+        break;
+      }
       // Reference Mirror: with nothing selected it flips the frame on every
       // selected layer.
       case 'mirror-h':
@@ -2789,7 +2959,7 @@
   onkeydowncapture={onKeydownCapture}
   onkeydown={onKeydown}
   onkeyup={onKeyup}
-  onblur={() => panHold.cancel()}
+  onblur={() => { panHold.cancel(); canvasPointer = null; }}
   onpointerdowncapture={onFocusPointer}
   onfocusin={(e) => focusFrom.focus(e.target)}
   onpointermove={onDividerMove}
@@ -2918,7 +3088,15 @@
        stayed empty. Heard through `pluginsVersion`. -->
   {@const tool = (void editor.pluginsVersion, toolOfItem(id))}
   {#if tool}
-    <ToolKey {editor} {tool} brush={toolOpensBrush(panels, tool)} />
+    <ToolKey
+      {editor}
+      {tool}
+      brush={toolOpensBrush(panels, tool)}
+      onPopHandle={over?.tools.includes(id) ? undefined : (api) => {
+        if (api) toolPopHandles.set(tool, api);
+        else toolPopHandles.delete(tool);
+      }}
+    />
   {:else if id === 'save'}
     <!-- Reference «Сохранить»: the draft goes to disk now rather than on the
          next turn of the autosave clock. Nothing to write, nothing to press. -->
@@ -3243,12 +3421,30 @@
          list's key again, which nobody guessed. A tool with no box — the
          pipette, the hand, the lassos — leaves the key there, shut. -->
     {#if toolSpec(editor.tool) && !toolSpec(editor.tool)?.help}
-      <PopKey label={t('tool.box_key')} attrs={{ 'data-name': t('tool.box_short') }}>
+      <PopKey
+        label={t('tool.box_key')}
+        title={editor.keyHint(t('tool.box_key'), 'tool-box')}
+        attrs={{
+          'data-name': t('tool.box_short'),
+          'data-tool-box': '',
+          'data-key': editor.keyLabel('tool-box'),
+          'aria-keyshortcuts': editor.keyAria('tool-box'),
+        }}
+        onHandle={(api) => { toolBoxPopHandle = api; }}
+      >
         {#snippet face()}<Icon name="sliders" />{/snippet}
         <ToolBox {editor} tool={editor.tool} />
       </PopKey>
     {:else}
-      <button class="key icon" disabled data-name={t('tool.box_short')} title={t('tool.box_key')} aria-label={t('tool.box_key')}>
+      <button
+        class="key icon"
+        disabled
+        data-name={t('tool.box_short')}
+        data-key={editor.keyLabel('tool-box')}
+        aria-keyshortcuts={editor.keyAria('tool-box')}
+        title={t('tool.box_key')}
+        aria-label={t('tool.box_key')}
+      >
         <Icon name="sliders" />
       </button>
     {/if}
@@ -3375,6 +3571,7 @@
   data-float-root
   onpointerover={nameKey}
   onpointerout={unnameKey}
+  onpointerleave={() => { canvasPointer = null; }}
   onpointerdown={pressKey}
   onfocusin={nameKey}
   onfocusout={unnameKey}
@@ -3651,6 +3848,23 @@
       </FloatWindow>
     {/if}
   {/each}
+
+  {#if quickToolOpen}
+    <div
+      class="pop-plate quick-tool-plate"
+      class:up={quickToolAt?.bottom !== undefined}
+      role="group"
+      aria-label={t('tool.box_key')}
+      bind:this={quickToolEl}
+      style:left={quickToolAt && `${quickToolAt.x}px`}
+      style:top={quickToolAt?.top !== undefined ? `${quickToolAt.top}px` : undefined}
+      style:bottom={quickToolAt?.bottom !== undefined ? `${quickToolAt.bottom}px` : undefined}
+      style:max-height={quickToolAt && `${quickToolAt.max}px`}
+      style:visibility={quickToolAt ? undefined : 'hidden'}
+    >
+      <ToolBox {editor} tool={editor.tool} onPickForm={closeQuickTool} />
+    </div>
+  {/if}
 
   {#if editor.arranging}
     <PanelArranger {editor} />
@@ -4957,6 +5171,38 @@
      cutout sat over the first key and the zoom window. Zero elsewhere. */
   .editor.studio:fullscreen {
     padding-top: env(safe-area-inset-top);
+  }
+  .quick-tool-plate {
+    position: fixed;
+    z-index: calc(var(--z-float) + 5);
+    box-sizing: border-box;
+    width: max-content;
+    max-width: calc(100% - 16px);
+    --room: 100dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--canvas);
+    background:
+      linear-gradient(var(--canvas) 30%, transparent) center top / 100% 2.5rem no-repeat local,
+      linear-gradient(transparent, var(--canvas) 70%) center bottom / 100% 2.5rem no-repeat local,
+      radial-gradient(farthest-side at 50% 0, var(--hairline), transparent) center top / 100% 0.75rem no-repeat scroll,
+      radial-gradient(farthest-side at 50% 100%, var(--hairline), transparent) center bottom / 100% 0.75rem no-repeat scroll,
+      var(--canvas);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-menu);
+    --pop-from: -4px;
+    animation: studio-pop var(--dur-enter) var(--ease-out);
+  }
+  .quick-tool-plate.up {
+    --pop-from: 4px;
+  }
+  .quick-tool-plate :global(.box) {
+    background: transparent;
+  }
+  @media (forced-colors: active) {
+    .quick-tool-plate {
+      outline: 1px solid CanvasText;
+    }
   }
   /* «⋯» on a phone: what its one row of keys has no room for. Under the bar
      over the canvas, clear of the sidebar and of the bar below; a card on

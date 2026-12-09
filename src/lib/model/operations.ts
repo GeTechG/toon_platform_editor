@@ -114,6 +114,7 @@ export interface CreateDocumentOptions {
   width?: number;
   height?: number;
   frameRate?: number;
+  layerKind?: Layer['kind'];
 }
 
 export function createDocument(options: CreateDocumentOptions = {}): ToonDocument {
@@ -133,7 +134,7 @@ export function createDocument(options: CreateDocumentOptions = {}): ToonDocumen
     height,
     frame_rate: frameRate,
     tools: [],
-    layers: [{ hidden: false, frames: [emptyFrame()] }],
+    layers: [{ hidden: false, ...(options.layerKind ? { kind: options.layerKind } : {}), frames: [emptyFrame()] }],
   };
 }
 

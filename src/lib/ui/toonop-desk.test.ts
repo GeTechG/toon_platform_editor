@@ -53,6 +53,7 @@ describe('toonop on a desk', () => {
     expect(cut.panels.top).toEqual(['publish', 'more', 'spring', 'tool:pencil', 'tool:eraser', 'tools', 'tool-box', 'color-key']);
     expect(cut.panels.rows).toEqual([['add-frame', 'transport', 'spring', 'onion', 'audio'], ['timeline']]);
     expect(cut.more.flatMap((group) => group.items)).not.toContain('colours');
+    expect(cut.more.flatMap((group) => group.items)).not.toContain('tool-box');
   });
 
   // The owner, 2026-10-12: «на пк видно левую панель а под ней панель толщины»,

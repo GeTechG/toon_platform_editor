@@ -227,7 +227,7 @@ describe('the studio out of the box: every key the reference and we promised', (
     ['Shift+ArrowLeft', 'extend-left'], ['Shift+ArrowDown', 'extend-down'],
     ['h', 'mirror-h'], ['Shift+h', 'mirror-v'], ['k', 'onion'],
     ['Space', 'play'], ['Shift+Space', 'play-from-active'],
-    ['+', 'brush-bigger'], ['-', 'brush-smaller'], ['Ctrl++', 'zoom-in'], ['Ctrl+-', 'zoom-out'],
+    ['+', 'brush-bigger'], ['-', 'brush-smaller'], ['F6', 'tool-box'], ['Ctrl++', 'zoom-in'], ['Ctrl+-', 'zoom-out'],
     ['Ctrl+Shift+ArrowLeft', 'pan-left'], ['Ctrl+Shift+ArrowUp', 'pan-up'], ['[', 'turn-left'], [']', 'turn-right'],
     ['Ctrl+s', 'save'], ['Alt+s', 'export'], ['Alt+l', 'error-log'], ['p', 'tool:pipette'], ['Shift+p', 'pipette-fill'],
   ];
@@ -256,7 +256,7 @@ describe('the studio out of the box: every key the reference and we promised', (
     for (const id of ['undo', 'redo', 'frame-next', 'layer-up', 'brush-bigger', 'zoom-in', 'turn-left', 'add-frame', 'delete-frame', 'transform-turn-left']) {
       expect(held(id)).toBe(true);
     }
-    for (const id of ['onion', 'play', 'mirror-h', 'tool:pencil', 'save']) {
+    for (const id of ['onion', 'play', 'mirror-h', 'tool:pencil', 'save', 'tool-box']) {
       expect(held(id)).toBe(false);
     }
   });
@@ -303,7 +303,7 @@ describe('moved: whether the keys differ from the ones hints are written with', 
 describe('a bare key is what the single-letter setting turns off', () => {
   it('reads letters and signs, not chords or named keys', () => {
     for (const chord of ['b', 'Shift+b', '+', '5', '[']) expect(isBare(chord)).toBe(true);
-    for (const chord of ['Ctrl+b', 'Alt+e', 'Space', 'F7', 'ArrowLeft', 'Shift+ArrowLeft', 'Delete']) expect(isBare(chord)).toBe(false);
+    for (const chord of ['Ctrl+b', 'Alt+e', 'Space', 'F7', 'F6', 'ArrowLeft', 'Shift+ArrowLeft', 'Delete']) expect(isBare(chord)).toBe(false);
   });
 });
 

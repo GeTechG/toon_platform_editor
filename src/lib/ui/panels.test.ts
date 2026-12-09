@@ -232,7 +232,7 @@ describe('the default layouts', () => {
     expect(studio.float).toEqual([]);
     expect(studio.hidden.slice().sort()).toEqual([
       'color', 'brush-sizes', 'delete-frame', 'copy', 'paste', 'merge',
-      toolItem('pixel'), toolItem('distort'), toolItem('bucket'), toolItem('shapes'), toolItem('blur'), 'drafts', 'palette', 'brush', 'brush-key', 'brush-rail', 'color-key',
+      toolItem('pixel'), toolItem('distort'), toolItem('bucket'), toolItem('shapes'), toolItem('blur'), 'drafts', 'palette', 'brush', 'brush-key', 'brush-rail', 'tool-box', 'color-key',
     ].sort());
   });
 
@@ -286,6 +286,7 @@ describe('the default layouts', () => {
 
   test('every item is placed or hidden, exactly once', () => {
     expect(allPlaced(defaultPanels()).slice().sort()).toEqual(ids().slice().sort());
+    expect(defaultPanels().hidden).toContain('tool-box');
   });
 });
 

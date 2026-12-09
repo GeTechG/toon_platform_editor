@@ -9,6 +9,7 @@
   import { tick, type Snippet } from 'svelte';
   import { stepOption } from './dropdown';
   import { notePopupClosed } from './dismiss-press';
+  import type { PopKeyHandle } from './tool-box-toggle';
 
   let {
     label,
@@ -20,6 +21,7 @@
     shutOn,
     attrs = {},
     menu = false,
+    onHandle,
   }: {
     /** Drawn as pressed though its box is shut: a tool in hand. */
     active?: boolean;
@@ -36,6 +38,8 @@
     children: Snippet<[close: () => void]>;
     /** A menu moves focus into its first item and takes the navigation keys. */
     menu?: boolean;
+    /** Registers imperative open/close/toggle controls while mounted. */
+    onHandle?: (api: PopKeyHandle | null) => void;
   } = $props();
 
   let open = $state(false);
@@ -121,6 +125,30 @@
   $effect(() => {
     void shutOn;
     open = false;
+  });
+
+  $effect(() => {
+    if (!onHandle) return;
+    const api: PopKeyHandle = {
+      isOpen: () => open,
+      open: () => {
+        if (attrs['aria-disabled'] === true) return;
+        if (menu) void openMenu();
+        else open = true;
+      },
+      close: () => {
+        open = false;
+      },
+      toggle: () => {
+        if (open) open = false;
+        else if (attrs['aria-disabled'] !== true) {
+          if (menu) void openMenu();
+          else open = true;
+        }
+      },
+    };
+    onHandle(api);
+    return () => onHandle(null);
   });
 
   function onKey(e: KeyboardEvent): void {

@@ -14,7 +14,7 @@
   import type { EditorState } from './editor-state.svelte';
   import { t } from '../i18n';
 
-  let { editor }: { editor: EditorState } = $props();
+  let { editor, onPickForm }: { editor: EditorState; onPickForm?: () => void } = $props();
 
   /**
    * The types, as the list offers them: the everyday one and whatever the
@@ -333,7 +333,7 @@
 
 <div class="box brush-box" role="group" aria-label={t('brush.box')} class:raster={showRasterPresets} class:raster-forms={showRasterPresets && rasterView === 'forms'}>
   {#if showRasterPresets}
-    <RasterBrushPicker {editor} activeView={rasterView} onViewChange={(v) => (rasterView = v)} />
+    <RasterBrushPicker {editor} activeView={rasterView} onViewChange={(v) => (rasterView = v)} {onPickForm} />
     {#if rasterView === 'settings'}
       <div class="raster-settings">
         <div class="setting-group">

@@ -35,7 +35,37 @@ export interface RasterBrushCategory {
 }
 
 export const RECENT_BRUSHES_STORAGE_KEY = 'toon-editor:recent-raster-brushes';
+export const SELECTED_BRUSH_CATEGORY_STORAGE_KEY = 'toon-editor:selected-raster-brush-category';
 const MAX_RECENT_BRUSHES = 8;
+const STATIC_CATEGORY_IDS: ReadonlySet<string> = new Set(['recent', 'all', 'basic', 'classic', 'custom', 'plugin']);
+
+export function isRasterBrushCategoryId(value: unknown): value is RasterBrushCategoryId {
+  if (typeof value !== 'string') return false;
+  if (STATIC_CATEGORY_IDS.has(value)) return true;
+  return value.startsWith('pack:') && value.slice(5).trim().length > 0;
+}
+
+export function loadSelectedBrushCategory(storage: StorageReader | null = defaultStorage()): RasterBrushCategoryId {
+  if (!storage) return 'all';
+  try {
+    const raw = storage.getItem(SELECTED_BRUSH_CATEGORY_STORAGE_KEY);
+    return isRasterBrushCategoryId(raw) ? raw : 'all';
+  } catch {
+    return 'all';
+  }
+}
+
+export function saveSelectedBrushCategory(
+  category: RasterBrushCategoryId,
+  storage: StorageWriter | null = defaultStorage(),
+): void {
+  if (!storage || !isRasterBrushCategoryId(category)) return;
+  try {
+    storage.setItem(SELECTED_BRUSH_CATEGORY_STORAGE_KEY, category);
+  } catch {
+    // ignore blocked/full storage
+  }
+}
 
 const EXCLUDED_GEOMETRY_TOOLS = new Set(['feather', 'pixel']);
 const HIDDEN_DUPLICATE_DAB_IDS = new Set(['dab-soft-eraser']);

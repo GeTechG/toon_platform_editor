@@ -14,6 +14,8 @@ import { CANVAS_LOGICAL_WIDTH, MAX_BRUSH_SIZE_LOGICAL } from '../format/constant
 import { NORMAL_BRUSH_TYPE, type BrushType } from '../plugins/brush-types';
 import { DEFAULT_RASTER_BRUSH_ID } from '../raster-brushes/builtins';
 import { OFFICIAL_BRUSH_PACK_CATALOG } from '../raster-brushes/catalog';
+import { MAX_RASTER_BRUSH_SIZE_LOGICAL } from '../raster-brushes/schema';
+import { MAX_STABILIZER_PERCENT } from '../tools/stabilizer';
 import { plugins } from '../plugins';
 import { FORMER_TOONOP_PANELS } from '../plugins/builtins';
 import { OFFICIAL_CATALOG } from '../plugins/catalog';
@@ -132,6 +134,19 @@ export interface BrushRecord {
   buildup?: boolean;
 }
 
+export type DefaultLayerKind = 'vector' | 'raster';
+
+export interface DabOverride {
+  size?: number;
+  opacity?: number;
+  flow?: number;
+  hardness?: number;
+  spacing?: number;
+  stabilizerStrength?: number;
+}
+
+export type DabOverrides = Record<string, DabOverride>;
+
 export interface DrawingUiConfig {
   /** The brush the preset named: the tool whose rules an unopinionated one follows. */
   defaultBrush: string;
@@ -145,6 +160,14 @@ export interface DrawingUiConfig {
   brushType: BrushType;
   /** Active raster brush ID from `RasterBrushRegistry` on raster layers (absent = default). */
   rasterBrushId?: string;
+  /** Quick slider overrides per dab preset ID (paint/erase tools). */
+  paintDabOverrides?: DabOverrides;
+  /** Quick slider overrides per dab preset ID (blur/smudge tool). */
+  smudgeDabOverrides?: DabOverrides;
+  /** Stabilizer percent (1..MAX_STABILIZER_PERCENT) per geometry raster brush ID. */
+  geometryStabilizers?: Record<string, number>;
+  /** Last explicitly chosen layer kind for new layers / blank documents (absent = vector). */
+  defaultLayerKind?: 'raster';
   /** Where the pipette reads its color from: the visible composite or the active layer. */
   pickSource: PickSource;
   /** Studio bottom-panel height in CSS px, set by dragging its divider; null until it is — the bar then stands by its layers. */
@@ -880,6 +903,51 @@ function brushRecords(stored: Record<string, unknown>): Record<BrushToolId, Brus
   return Object.keys(stored).length > 0 ? normalizeBrushes(stored, {}, byTool(FALLBACK_BRUSH)) : {};
 }
 
+const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function clampPercentFraction(value: unknown, minPct: number, maxPct: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const pct = Math.min(maxPct, Math.max(minPct, Math.round(value * 100)));
+  return pct / 100;
+}
+
+export function normalizeDabOverrides(value: unknown): DabOverrides | undefined {
+  const stored = record(value);
+  const out: DabOverrides = {};
+  for (const [id, rawOverride] of Object.entries(stored)) {
+    if (UNSAFE_RECORD_KEYS.has(id) || id.trim().length === 0) continue;
+    const raw = record(rawOverride);
+    const next: DabOverride = {};
+    if (typeof raw.size === 'number' && Number.isFinite(raw.size)) {
+      next.size = Math.min(MAX_RASTER_BRUSH_SIZE_LOGICAL, Math.max(1, Math.round(raw.size)));
+    }
+    const opacity = clampPercentFraction(raw.opacity, 1, 100);
+    if (opacity !== undefined) next.opacity = opacity;
+    const flow = clampPercentFraction(raw.flow, 1, 100);
+    if (flow !== undefined) next.flow = flow;
+    const hardness = clampPercentFraction(raw.hardness, 0, 100);
+    if (hardness !== undefined) next.hardness = hardness;
+    const spacing = clampPercentFraction(raw.spacing, 2, 500);
+    if (spacing !== undefined) next.spacing = spacing;
+    const stabilizerStrength = clampPercentFraction(raw.stabilizerStrength, 0, MAX_STABILIZER_PERCENT);
+    if (stabilizerStrength !== undefined) next.stabilizerStrength = stabilizerStrength;
+    if (Object.keys(next).length > 0) out[id] = next;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function normalizeGeometryStabilizers(value: unknown): Record<string, number> | undefined {
+  const stored = record(value);
+  const out: Record<string, number> = {};
+  for (const [id, rawPct] of Object.entries(stored)) {
+    if (UNSAFE_RECORD_KEYS.has(id) || id.trim().length === 0) continue;
+    if (typeof rawPct !== 'number' || !Number.isFinite(rawPct)) continue;
+    const pct = Math.min(MAX_STABILIZER_PERCENT, Math.max(0, Math.round(rawPct)));
+    if (pct > 0) out[id] = pct;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeDrawingConfig(value: unknown, defaultBrush: string, brushType: BrushType): DrawingUiConfig {
   const drawing = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
   const buckets: CanvasBucket[] = Object.entries(record(drawing.byCanvas))
@@ -894,11 +962,19 @@ function normalizeDrawingConfig(value: unknown, defaultBrush: string, brushType:
   const rasterBrushId = typeof drawing.rasterBrushId === 'string' && drawing.rasterBrushId.trim().length > 0
     ? drawing.rasterBrushId
     : undefined;
+  const paintDabOverrides = normalizeDabOverrides(drawing.paintDabOverrides);
+  const smudgeDabOverrides = normalizeDabOverrides(drawing.smudgeDabOverrides);
+  const geometryStabilizers = normalizeGeometryStabilizers(drawing.geometryStabilizers);
+  const defaultLayerKind = drawing.defaultLayerKind === 'raster' ? 'raster' : undefined;
   return {
     defaultBrush,
     byTool: brushRecords(drawing.byTool !== undefined ? record(drawing.byTool) : fromCanvasBuckets(buckets)),
     brushType: typeof drawing.brushType === 'string' ? drawing.brushType : brushType,
     ...(rasterBrushId && rasterBrushId !== DEFAULT_RASTER_BRUSH_ID ? { rasterBrushId } : {}),
+    ...(paintDabOverrides ? { paintDabOverrides } : {}),
+    ...(smudgeDabOverrides ? { smudgeDabOverrides } : {}),
+    ...(geometryStabilizers ? { geometryStabilizers } : {}),
+    ...(defaultLayerKind ? { defaultLayerKind } : {}),
     pickSource: drawing.pickSource === 'layer' ? 'layer' : DEFAULT_DRAWING_UI_CONFIG.pickSource,
     panelHeight: storedPanelHeight(drawing.panelHeight),
     sides: parseSides(drawing.sides),

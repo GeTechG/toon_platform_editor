@@ -357,6 +357,9 @@ import {
   SIDE_WIDTH_MAX,
   SIDE_WIDTH_MIN,
   type BrushToolId,
+  type DabOverride,
+  type DabOverrides,
+  type DefaultLayerKind,
   type EditorSettings,
   type SideId,
   type BrushRecord,
@@ -372,15 +375,11 @@ import { whenYes, type Answer } from './ask';
  * traits instead of reading them off its name.
  */
 export type Tool = string;
-type DabOverride = {
-  size?: number;
-  opacity?: number;
-  flow?: number;
-  hardness?: number;
-  spacing?: number;
-  stabilizerStrength?: number;
-};
-type DabOverrides = Record<string, DabOverride>;
+
+function cloneDabOverrides(source: DabOverrides | undefined): DabOverrides {
+  if (!source) return {};
+  return Object.fromEntries(Object.entries(source).map(([id, ov]) => [id, { ...ov }]));
+}
 
 /**
  * Steps kept inside one transform session. A drag writes one per pointermove,
@@ -482,6 +481,8 @@ export class EditorState {
   brushType = $state<BrushType>('normal');
   /** Active raster brush ID from `RasterBrushRegistry` on raster layers. */
   rasterBrushId = $state<string>(DEFAULT_RASTER_BRUSH_ID);
+  /** Last explicitly chosen layer kind for new layers and new blank documents. */
+  defaultLayerKind = $state<DefaultLayerKind>('vector');
   /** Reactive bump whenever `RasterBrushRegistry` entries change. */
   rasterBrushesVersion = $state(0);
   /** Reactive bump whenever decoded bitmap/pipe tips change. */
@@ -999,23 +1000,10 @@ export class EditorState {
       this.defaultBrush = saved.drawing.defaultBrush;
       this.byTool = copyBrushes(saved.drawing.byTool);
       this.brushType = saved.drawing.brushType;
-      if (saved.drawing.rasterBrushId) {
-        this.syncPluginsToRasterBrushes();
-        const restored = resolveRestoredRasterBrushId(
-          saved.drawing.rasterBrushId,
-          rasterBrushes,
-          typeof indexedDB === 'undefined',
-          DEFAULT_RASTER_BRUSH_ID,
-        );
-        this.rasterBrushId = restored.brushId;
-        this.pendingHydratedBrushId = restored.pendingHydrationId;
-        this.pendingHydratedFallbackTool = restored.pendingHydrationId !== null && this.activeLayerIsRaster && !isNonBrushRasterTool(this.tool)
-          ? this.tool
-          : null;
-        this.pendingHydratedPreferredTool = null;
-      } else {
-        this.rasterBrushId = DEFAULT_RASTER_BRUSH_ID;
-      }
+      this.defaultLayerKind = saved.drawing.defaultLayerKind === 'raster' ? 'raster' : 'vector';
+      this.paintDabOverrides = cloneDabOverrides(saved.drawing.paintDabOverrides);
+      this.smudgeDabOverrides = cloneDabOverrides(saved.drawing.smudgeDabOverrides);
+      this.geometryStabilizers = { ...(saved.drawing.geometryStabilizers ?? {}) };
       this.pickSource = saved.drawing.pickSource;
       this.panelHeight = saved.drawing.panelHeight;
       this.sides = saved.drawing.sides;
@@ -1035,11 +1023,57 @@ export class EditorState {
       sessionErrors.watch(window, console);
     }
     this.paletteExpanded = this.ux.quickPalette === null;
-    this.doc = createDocument({ frameRate: this.ux.defaultFps });
+    this.doc = createDocument({
+      frameRate: this.ux.defaultFps,
+      layerKind: this.defaultLayerKind === 'raster' ? 'raster' : undefined,
+    });
     // The reference names every layer it creates, the first one included.
     // Without a name here the row falls back to its position, and the moment
     // a second layer slid in under it both rows would read «Слой 2».
     this.#write((doc) => renameLayer(doc, 0, t('layer.default_name', { n: 1 })));
+    if (saved?.drawing.rasterBrushId) {
+      this.syncPluginsToRasterBrushes();
+      const restored = planRestoredRasterBrush(
+        undefined,
+        saved.drawing.rasterBrushId,
+        this.activeLayerIsRaster,
+        rasterBrushes,
+        typeof indexedDB === 'undefined',
+        isRasterTool,
+        DEFAULT_RASTER_BRUSH_ID,
+      );
+      this.syncingRasterBrush = true;
+      try {
+        if (restored.brushType) {
+          this.brushType = restored.brushType;
+        }
+        if (restored.activateTool && this.tool !== restored.activateTool) {
+          this.hold(restored.activateTool);
+        }
+        this.rasterBrushId = restored.brushId;
+        this.pendingHydratedBrushId = restored.pendingHydrationId;
+        this.pendingHydratedFallbackTool = restored.pendingHydrationId !== null && this.activeLayerIsRaster && !isNonBrushRasterTool(this.tool)
+          ? this.tool
+          : null;
+        this.pendingHydratedPreferredTool = null;
+        if (this.activeLayerIsRaster && restored.pendingHydrationId === null) {
+          const entry = rasterBrushes.get(restored.brushId);
+          if (entry) {
+            rememberRasterBrushSelection(
+              entry,
+              this.rasterBrushMemory,
+              this.tool === 'pencil' || this.tool === 'eraser' || this.tool === 'blur' ? this.tool : undefined,
+            );
+          }
+        }
+      } finally {
+        this.syncingRasterBrush = false;
+      }
+    } else {
+      this.rasterBrushId = this.activeLayerIsRaster
+        ? syncRasterBrushForBrushType(this.brushType, DEFAULT_RASTER_BRUSH_ID, rasterBrushes)
+        : DEFAULT_RASTER_BRUSH_ID;
+    }
     if (typeof indexedDB !== 'undefined') {
       void this.refreshRasterBrushPresets();
     }
@@ -1432,6 +1466,25 @@ export class EditorState {
     return result;
   }
 
+  private pruneDabOverrides(ids: readonly string[]): boolean {
+    if (ids.length === 0) return false;
+    const removed = new Set(ids);
+    let changed = false;
+    if (ids.some((id) => Object.hasOwn(this.paintDabOverrides, id))) {
+      this.paintDabOverrides = Object.fromEntries(
+        Object.entries(this.paintDabOverrides).filter(([id]) => !removed.has(id)),
+      );
+      changed = true;
+    }
+    if (ids.some((id) => Object.hasOwn(this.smudgeDabOverrides, id))) {
+      this.smudgeDabOverrides = Object.fromEntries(
+        Object.entries(this.smudgeDabOverrides).filter(([id]) => !removed.has(id)),
+      );
+      changed = true;
+    }
+    return changed;
+  }
+
   /** Removes a catalog brush pack while keeping `source: 'user'` copies intact and safely falling back active selection. */
   async removeCatalogBrushPack(
     packId: string,
@@ -1441,8 +1494,11 @@ export class EditorState {
       registry: rasterBrushes,
       pinnedAssetHashes: () => this.pinnedBrushAssetHashes(),
     });
+    const pruned = this.pruneDabOverrides(res.removedPresetIds);
     if (res.removedPresetIds.includes(this.rasterBrushId) || !rasterBrushes.get(this.rasterBrushId)) {
       this.fallbackRemovedRasterBrush(this.rasterBrushId);
+    } else if (pruned) {
+      this.persistUiConfig();
     }
     if (res.removedPresetIds.includes(this.rasterBrushMemory.lastPaintId)) {
       this.rasterBrushMemory.lastPaintId = DEFAULT_RASTER_BRUSH_ID;
@@ -1479,13 +1535,16 @@ export class EditorState {
   }
 
   private fallbackRemovedRasterBrush(id: string): void {
+    let persisted = false;
     if (Object.hasOwn(this.paintDabOverrides, id)) {
       const { [id]: _removed, ...rest } = this.paintDabOverrides;
       this.paintDabOverrides = rest;
+      persisted = true;
     }
     if (Object.hasOwn(this.smudgeDabOverrides, id)) {
       const { [id]: _removed, ...rest } = this.smudgeDabOverrides;
       this.smudgeDabOverrides = rest;
+      persisted = true;
     }
     if (this.rasterBrushId === id || !rasterBrushes.get(this.rasterBrushId)) {
       const fallbackId = this.tool === 'blur'
@@ -1499,6 +1558,10 @@ export class EditorState {
           this.brushType = mapped.brushType;
         }
       }
+      this.persistUiConfig();
+      persisted = false;
+    }
+    if (persisted) {
       this.persistUiConfig();
     }
     if (this.rasterBrushMemory.lastPaintId === id) {
@@ -1671,7 +1734,9 @@ export class EditorState {
     };
     return {
       ...base,
-      size: ov.size !== undefined ? { ...base.size, default: ov.size } : base.size,
+      size: ov.size !== undefined
+        ? { ...base.size, default: Math.min(base.size.max, Math.max(base.size.min, Math.round(ov.size))) }
+        : base.size,
       tip,
       stroke,
       paint,
@@ -1728,15 +1793,21 @@ export class EditorState {
     if (!entry || !this.dabOverrides[entry.id]) return;
     const { [entry.id]: _, ...rest } = this.dabOverrides;
     this.dabOverrides = rest;
+    this.persistUiConfig();
   }
 
   private editDabOverride(patch: DabOverride): void {
     const entry = this.activeDabEntry;
     if (!entry) return;
+    const current = this.dabOverrides[entry.id];
+    if (current && Object.entries(patch).every(([key, value]) => current[key as keyof DabOverride] === value)) {
+      return;
+    }
     this.dabOverrides = {
       ...this.dabOverrides,
-      [entry.id]: { ...this.dabOverrides[entry.id], ...patch },
+      [entry.id]: { ...current, ...patch },
     };
+    this.persistUiConfig();
   }
 
   setDabSize(value: number): void {
@@ -1774,7 +1845,17 @@ export class EditorState {
       return;
     }
     const entry = this.activeRasterBrush;
-    if (entry?.hostOp === 'geometry') this.geometryStabilizers[entry.id] = value;
+    if (entry?.hostOp === 'geometry') {
+      const current = this.geometryStabilizers[entry.id] ?? 0;
+      if (current === value) return;
+      if (value === 0) {
+        const { [entry.id]: _, ...rest } = this.geometryStabilizers;
+        this.geometryStabilizers = rest;
+      } else {
+        this.geometryStabilizers = { ...this.geometryStabilizers, [entry.id]: value };
+      }
+      this.persistUiConfig();
+    }
   }
 
   setBrushSmooth(value: number): void {
@@ -2483,17 +2564,19 @@ export class EditorState {
    * Ctrl asks for the other side. The name follows the session counter, so
    * two layers never share one however the stack is reordered.
    */
-  addLayerAtActive(ctrlKey = false, kind?: Layer['kind']): void {
+  addLayerAtActive(ctrlKey = false, kind?: DefaultLayerKind): void {
     if (this.deferForRasterTransform(() => this.addLayerAtActive(ctrlKey, kind))) return;
     if (this.deferForTileSurface(() => this.addLayerAtActive(ctrlKey, kind))) return;
     if (this.playing || this.doc.layers.length >= MAX_LAYERS || !this.leaveTransform()) {
       return;
     }
+    const chosenKind: DefaultLayerKind = kind ?? this.defaultLayerKind;
+    const effectiveKind: Layer['kind'] = chosenKind === 'raster' ? 'raster' : undefined;
     const wasRaster = this.activeLayerIsRaster;
     const at = newLayerIndex(this.activeLayer, this.ux.newLayerPosition, ctrlKey);
     // One undo step, as a new frame is (critique, 2026-10-18): Z takes it back.
     const before = this.takeStructure();
-    this.activeLayer = this.#write((doc) => addLayer(doc, at, true, kind));
+    this.activeLayer = this.#write((doc) => addLayer(doc, at, true, effectiveKind));
     this.layerColors.splice(at, 0, this.layerCounter % LAYER_TAGS);
     this.layerLocks.splice(at, 0, false);
     this.layerCounter++;
@@ -2503,6 +2586,10 @@ export class EditorState {
     this.collapseSelection();
     this.pushStructure(before);
     this.syncToolForLayerKind(wasRaster);
+    if (kind !== undefined && this.defaultLayerKind !== kind) {
+      this.defaultLayerKind = kind;
+      this.persistUiConfig();
+    }
   }
 
   /** What the panel calls a layer: its stored name, or its position. */
@@ -3000,7 +3087,10 @@ export class EditorState {
 
   /** A clean sheet in place of the drawing, as the studio opens on: not an edit. */
   newSheet(): void {
-    const doc = createDocument({ frameRate: this.ux.defaultFps });
+    const doc = createDocument({
+      frameRate: this.ux.defaultFps,
+      layerKind: this.defaultLayerKind === 'raster' ? 'raster' : undefined,
+    });
     renameLayer(doc, 0, t('layer.default_name', { n: 1 }));
     this.openDraft(doc);
     this.original = '';
@@ -6290,6 +6380,9 @@ export class EditorState {
     const key = this.layoutKey();
     const own = key !== this.layoutSeen;
     this.layoutSeen = key;
+    const paintDabOverrides = cloneDabOverrides($state.snapshot(this.paintDabOverrides));
+    const smudgeDabOverrides = cloneDabOverrides($state.snapshot(this.smudgeDabOverrides));
+    const geometryStabilizers = { ...$state.snapshot(this.geometryStabilizers) };
     saveUiConfig({
       preset: this.preset,
       panels: $state.snapshot(this.panels),
@@ -6299,6 +6392,10 @@ export class EditorState {
         byTool: copyBrushes(this.byTool),
         brushType: this.brushType,
         rasterBrushId: this.rasterBrushId,
+        ...(Object.keys(paintDabOverrides).length > 0 ? { paintDabOverrides } : {}),
+        ...(Object.keys(smudgeDabOverrides).length > 0 ? { smudgeDabOverrides } : {}),
+        ...(Object.keys(geometryStabilizers).length > 0 ? { geometryStabilizers } : {}),
+        ...(this.defaultLayerKind === 'raster' ? { defaultLayerKind: 'raster' as const } : {}),
         pickSource: this.pickSource,
         panelHeight: this.panelHeight,
         sides: $state.snapshot(this.sides),

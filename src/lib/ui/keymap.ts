@@ -302,6 +302,7 @@ export function studioCommands(tools: readonly ToolKeys[]): Command[] {
     })),
     held('brush-bigger', '+'),
     held('brush-smaller', '-'),
+    once('tool-box', 'F6'),
     once('pipette-fill', 'Shift+p'),
     once('swap', 'x'),
     held('undo', 'z', 'Ctrl+z'),

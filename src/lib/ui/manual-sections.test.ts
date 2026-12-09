@@ -40,6 +40,7 @@ describe('sections go by task, not by input device', () => {
 
   it('a plugin tool is listed with the drawing tools, and can be given a key', () => {
     expect(section('draw')!.rows.find((row) => row.id === 'tool:my-plugin')).toMatchObject({ kind: 'command', command: 'tool:my-plugin', label: 'Штамп' });
+    expect(section('draw')!.rows.find((row) => row.id === 'tool-box')).toMatchObject({ kind: 'command', command: 'tool-box' });
   });
 });
 

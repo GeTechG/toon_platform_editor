@@ -155,6 +155,7 @@ describe('nothing that lies in the studio casts a soft shadow', () => {
     'PopKey.svelte .pop-plate',
     'DraftsHub.svelte .hub > .size-menu',
     'Editor.svelte .more-window',
+    'Editor.svelte .quick-tool-plate',
     'Editor.svelte .updating',
     'BrushPanel.svelte .types',
     'BrushPanel.svelte .note',

@@ -10,7 +10,7 @@
   import MagnetPanel from './MagnetPanel.svelte';
   import ShapesPanel from './ShapesPanel.svelte';
 
-  let { editor, tool }: { editor: EditorState; tool: string } = $props();
+  let { editor, tool, onPickForm }: { editor: EditorState; tool: string; onPickForm?: () => void } = $props();
 </script>
 
 {#if tool === 'bucket'}
@@ -20,5 +20,5 @@
 {:else if tool === 'shapes'}
   <ShapesPanel {editor} />
 {:else}
-  <BrushPanel {editor} />
+  <BrushPanel {editor} {onPickForm} />
 {/if}

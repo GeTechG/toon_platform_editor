@@ -12,9 +12,11 @@
     filterRasterBrushForms,
     getRasterBrushLabel,
     loadRecentBrushIds,
+    loadSelectedBrushCategory,
     pushRecentBrushId,
     removeRecentBrushId,
     resolveActiveFormId,
+    saveSelectedBrushCategory,
     type RasterBrushCategoryId,
     type RasterBrushForm,
   } from './raster-brush-library';
@@ -31,10 +33,12 @@
     editor,
     activeView = 'forms',
     onViewChange,
+    onPickForm,
   }: {
     editor: EditorState;
     activeView?: 'forms' | 'settings';
     onViewChange?: (view: 'forms' | 'settings') => void;
+    onPickForm?: () => void;
   } = $props();
 
   const listId = $props.id();
@@ -47,7 +51,7 @@
   let importDialogOpen = $state(false);
   let importDialogTab = $state<BrushManagerTab>('import');
 
-  let selectedCategory = $state<RasterBrushCategoryId>('all');
+  let selectedCategory = $state<RasterBrushCategoryId>(loadSelectedBrushCategory());
   let query = $state('');
   let recentIds = $state<string[]>(loadRecentBrushIds());
   let packNames = $state<Map<string, string>>(new Map());
@@ -85,6 +89,13 @@
     return () => {
       cancelled = true;
     };
+  });
+
+  $effect(() => {
+    if (activeView !== 'forms' || !catRail) return;
+    void effectiveCategory;
+    void categories.length;
+    catRail.querySelector<HTMLElement>('.cat.active')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   });
 
   function openBrushManager(tab: BrushManagerTab): void {
@@ -160,6 +171,7 @@
   function selectForm(form: RasterBrushForm): void {
     editor.setRasterBrush(form.id);
     recentIds = pushRecentBrushId(form.id, recentIds);
+    onPickForm?.();
   }
 
   function dabPreviewSrc(preset: RasterBrushPresetBodyV1, inverse: boolean): string | null {
@@ -428,6 +440,7 @@
               onclick={() => {
                 query = '';
                 selectedCategory = cat.id;
+                saveSelectedBrushCategory(cat.id);
               }}
             >
               <Icon name={cat.icon} size={16} />

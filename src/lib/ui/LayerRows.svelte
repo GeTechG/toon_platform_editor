@@ -588,9 +588,11 @@
       class="add-layer"
       aria-disabled={addDisabled || undefined}
       onclick={(e) => editor.addLayerAtActive(e.ctrlKey || e.metaKey)}
-      title={canAdd ? editor.keyHint(t('layer.add_title'), 'add-layer') : t('layer.full', { max: MAX_LAYERS })}
+      title={editor.defaultLayerKind === 'raster'
+        ? (canAdd ? editor.keyHint(t('layer.add_raster_title'), 'add-layer') : t('layer.full', { max: MAX_LAYERS }))
+        : (canAdd ? editor.keyHint(t('layer.add_title'), 'add-layer') : t('layer.full', { max: MAX_LAYERS }))}
     >
-      <Icon name="plus" size={16} /> <span class="add-word">{t('layer.add')}</span>
+      <Icon name="plus" size={16} /> <span class="add-word">{t('layer.add')}</span>{#if editor.defaultLayerKind === 'raster'}<Icon name="pixel" size={14} />{/if}
     </button>
     <PopKey
       label={t('layer.add_kind')}
@@ -601,17 +603,19 @@
     >
       {#snippet face()}<Icon name="chevron-down" size={16} />{/snippet}
       {#snippet children(close)}
-        {#each [{ kind: undefined, label: t('layer.vector') }, { kind: 'raster' as const, label: t('layer.raster') }] as option (option.label)}
+        {#each [{ kind: 'vector' as const, label: t('layer.vector') }, { kind: 'raster' as const, label: t('layer.raster') }] as option (option.label)}
           <button
             class="layer-kind"
+            class:active={editor.defaultLayerKind === option.kind}
             role="menuitem"
+            aria-current={editor.defaultLayerKind === option.kind ? 'true' : undefined}
             tabindex="-1"
             onclick={(e) => {
               close();
               editor.addLayerAtActive(e.ctrlKey || e.metaKey, option.kind);
             }}
           >
-            <Icon name={option.kind ? 'pixel' : 'plus'} size={16} />
+            <Icon name={option.kind === 'raster' ? 'pixel' : 'plus'} size={16} />
             {option.label}
           </button>
         {/each}
@@ -1131,8 +1135,12 @@
     cursor: pointer;
   }
   .layer-kind:focus-visible,
+  .layer-kind.active,
   .add-layer-group :global(.pop-key > .key.icon[aria-expanded='true']) {
     background: var(--well);
+  }
+  .layer-kind.active {
+    font-weight: 600;
   }
   @media (hover: hover) {
     .layer-kind:hover,

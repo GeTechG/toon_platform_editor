@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { SQUARE_STAMP } from '../format/types';
 import { MAX_FRAMES } from '../format/constants';
 import { validateDocument } from '../format/validate';
+import { loadStudioDocument } from '../format/studio-document';
 import {
   addFrame,
   addLayer,
@@ -54,6 +55,16 @@ describe('createDocument', () => {
     expect(() => createDocument({ width: 0 })).toThrow(RangeError);
     expect(() => createDocument({ height: 10.5 })).toThrow(RangeError);
     expect(() => createDocument({ frameRate: 0 })).toThrow(RangeError);
+  });
+
+  it('supports creating a document with a raster initial layer', () => {
+    const rasterDoc = createDocument({ layerKind: 'raster' });
+    expect(rasterDoc.layers).toEqual([{ hidden: false, kind: 'raster', frames: [{ strokes: [] }] }]);
+    expect(loadStudioDocument(rasterDoc)).toEqual(rasterDoc);
+
+    const vectorDoc = createDocument();
+    expect('kind' in vectorDoc.layers[0]).toBe(false);
+    expect(validateDocument(vectorDoc).ok).toBe(true);
   });
 });
 

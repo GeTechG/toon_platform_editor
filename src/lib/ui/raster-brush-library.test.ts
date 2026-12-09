@@ -13,10 +13,13 @@ import {
   buildRasterBrushCategories,
   buildRasterBrushForms,
   filterRasterBrushForms,
+  isRasterBrushCategoryId,
   loadRecentBrushIds,
+  loadSelectedBrushCategory,
   pushRecentBrushId,
   removeRecentBrushId,
   resolveActiveFormId,
+  saveSelectedBrushCategory,
 } from './raster-brush-library';
 
 function makeCustomDab(id: string, name: string): RasterBrushPresetBodyV1 {
@@ -300,5 +303,37 @@ describe('raster-brush-library model', () => {
 
     // Removing a non-existent id preserves array contents cleanly
     expect(removeRecentBrushId('missing-id', next, storage)).toEqual(['dab-soft-round', 'dab-pencil']);
+  });
+
+  it('persists selected brush category including pack categories and rejects malformed storage', async () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => { bag.set(k, v); },
+    };
+
+    expect(loadSelectedBrushCategory(storage)).toBe('all');
+
+    for (const id of ['recent', 'all', 'basic', 'classic', 'custom', 'plugin', 'pack:wet-media'] as const) {
+      expect(isRasterBrushCategoryId(id)).toBe(true);
+      saveSelectedBrushCategory(id, storage);
+      expect(loadSelectedBrushCategory(storage)).toBe(id);
+    }
+
+    for (const bad of ['', 'pack:', 'unknown', null]) {
+      expect(isRasterBrushCategoryId(bad)).toBe(false);
+    }
+
+    bag.set('toon-editor:selected-raster-brush-category', 'pack:');
+    expect(loadSelectedBrushCategory(storage)).toBe('all');
+    bag.set('toon-editor:selected-raster-brush-category', 'bogus');
+    expect(loadSelectedBrushCategory(storage)).toBe('all');
+
+    expect(loadSelectedBrushCategory({ getItem: () => { throw new Error('blocked'); } })).toBe('all');
+    expect(() => saveSelectedBrushCategory('pack:wet-media', { setItem: () => { throw new Error('quota'); } })).not.toThrow();
+
+    const pickerSrc = await Bun.file(new URL('./RasterBrushPicker.svelte', import.meta.url)).text();
+    expect(pickerSrc).toContain('loadSelectedBrushCategory()');
+    expect(pickerSrc).toContain('saveSelectedBrushCategory(cat.id)');
   });
 });

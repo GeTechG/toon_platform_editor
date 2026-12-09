@@ -39,3 +39,40 @@ export function plateAt(
   const x = Math.max(EDGE, Math.min(key.right - plate.w, view.w - plate.w - EDGE));
   return below >= above ? { x, top: key.bottom + GAP, max: below } : { x, bottom: view.h - key.top + GAP, max: above };
 }
+
+export interface PlateBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * Beside the cursor (or centred in the viewport/bounds when no pointer position is known),
+ * flipping left near the right edge and clamping to stay inside the visible editor area.
+ */
+export function plateAtPoint(
+  point: { x: number; y: number } | null,
+  plate: { w: number; h: number },
+  view: { w: number; h: number },
+  bounds?: PlateBounds,
+): PlatePlace {
+  const left = bounds ? Math.max(0, bounds.left) : 0;
+  const topBound = bounds ? Math.max(0, bounds.top) : 0;
+  const right = bounds ? Math.min(view.w, bounds.right) : view.w;
+  const bottom = bounds ? Math.min(view.h, bounds.bottom) : view.h;
+  const minX = left + EDGE;
+  const maxX = Math.max(minX, right - EDGE - plate.w);
+  const minTop = topBound + EDGE;
+  const maxTop = Math.max(minTop, bottom - EDGE - plate.h);
+
+  if (!point) {
+    const x = Math.max(minX, Math.min(maxX, Math.round((left + right - plate.w) / 2)));
+    const top = Math.max(minTop, Math.min(maxTop, Math.round((topBound + bottom - plate.h) / 2)));
+    return { x, top, max: Math.max(120, bottom - top - EDGE) };
+  }
+  const after = point.x + GAP;
+  const x = after <= maxX ? Math.max(minX, after) : Math.max(minX, Math.min(maxX, point.x - GAP - plate.w));
+  const top = Math.max(minTop, Math.min(point.y, maxTop));
+  return { x, top, max: Math.max(120, bottom - top - EDGE) };
+}
