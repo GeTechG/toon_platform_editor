@@ -182,6 +182,12 @@
     (captureStageEl ?? canvasEl).setPointerCapture(pointerId);
   }
 
+  function releaseHeldPointer(pointerId: number): void {
+    if (heldPointers.delete(pointerId)) {
+      editor.gestureHeld = heldPointers.size > 0;
+    }
+  }
+
   let transformDockPointer: number | null = null;
   function onCanvasPress(e: PointerEvent): void {
     const hadTransform = editor.transform !== null;
@@ -3776,6 +3782,8 @@
   }
 
   function onPointerUp(e: PointerEvent): void {
+    // A raster selection can finish in a microtask before lostpointercapture.
+    releaseHeldPointer(e.pointerId);
     releaseTransformDock(e.pointerId);
     penLift = null;
     if (stopOnLift === e.pointerId) {
@@ -4134,10 +4142,7 @@
     stopOnLift = null;
     penLift = null;
     queueMicrotask(settleCovers);
-    // Also the lost capture every gesture ends with: the keys come back once
-    // no other pointer still holds one.
-    heldPointers.delete(e.pointerId);
-    editor.gestureHeld = heldPointers.size > 0;
+    releaseHeldPointer(e.pointerId);
     // A cancelled finger takes nothing.
     if (hold?.pointerId === e.pointerId) {
       cancelHold();

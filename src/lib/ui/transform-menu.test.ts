@@ -168,7 +168,7 @@ describe('tenth audit — tools', () => {
     // Counted per pointer: a second pointer letting go (the palm the pen
     // pushed aside, one finger of two) must not free the keys under the first.
     expect(canvas).toContain('heldPointers.add(e.pointerId)');
-    expect(canvas).toContain('heldPointers.delete(e.pointerId)');
+    expect(canvas).toContain('heldPointers.delete(pointerId)');
     expect(canvas).toContain('editor.gestureHeld = heldPointers.size > 0');
     expect(canvas).not.toContain('editor.gestureHeld = false');
     const keys = editorUi.slice(editorUi.indexOf('function onKeydown('));
