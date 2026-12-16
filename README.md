@@ -1,5 +1,7 @@
 # toon-editor
 
+[Try the toonop studio in your browser](https://toonop.ru/editor). Draw frame by frame and export a GIF without installing anything or creating an account.
+
 Frame-by-frame hand-drawn animation editor (toon-platform, phase 1).
 Standalone package: Svelte 5 + Vite + TypeScript on Bun, Canvas 2D behind
 the `FrameRenderer` contract, a versioned JSON document format with
