@@ -2,6 +2,7 @@ import { readRasterAsset } from '../draft/raster-store';
 import { FIXED_POINT_SCALE } from '../format/constants';
 import type { RasterCel, ToonDocument } from '../format/types';
 import { resolveCell } from '../model/cells';
+import { resolveLayerRenderState } from '../model/keyframes';
 import { rasterMemoryBudgets } from '../raster-brushes/memory-tier';
 import type { Viewport } from './contract';
 import type { Canvas2DFrameRenderer, Canvas2DLike } from './canvas2d';
@@ -251,11 +252,14 @@ export function visibleRasterCells(
   frame: number,
   layers?: readonly number[],
   excludeLayer?: number,
+  applyKeyframes = true,
 ): RasterCel[] {
   const result: RasterCel[] = [];
   for (const [index, layer] of doc.layers.entries()) {
     if (index === excludeLayer) continue;
-    if (layer.kind !== 'raster' || layer.hidden || layer.opacity === 0 || (layers && !layers.includes(index))) continue;
+    if (layer.kind !== 'raster' || layer.hidden || (layers && !layers.includes(index))) continue;
+    const state = resolveLayerRenderState(layer, frame, doc.width, doc.height, applyKeyframes);
+    if (state.zeroScale || state.opacity <= 0) continue;
     const cel = resolveCell(layer, frame).raster;
     if (cel) result.push(cel);
   }

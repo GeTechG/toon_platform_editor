@@ -85,6 +85,23 @@ export const LANG_TOLERANCE_DOC = LANG_TOLERANCE_LOGICAL * FIXED_POINT_SCALE;
 export const MAX_DOCUMENT_WEIGHT = 5_000_000;
 export const STROKE_WEIGHT = 3;
 export const CELL_WEIGHT = 10;
+export const KEYFRAME_WEIGHT = 2;
+
+export const MAX_KEYFRAMES_PER_LAYER = 10_000;
+export const KEYFRAME_POS_MIN = -262144;
+export const KEYFRAME_POS_MAX = 262144;
+/** Scale stored in hundredths of a percent (10000 = 100.00%). */
+export const KEYFRAME_SCALE_DEFAULT = 10000;
+export const KEYFRAME_SCALE_MIN = -100000;
+export const KEYFRAME_SCALE_MAX = 100000;
+/** Rotation stored in hundredths of a degree (9000 = 90.00 deg). */
+export const KEYFRAME_ROT_MIN = -3600000;
+export const KEYFRAME_ROT_MAX = 3600000;
+export const KEYFRAME_EASE_SCALE = 1000;
+export const KEYFRAME_EASE_X_MIN = 0;
+export const KEYFRAME_EASE_X_MAX = 1000;
+export const KEYFRAME_EASE_Y_MIN = -2000;
+export const KEYFRAME_EASE_Y_MAX = 3000;
 
 /** Schema limits — keep in sync with toon-v1.schema.json (asserted in tests). */
 export const MAX_DOC_DIMENSION = 32767;

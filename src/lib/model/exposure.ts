@@ -14,6 +14,7 @@
 import { MAX_FRAMES } from '../format/constants';
 import type { Cell, Frame, ToonDocument } from '../format/types';
 import { cellHasInk, keyOf } from './cells';
+import { shiftKeyframesOnColumnPlace, truncateKeyframes } from './keyframes';
 
 /** Film length — every layer has as many cells. */
 function length(doc: ToonDocument): number {
@@ -205,6 +206,7 @@ export function setFilmLength(doc: ToonDocument, cells: number): void {
   for (const layer of doc.layers) {
     layer.frames.length = Math.min(layer.frames.length, cells);
     while (layer.frames.length < cells) layer.frames.push(null);
+    truncateKeyframes(layer, cells);
   }
 }
 
@@ -237,9 +239,12 @@ export function placeCells(
   const total = length(doc);
   const at = Math.max(0, Math.min(to, copy ? total : total - count));
   if (!copy && at === from) return from;
+  const wholeColumns = !copy && layers.length === doc.layers.length;
   for (const l of layers) {
-    const frames = doc.layers[l].frames;
+    const layer = doc.layers[l];
+    const frames = layer.frames;
     if (!copy) {
+      if (wholeColumns) shiftKeyframesOnColumnPlace(layer, from, count, at);
       if (frames.slice(from, from + count).every((cell) => cell === null)) continue;
       if (Math.abs(at - from) >= count) {
         const run = frames.slice(from, from + count);

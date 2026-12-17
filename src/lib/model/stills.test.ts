@@ -61,4 +61,25 @@ describe('the still a tick belongs to', () => {
     const doc = film('F....', 'ab.cd');
     expect([0, 1, 2, 3, 4].map((t) => stillStart(doc, t))).toEqual([0, 1, 1, 3, 4]);
   });
+
+  it('does not collapse held ticks when a visible layer animates across keyframes', () => {
+    const doc = film('A.....');
+    doc.layers[0].keyframes = [{ f: 0 }, { f: 5, x: 400 }];
+    const res = stills(doc);
+    expect(res.starts).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(res.holds).toBeUndefined();
+    expect([0, 1, 2, 3, 4, 5].map((t) => stillStart(doc, t))).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(nextStill(doc, 0)).toBe(1);
+    expect(res.film.layers[0].keyframes?.[2].x).toBeCloseTo(160, 5);
+  });
+
+  it('still collapses a static pause when a layer has a single keyframe or hold segment', () => {
+    const doc = film('A....');
+    doc.layers[0].keyframes = [{ f: 0, x: 160 }];
+    const res = stills(doc);
+    expect(res.starts).toEqual([0]);
+    expect(res.holds).toEqual([5]);
+    expect(stillStart(doc, 4)).toBe(0);
+    expect(nextStill(doc, 0)).toBe(0);
+  });
 });

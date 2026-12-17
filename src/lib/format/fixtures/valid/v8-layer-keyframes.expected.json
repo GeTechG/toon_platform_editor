@@ -1,0 +1,4 @@
+{
+  "canonical": "{\"frame_rate\":12,\"height\":2400,\"layers\":[{\"frames\":[{\"strokes\":[{\"points\":[100,100,200,200],\"tool_id\":0}]},null,null,null,null],\"hidden\":false,\"keyframes\":[{\"ease\":[420,0,580,1000],\"f\":0,\"o\":50,\"px\":40,\"py\":-40,\"r\":-4500,\"sx\":12500,\"sy\":12500,\"x\":-160,\"y\":80},{\"ease\":\"hold\",\"f\":2},{\"f\":4,\"r\":9000,\"x\":320}],\"name\":\"Hero\"}],\"schema_version\":8,\"tools\":[{\"color\":\"#000000\",\"geometry\":\"smooth\",\"kind\":\"pencil\",\"width\":32}],\"width\":4800}",
+  "sha256": "6956c03eeeb7dbdfdd19c666d181f5b3e857c95c5b315276b14a9b1c7daed181"
+}

@@ -5,7 +5,8 @@
   // it. One shape for every preset — a preset patches where the strip sits,
   // not what it is.
   import { tick, untrack } from 'svelte';
-  import type { Frame, Layer } from '../format/types';
+  import type { Frame, Layer, LayerKeyframe } from '../format/types';
+  import { EASE_PRESETS, easePresetName, previewMovedKeyframes } from '../model/keyframes';
   import type { EditorState } from './editor-state.svelte';
   import { cellSize, rowHeight, rowHeightCss } from './thumb-size';
   import { fitZoom, numberEvery, scrollToFrame, stripLevel, stripTabStop, stripTail, stripWindow, wheelOnStrip, zoomAnchor, zoomBy, zoomScroll, ZOOM_MAX, ZOOM_MIN } from './strip-window';
@@ -516,6 +517,9 @@
       if (e.type === 'pointerup') placeGrip(e.clientX);
       endGrip(e.type === 'pointerup');
     }
+    if (kfDrag && e.pointerId === kfDrag.pointerId) {
+      endKeyframeDrag(e.type === 'pointerup');
+    }
     endMark(e);
   }
 
@@ -529,11 +533,16 @@
     cancelCarry();
     closeMenu();
     endGrip();
+    endKeyframeDrag(false);
     endMark(undefined, true);
   }
 
   function onWindowMove(e: PointerEvent): void {
     if (onPinchMove(e) || panBeforeHold(e)) return;
+    if (kfDrag && e.pointerId === kfDrag.pointerId) {
+      onKeyframeMove(e);
+      return;
+    }
     if (grip && e.pointerId === grip.pointerId) {
       if (lostGrip(e, mainUp)) endGrip();
       else {
@@ -594,6 +603,9 @@
     scroll: { left: number; top: number } | null;
     /** Opened on a frame's number: what it offers acts on the column, in every layer. */
     column: boolean;
+    /** Target tick and layer clicked when opening the menu (used by keyframe actions even inside a selection). */
+    frame: number;
+    layer: number;
   } | null>(null);
   let menuEl = $state<HTMLDivElement | undefined>();
 
@@ -1018,11 +1030,12 @@
   }
 
   function onCarryKey(e: KeyboardEvent): void {
-    if (e.key !== 'Escape' || !(carry || grip || mark)) return;
+    if (e.key !== 'Escape' || !(carry || grip || mark || kfDrag)) return;
     e.preventDefault();
     e.stopPropagation();
     cancelCarry();
     endGrip();
+    endKeyframeDrag(false);
     endMark(undefined, true);
   }
 
@@ -1230,7 +1243,7 @@
     } else if (!isSelected(frame, layer) && !(finger && spanned && inSelectedClip(frame, layer))) {
       editor.selectCell(frame, layer);
     }
-    menu = { x: at.x, y: at.y, cell, scroll: null, column };
+    menu = { x: at.x, y: at.y, cell, scroll: null, column, frame, layer };
     void tick().then(() => {
       if (!menu || !menuEl) return;
       // The strip sits at the bottom: a menu that would run off the screen opens up/left instead.
@@ -1501,6 +1514,7 @@
     /** The document the frames are of: a new one is a reason to paint again. */
     doc: unknown;
     frames: readonly (Frame | null)[];
+    keyframes?: readonly LayerKeyframe[];
     first: number;
     count: number;
     pitch: number;
@@ -1510,6 +1524,68 @@
     resize?: ClipResize;
     lifted?: { start: number; end: number };
     tone: string;
+    animate: boolean;
+  }
+
+  let kfDrag = $state<{
+    pointerId: number;
+    layerIndex: number;
+    originTick: number;
+    currentTick: number;
+    startX: number;
+  } | null>(null);
+
+  function onKeyframeDown(e: PointerEvent, layerIndex: number, tick: number): void {
+    if (editor.mode !== 'animate' || e.button !== 0 || editor.playing) return;
+    e.stopPropagation();
+    e.preventDefault();
+    closeMenu();
+    editor.selectLayer(layerIndex);
+    editor.selectFrame(tick);
+    if (!editor.canEditLayerKeyframes(layerIndex, true)) return;
+    kfDrag = {
+      pointerId: e.pointerId,
+      layerIndex,
+      originTick: tick,
+      currentTick: tick,
+      startX: e.clientX,
+    };
+  }
+
+  function onKeyframeLaneDblClick(e: MouseEvent, layerIndex: number): void {
+    if (editor.mode !== 'animate' || editor.playing) return;
+    if ((e.target as Element)?.closest?.('.kf-diamond')) return;
+    const tick = tickOf(e);
+    editor.selectLayer(layerIndex);
+    editor.selectFrame(tick);
+    editor.toggleKeyframeAt(layerIndex, tick);
+  }
+
+  function onKeyframeMove(e: PointerEvent): void {
+    if (!kfDrag || e.pointerId !== kfDrag.pointerId) return;
+    e.stopPropagation();
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      endKeyframeDrag(true);
+      return;
+    }
+    const total = editor.doc.layers[kfDrag.layerIndex]?.frames.length ?? 1;
+    const target = Math.max(0, Math.min(total - 1, Math.round(kfDrag.originTick + (e.clientX - kfDrag.startX) / Math.max(1, pitch))));
+    if (target !== kfDrag.currentTick) {
+      kfDrag = { ...kfDrag, currentTick: target };
+    }
+  }
+
+  function endKeyframeDrag(commit: boolean): void {
+    const drag = kfDrag;
+    if (!drag) return;
+    kfDrag = null;
+    if (commit && drag.currentTick !== drag.originTick) {
+      if (editor.moveKeyframeAt(drag.layerIndex, drag.originTick, drag.currentTick, false)) {
+        editor.selectFrame(drag.currentTick);
+      }
+    } else if (!commit && drag.currentTick !== drag.originTick) {
+      editor.selectFrame(drag.originTick);
+    }
   }
 
   /**
@@ -1579,6 +1655,54 @@
           ctx.fillStyle = accent;
           ctx.fillRect((b.now - b.first) * b.pitch, 0, Math.max(1, b.pitch), 2);
           ctx.fillRect((b.now - b.first) * b.pitch, b.height - 2, Math.max(1, b.pitch), 2);
+        }
+        if (b.keyframes && b.keyframes.length > 0) {
+          const canvasBg = look.getPropertyValue('--canvas').trim() || '#fff';
+          const kfColor = look.getPropertyValue('--onion-ink').trim() || '#134bd6';
+          const y = b.animate ? b.height - 6 : b.height - 4;
+          ctx.save();
+          if (!b.animate) ctx.globalAlpha = 0.42;
+          for (let k = 0; k < b.keyframes.length - 1; k++) {
+            const a = b.keyframes[k];
+            const next = b.keyframes[k + 1];
+            if (next.f < b.first || a.f >= b.first + b.count) continue;
+            const x1 = (a.f - b.first + 0.5) * b.pitch;
+            const x2 = (next.f - b.first + 0.5) * b.pitch;
+            ctx.save();
+            ctx.strokeStyle = kfColor;
+            ctx.lineWidth = b.animate ? 1.5 : 1.2;
+            if (a.ease === 'hold') ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1, y);
+            ctx.lineTo(x2, y);
+            ctx.stroke();
+            ctx.restore();
+          }
+          for (const kf of b.keyframes) {
+            if (kf.f < b.first || kf.f >= b.first + b.count) continue;
+            const cx = (kf.f - b.first + 0.5) * b.pitch;
+            const r = b.animate ? 4 : 2.5;
+            ctx.beginPath();
+            if (kf.ease === 'hold') {
+              ctx.moveTo(cx, y - r);
+              ctx.lineTo(cx + r, y - r);
+              ctx.lineTo(cx + r, y + r);
+              ctx.lineTo(cx, y + r);
+              ctx.lineTo(cx - r, y);
+            } else {
+              ctx.moveTo(cx, y - r);
+              ctx.lineTo(cx + r, y);
+              ctx.lineTo(cx, y + r);
+              ctx.lineTo(cx - r, y);
+            }
+            ctx.closePath();
+            ctx.fillStyle = b.animate && kf.f === b.now ? kfColor : canvasBg;
+            ctx.fill();
+            ctx.strokeStyle = kfColor;
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+          }
+          ctx.restore();
         }
         if (progress < 1) raf = requestAnimationFrame(draw);
       };
@@ -1769,7 +1893,7 @@
         {@const visible = resize ? clipView : view}
         {@const slots = level === 'bands' ? visible : view}
         {@const tone = `--layer-tag-${editor.layerColor(layerIndex)}`}
-        <div class="cells" style:height={rowHeightCss(editor.doc)} class:resizing={!!resize} class:lifting={!!lifted}
+        <div class="cells" style:height={rowHeightCss(editor.doc)} class:animate-row={editor.mode === 'animate'} class:resizing={!!resize} class:lifting={!!lifted}
           class:settling={!carry && (layerIndex === settlingLayer || (!!menu && !menu.column && layerIndex === editor.activeLayer))}
           style:--clip-tone={`var(${tone})`} class:current={layerIndex === editor.activeLayer} class:arrived={arrived?.layer === editor.doc.layers[layerIndex]}>
           {#if slots.before > 0}
@@ -1786,7 +1910,7 @@
               class:dim={editor.doc.layers[layerIndex].hidden}
               style:width="{visible.count * pitch}px"
               style:height="{cell.h + 2}px"
-              use:drawBands={{ frames: editor.doc.layers[layerIndex].frames, doc: editor.doc, first: visible.first, count: visible.count, pitch, height: cell.h + 2, now: editor.displayedFrame, resize, tone, lifted, selected: !lifting && editor.selection.layers.includes(layerIndex) ? editor.selection.frames : [] }}
+              use:drawBands={{ frames: editor.doc.layers[layerIndex].frames, keyframes: editor.doc.layers[layerIndex].keyframes, doc: editor.doc, first: visible.first, count: visible.count, pitch, height: cell.h + 2, now: editor.displayedFrame, resize, tone, lifted, animate: editor.mode === 'animate', selected: !lifting && editor.selection.layers.includes(layerIndex) ? editor.selection.frames : [] }}
               onpointerdown={(e) => onCellDown(e, tickOf(e), layerIndex)}
               onpointermove={(e) => onBandHover(e, layerIndex)}
               onclick={(e) => onCellClick(e, tickOf(e), layerIndex)}
@@ -1891,6 +2015,83 @@
               {/if}
             </button>
           {/each}
+          {#if editor.mode === 'animate' || editor.doc.layers[layerIndex].keyframes?.length}
+            {@const kfs = editor.doc.layers[layerIndex].keyframes ?? []}
+            {@const animateMode = editor.mode === 'animate'}
+            {@const spanKfs = animateMode && kfDrag && kfDrag.layerIndex === layerIndex ? previewMovedKeyframes(kfs, kfDrag.originTick, kfDrag.currentTick) : kfs}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="kf-lane"
+              class:editable={animateMode}
+              class:readonly={!animateMode}
+              aria-hidden={!animateMode || editor.playing ? 'true' : undefined}
+              ondblclick={animateMode ? (e) => onKeyframeLaneDblClick(e, layerIndex) : undefined}
+            >
+              {#each spanKfs as kf, k (`${kf.f}:${k}`)}
+                {#if k < spanKfs.length - 1}
+                  {@const nextKf = spanKfs[k + 1]}
+                  {#if nextKf.f >= visible.first && kf.f < visible.first + visible.count}
+                    {@const x1 = GRID_GAP + timing.start(kf.f) * pitch + spanWidth(kf.f) / 2}
+                    {@const x2 = GRID_GAP + timing.start(nextKf.f) * pitch + spanWidth(nextKf.f) / 2}
+                    <span
+                      class="kf-span"
+                      class:hold={kf.ease === 'hold'}
+                      class:bezier={Array.isArray(kf.ease)}
+                      style:left="{x1}px"
+                      style:width="{Math.max(0, x2 - x1)}px"
+                      aria-hidden="true"
+                    ></span>
+                  {/if}
+                {/if}
+              {/each}
+              {#each kfs as kf (kf.f)}
+                {@const draggingThis = animateMode && kfDrag?.layerIndex === layerIndex && kfDrag.originTick === kf.f}
+                {@const shownTick = draggingThis ? kfDrag!.currentTick : kf.f}
+                {@const covered = Boolean(animateMode && kfDrag && kfDrag.layerIndex === layerIndex && !draggingThis && kfDrag.currentTick === kf.f && kfDrag.currentTick !== kfDrag.originTick)}
+                {#if shownTick >= visible.first && shownTick < visible.first + visible.count}
+                  {@const cx = GRID_GAP + timing.start(shownTick) * pitch + spanWidth(shownTick) / 2}
+                  {#if animateMode}
+                    <button
+                      type="button"
+                      class="kf-diamond"
+                      class:active={shownTick === editor.displayedFrame && layerIndex === editor.activeLayer}
+                      class:now={shownTick === editor.displayedFrame}
+                      class:dragging={draggingThis}
+                      class:covered
+                      style:left="{cx}px"
+                      tabindex="-1"
+                      aria-label={t('keyframes.marker_label', { frame: shownTick + 1, layer: editor.layerLabel(layerIndex) })}
+                      title={t('keyframes.marker_hint', { frame: shownTick + 1 })}
+                      onpointerdown={(e) => onKeyframeDown(e, layerIndex, kf.f)}
+                      oncontextmenu={(e) => { e.stopPropagation(); openMenu(e, kf.f, layerIndex); }}
+                    >
+                      <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                        {#if kf.ease === 'hold'}
+                          <polygon points="6,1.3 10.6,1.3 10.6,10.7 6,10.7 1.4,6" />
+                        {:else if Array.isArray(kf.ease)}
+                          <path d="M6 1.1 C7.3 4.3 7.7 4.7 10.9 6 C7.7 7.3 7.3 7.7 6 10.9 C4.7 7.7 4.3 7.3 1.1 6 C4.3 4.7 4.7 4.3 6 1.1 Z" />
+                        {:else}
+                          <polygon points="6,1.1 10.9,6 6,10.9 1.1,6" />
+                        {/if}
+                      </svg>
+                    </button>
+                  {:else}
+                    <span class="kf-ghost" style:left="{cx}px" aria-hidden="true">
+                      <svg viewBox="0 0 12 12" width="8" height="8" aria-hidden="true">
+                        {#if kf.ease === 'hold'}
+                          <polygon points="6,1.3 10.6,1.3 10.6,10.7 6,10.7 1.4,6" />
+                        {:else if Array.isArray(kf.ease)}
+                          <path d="M6 1.1 C7.3 4.3 7.7 4.7 10.9 6 C7.7 7.3 7.3 7.7 6 10.9 C4.7 7.7 4.3 7.3 1.1 6 C4.3 4.7 4.7 4.3 6 1.1 Z" />
+                        {:else}
+                          <polygon points="6,1.1 10.9,6 6,10.9 1.1,6" />
+                        {/if}
+                      </svg>
+                    </span>
+                  {/if}
+                {/if}
+              {/each}
+            </div>
+          {/if}
           {/if}
           {#if slots.after > 0}
             <span class="gap" style:width="{slots.after}px" aria-hidden="true"></span>
@@ -1996,6 +2197,42 @@
     <button role="menuitemcheckbox" aria-checked={picking} onclick={() => run(() => (picking = !picking))}>
       <Icon name="expand" size={16} /><span>{t('timeline.pick')}</span>
     </button>
+    {#if editor.mode === 'animate'}
+    <hr class="menu-sep" />
+    {@const kfLayer = menu.layer}
+    {@const kfFrame = menu.frame}
+    {@const hasKf = editor.hasKeyframeAt(kfLayer, kfFrame)}
+    {@const kfEditable = editor.canEditLayerKeyframes(kfLayer)}
+    <button role="menuitem" disabled={!kfEditable} onclick={() => run(() => editor.toggleKeyframeAt(kfLayer, kfFrame))}>
+      <Icon name="diamond" size={16} /><span>{hasKf ? t('keyframes.remove') : t('keyframes.add')}</span>
+    </button>
+    {#if hasKf}
+      {@const curEase = easePresetName(editor.keyframeAt(kfLayer, kfFrame)?.ease)}
+      <button role="menuitem" onclick={() => run(() => editor.copyKeyframeAt(kfLayer, kfFrame))}>
+        <Icon name="copy" size={16} /><span>{t('keyframes.copy')}</span>
+      </button>
+      <div class="kf-ease-menu" role="group" aria-label={t('keyframes.ease')}>
+        {#each ([
+          ['linear', 'keyframes.ease_linear'],
+          ['hold', 'keyframes.ease_hold'],
+          ['ease-in-out', 'keyframes.ease_in_out'],
+        ] as const) as [preset, labelKey] (preset)}
+          <button
+            role="menuitemradio"
+            aria-checked={curEase === preset}
+            class:active={curEase === preset}
+            disabled={!kfEditable}
+            onclick={() => run(() => editor.setKeyframeEaseAt(kfLayer, kfFrame, EASE_PRESETS[preset]))}
+          >{t(labelKey)}</button>
+        {/each}
+      </div>
+    {/if}
+    {#if editor.keyframeClipboard}
+      <button role="menuitem" disabled={!kfEditable} onclick={() => run(() => editor.pasteKeyframeAt(kfLayer, kfFrame))}>
+        <Icon name="paste" size={16} /><span>{t('keyframes.paste')}</span>
+      </button>
+    {/if}
+    {/if}
     {/if}
   </div>
 {/if}
@@ -2874,6 +3111,183 @@
     from {
       opacity: 0;
     }
+  }
+  /* --- Keyframe markers on layer rows ------------------------------------ */
+  .cells.animate-row {
+    box-sizing: content-box;
+    padding: 0 2px 22px;
+    align-items: center;
+  }
+  .cells.animate-row .cell {
+    opacity: 0.72;
+  }
+  .kf-lane {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+  }
+  /* Animate mode: dedicated 22px keyframe track beneath the drawing cells. */
+  .kf-lane.editable {
+    height: 22px;
+    border-top: 1px solid var(--hairline-soft);
+    background: var(--well);
+    pointer-events: auto;
+  }
+  /* Draw mode: read-only, semi-transparent ghost markers tucked on the bottom edge. */
+  .kf-lane.readonly {
+    height: 9px;
+    opacity: 0.42;
+    pointer-events: none;
+  }
+  .kf-span {
+    position: absolute;
+    top: 50%;
+    height: 6px;
+    border-radius: 3px;
+    transform: translateY(-50%);
+    background: var(--ghost-2);
+    pointer-events: none;
+  }
+  .kf-span::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 1.5px;
+    transform: translateY(-50%);
+    background: var(--onion-ink);
+    opacity: 0.65;
+  }
+  .kf-span.hold {
+    background: transparent;
+    border-top: 1.5px dashed var(--onion-ink);
+    border-radius: 0;
+    height: 0;
+    opacity: 0.7;
+  }
+  .kf-span.hold::after {
+    display: none;
+  }
+  .kf-lane.readonly .kf-span {
+    height: 1.5px;
+    background: var(--onion-ink);
+    opacity: 0.75;
+  }
+  .kf-lane.readonly .kf-span::after {
+    display: none;
+  }
+  .kf-lane.readonly .kf-span.hold {
+    height: 0;
+    background: transparent;
+  }
+  .kf-diamond {
+    position: absolute;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    cursor: grab;
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .kf-diamond::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+  }
+  .kf-diamond svg {
+    display: block;
+    fill: var(--canvas);
+    stroke: var(--onion-ink);
+    stroke-width: 1.75;
+    stroke-linejoin: round;
+    transition: fill var(--dur-fast) var(--ease-out), stroke var(--dur-fast) var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .kf-diamond:hover {
+      transform: translate(-50%, -50%) scale(1.18);
+    }
+    .kf-diamond:hover svg {
+      fill: var(--ghost-2);
+    }
+  }
+  .kf-diamond.now svg {
+    fill: var(--onion-ink);
+    stroke: var(--onion-ink);
+  }
+  .kf-diamond.active,
+  .kf-diamond.dragging {
+    transform: translate(-50%, -50%) scale(1.15);
+    z-index: 2;
+  }
+  .kf-diamond.active svg,
+  .kf-diamond.dragging svg {
+    fill: var(--onion-ink);
+    stroke: var(--canvas);
+    stroke-width: 1.3;
+  }
+  .kf-diamond.dragging {
+    transform: translate(-50%, -50%) scale(1.25);
+    cursor: grabbing;
+  }
+  .kf-diamond.covered {
+    opacity: 0.25;
+  }
+  .kf-ghost {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+  .kf-ghost svg {
+    display: block;
+    fill: var(--canvas);
+    stroke: var(--onion-ink);
+    stroke-width: 1.8;
+    stroke-linejoin: round;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .kf-diamond {
+      transition: none;
+    }
+  }
+  .menu-sep {
+    border: 0;
+    border-top: 1px solid var(--hairline);
+    margin: 0.2rem 0;
+  }
+  .kf-ease-menu {
+    display: flex;
+    gap: 0.2rem;
+    padding: 0.15rem 0.4rem;
+  }
+  .kf-ease-menu button {
+    flex: 1;
+    min-height: 1.75rem;
+    padding: 0.15rem 0.35rem;
+    border: 1px solid var(--edge);
+    border-radius: var(--r-sm);
+    background: var(--canvas);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .kf-ease-menu button.active {
+    border-color: var(--accent);
+    background: var(--accent-wash);
+    color: var(--accent-ink);
+    font-weight: 600;
   }
   /* Newly added frames can still appear by tone alone. */
   @media (prefers-reduced-motion: reduce) {

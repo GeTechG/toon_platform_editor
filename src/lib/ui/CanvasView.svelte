@@ -9,6 +9,9 @@
   import type { Cell, Frame, Layer, RasterCel, ToonDocument } from '../format/types';
   import { hasRasterLayers } from '../format/studio-document';
   import { resolveCell } from '../model/cells';
+import type { EvaluatedKeyframe } from '../model/keyframes';
+import type { Box } from '../model/geom';
+import { dragLayerGizmo, hitLayerGizmo, layerGizmoBox, layerGizmoHandles, layerGizmoPivotDoc } from './layer-gizmo';
   import { nextStill, stillStart } from '../model/stills';
   import { frameCount, placeStrokePoints, scaleToolWidth } from '../model/operations';
   import type { Viewport } from '../render/contract';
@@ -866,11 +869,27 @@
     'scale-dl': 'nesw-resize',
     none: '',
   };
+  let layerGrab: {
+    pointerId: number;
+    mode: HitMode;
+    base: EvaluatedKeyframe;
+    targetBase: EvaluatedKeyframe;
+    targetSame: boolean;
+    box: Box;
+    x: number;
+    y: number;
+    axis?: 'x' | 'y';
+    moved: boolean;
+  } | null = null;
+  let layerHoverMode = $state<HitMode>('none');
+
   const overlayCursor = $derived(
-    editor.tool === 'drag' || editor.panHeld
+    (editor.mode !== 'animate' && editor.tool === 'drag') || editor.panHeld
       ? (panning ? 'grabbing' : 'grab')
-      : (editor.transform && !refiningSelection && CURSOR_BY_MODE[hoverMode])
-        || (editor.tool === 'loop' ? 'crosshair' : toolSpec(editor.tool)?.cursor ?? ''),
+      : editor.mode === 'animate' && !editor.playing
+        ? (CURSOR_BY_MODE[layerHoverMode] || 'default')
+        : (editor.transform && !refiningSelection && CURSOR_BY_MODE[hoverMode])
+          || (editor.tool === 'loop' ? 'crosshair' : toolSpec(editor.tool)?.cursor ?? ''),
   );
 
   /** Screen pixels per document unit — what the transform hit thresholds scale by. */
@@ -1282,12 +1301,13 @@
     }
     const sampleScale = editor.playing ? Math.min(raster.level, perPixel) : raster.level;
     const activeTileSurface = !editor.playing ? editor.activeRasterSurfaceView : null;
+    const applyKeyframes = editor.mode === 'animate' || editor.playing;
     const visible = mixed
-      ? visibleRasterCells(editor.doc, frame, undefined, activeTileSurface ? editor.activeLayer : undefined)
+      ? visibleRasterCells(editor.doc, frame, undefined, activeTileSurface ? editor.activeLayer : undefined, applyKeyframes)
       : [];
     const visibleHashes = new Set(visible.map((cel) => cel.hash));
     const ghostCells = mixed && ghosts ? ghosts.frames.flatMap((ghost) =>
-      visibleRasterCells(editor.doc, ghost.index, ghosts.layers).filter((cel) => !visibleHashes.has(cel.hash))) : [];
+      visibleRasterCells(editor.doc, ghost.index, ghosts.layers, undefined, applyKeyframes).filter((cel) => !visibleHashes.has(cel.hash))) : [];
     const decodedBytes = mixedStillBytes * 2;
     const reserveThumbs = Math.min(2 * 1024 * 1024, decodedBytes / 16);
     const reserveGhost = ghostCells.length ? decodedBytes / 16 : 0;
@@ -1376,6 +1396,7 @@
       alpha: editor.playing ? 1 : editor.onionBlends ? ONION_BLEND_ALPHA : editor.ux.activeFrameAlpha,
       blend: editor.onionBlends,
       paper: BACKGROUND_COLOR,
+      applyKeyframes,
     };
     const playArg = still && !mixed ? { doc: editor.doc, key: playKey, total: frameCount(editor.doc) } : undefined;
 
@@ -1650,6 +1671,18 @@
   const displayedOrigin = $derived.by(() => {
     const open = editor.transform;
     return open ? toScreen(...sessionOrigin(open.box, open.session)) : null;
+  });
+
+  const layerGizmo = $derived.by(() => {
+    if (editor.mode !== 'animate' || editor.playing) return null;
+    const layer = editor.doc.layers[editor.activeLayer];
+    if (!layer || layer.hidden) return null;
+    const cell = editor.activeFrame < layer.frames.length ? resolveCell(layer, editor.activeFrame) : undefined;
+    const box = layerGizmoBox(cell, editor.doc.width, editor.doc.height);
+    const state = editor.layerKeyframeState(editor.activeLayer, editor.activeFrame);
+    const handles = layerGizmoHandles(box, state, editor.doc.width, editor.doc.height);
+    const pivot = toScreen(...layerGizmoPivotDoc(state, editor.doc.width, editor.doc.height));
+    return { box, state, handles, pivot };
   });
 
   /** Flat document polygon → an SVG `points` string in CSS pixels. */
@@ -1963,6 +1996,7 @@
     void editor.doc;
     void drawFrame;
     void editor.activeLayer;
+    void editor.mode;
     void editor.showOnionSkin;
     void editor.onionHistoryLayerIndices.length;
     void editor.settings.onion;
@@ -2056,6 +2090,7 @@
     void editor.doc;
     void editor.displayedFrame;
     void editor.activeLayer;
+    void editor.mode;
     void editor.showOnionSkin;
     void editor.onionHistoryLayerIndices.length;
     void editor.settings.onion;
@@ -2660,7 +2695,7 @@
     }
     // The hand is the tool whose whole job is this gesture (reference `Drag`);
     // once a pen has been used, a finger is always the hand.
-    if (e.button === 1 || editor.tool === 'drag' || editor.panHeld || (e.pointerType === 'touch' && editor.penSeen)) {
+    if (e.button === 1 || (editor.mode !== 'animate' && editor.tool === 'drag') || editor.panHeld || (e.pointerType === 'touch' && editor.penSeen)) {
       // A held key's hand was used: letting the key go is no tap (keymap holdKey).
       if (editor.panHeld) editor.panHeldUsed = true;
       panning = {
@@ -2693,6 +2728,10 @@
       editor.undoTransform();
     }
     grab = null;
+    if (layerGrab?.moved) {
+      editor.undo();
+    }
+    layerGrab = null;
     megaGesture = null;
     shapeGesture = null;
     if (activeDabSession) {
@@ -3021,13 +3060,13 @@
    * A pan is not in it: it moves the view and lays nothing down.
    */
   function drawingBusy(): boolean {
-    return pointer.session !== null || activeDabSession !== null || grab !== null || megaGesture !== null || selectionGesture !== null || pluginGrab !== null
+    return pointer.session !== null || activeDabSession !== null || grab !== null || layerGrab !== null || megaGesture !== null || selectionGesture !== null || pluginGrab !== null
       || shapeGesture !== null || rulerGrab !== null || magnetHeld || sizing !== null;
   }
 
   /** The pen (or mouse) is in the middle of something on the sheet. */
   function penBusy(): boolean {
-    return pointer.session !== null || activeDabSession !== null || grab !== null || gesturePointerId !== -1 || sizing !== null
+    return pointer.session !== null || activeDabSession !== null || grab !== null || layerGrab !== null || gesturePointerId !== -1 || sizing !== null
       || (panning !== null && !touches.has(panning.pointerId));
   }
 
@@ -3131,7 +3170,7 @@
         if (touches.has(gesturePointerId)) gesturePointerId = -1;
         scheduleDraw();
       }
-      if (touches.has(gesturePointerId)) {
+      if (touches.has(gesturePointerId) || (layerGrab && touches.has(layerGrab.pointerId))) {
         dropOwnGesture();
         scheduleDraw();
       }
@@ -3149,7 +3188,7 @@
       pointerType: e.pointerType,
       isPrimary: e.isPrimary,
       fingers: touches.size,
-      playing: editor.playing,
+      playing: editor.mode === 'animate' ? true : editor.playing,
       transform: editor.transform !== null,
       tool: editor.tool,
       ownGesture: !!toolSpec(editor.tool)?.press || (editor.activeLayerIsRaster && editor.tool === 'bucket'),
@@ -3179,6 +3218,23 @@
       return;
     }
     if (editor.playing || !e.isPrimary || pointer.session) {
+      return;
+    }
+    if (editor.mode === 'animate') {
+      if (!editor.canEditLayerKeyframes(editor.activeLayer, true)) return;
+      const g = layerGizmo;
+      if (!g) return;
+      const rect = canvasRect();
+      const [x, y] = toDocUnits(e, rect);
+      const mode = hitLayerGizmo(x, y, g.box, g.state, editor.doc.width, editor.doc.height, hitScale(e));
+      if (mode === 'none') return;
+      e.preventDefault();
+      capturePointer(e.pointerId);
+      const editTick = editor.editableKeyframeTick(editor.activeLayer, editor.activeFrame);
+      const targetSame = editTick === editor.activeFrame;
+      const targetBase = targetSame ? g.state : editor.layerKeyframeState(editor.activeLayer, editTick);
+      gesturePointerId = e.pointerId;
+      layerGrab = { pointerId: e.pointerId, mode, base: g.state, targetBase, targetSame, box: g.box, x, y, moved: false };
       return;
     }
     if (editor.activeLayerIsRaster && !isRasterTool(editor.tool)) {
@@ -3629,9 +3685,50 @@
       pluginGrab.spec.move?.(editor.pluginHost(), { x, y });
       return;
     }
+    if (layerGrab && e.pointerId === layerGrab.pointerId) {
+      const [x, y] = toDocUnits(e, rect);
+      const res = dragLayerGizmo(
+        layerGrab.mode,
+        layerGrab.base,
+        layerGrab.box,
+        editor.doc.width,
+        editor.doc.height,
+        { x: layerGrab.x, y: layerGrab.y },
+        { x, y },
+        e.shiftKey,
+        e.ctrlKey || e.metaKey,
+        layerGrab.axis,
+      );
+      layerGrab.axis = res.axis;
+      if (layerGrab.targetSame) {
+        layerGrab.moved = editor.setActiveLayerTransform(res.patch, layerGrab.moved, false) || layerGrab.moved;
+      } else if (layerGrab.mode === 'origin') {
+        const dpx = (res.patch.px ?? layerGrab.base.px) - layerGrab.base.px;
+        const dpy = (res.patch.py ?? layerGrab.base.py) - layerGrab.base.py;
+        layerGrab.moved = editor.moveActiveLayerPivot(layerGrab.targetBase.px + dpx, layerGrab.targetBase.py + dpy, layerGrab.moved, false) || layerGrab.moved;
+      } else {
+        const b = layerGrab.base;
+        const tb = layerGrab.targetBase;
+        const applied: Partial<EvaluatedKeyframe> = {
+          ...(res.patch.x !== undefined ? { x: tb.x + (res.patch.x - b.x) } : {}),
+          ...(res.patch.y !== undefined ? { y: tb.y + (res.patch.y - b.y) } : {}),
+          ...(res.patch.sx !== undefined ? { sx: tb.sx + (res.patch.sx - b.sx) } : {}),
+          ...(res.patch.sy !== undefined ? { sy: tb.sy + (res.patch.sy - b.sy) } : {}),
+          ...(res.patch.r !== undefined ? { r: tb.r + (res.patch.r - b.r) } : {}),
+          ...(res.patch.o !== undefined ? { o: Math.min(100, Math.max(0, tb.o + (res.patch.o - b.o))) } : {}),
+        };
+        layerGrab.moved = editor.setActiveLayerTransform(applied, layerGrab.moved, false) || layerGrab.moved;
+      }
+      return;
+    }
     if (grab && e.pointerId === grab.pointerId) {
       dragTransform(e, rect);
       return;
+    }
+    // No button down over Animate mode layer gizmo: cursor names the handle zone.
+    if (editor.mode === 'animate' && !editor.playing && layerGizmo) {
+      const [x, y] = toDocUnits(e, rect);
+      layerHoverMode = hitLayerGizmo(x, y, layerGizmo.box, layerGizmo.state, editor.doc.width, editor.doc.height, hitZoom);
     }
     // No button down over an open transform: the cursor names the zone.
     if (editor.transform) {
@@ -3762,7 +3859,7 @@
     if (touches.size < 2) {
       // The finger left after a pinch goes on panning without lifting — only
       // where a finger navigates; under a drawing tool it never draws.
-      if (gesture && touches.size === 1 && (editor.tool === 'drag' || editor.penSeen)) {
+      if (gesture && touches.size === 1 && ((editor.mode !== 'animate' && editor.tool === 'drag') || editor.penSeen)) {
         const [[pointerId, at]] = touches;
         panning = { pointerId, x: at.x, y: at.y };
       }
@@ -3808,6 +3905,11 @@
       // or, with the magnet in hand, to its radius.
       editor.brushSizeLogical = sizing.size;
       sizing = null;
+      return;
+    }
+    if (layerGrab && e.pointerId === layerGrab.pointerId) {
+      layerGrab = null;
+      if (gesturePointerId === e.pointerId) gesturePointerId = -1;
       return;
     }
     if (grab && e.pointerId === grab.pointerId) {
@@ -4158,6 +4260,12 @@
       sizing = null;
       return;
     }
+    if (layerGrab && e.pointerId === layerGrab.pointerId) {
+      if (layerGrab.moved) editor.undo();
+      layerGrab = null;
+      if (gesturePointerId === e.pointerId) gesturePointerId = -1;
+      return;
+    }
     // A cancelled pointer must not leave a half-drawn polygon or a held
     // handle behind: both would keep reacting to the next move.
     if (grab && e.pointerId === grab.pointerId) {
@@ -4318,6 +4426,22 @@
       </mask>
       <polygon class="selection-tint" mask={`url(#${selectionMaskId})`}
         points={screenPoints([0, 0, docWidth, 0, docWidth, docHeight, 0, docHeight])} />
+    </svg>
+  {/if}
+  {#if layerGizmo}
+    <svg
+      class="overlay layer-overlay"
+      aria-hidden="true"
+    >
+      <polygon class="frame layer-frame" points={screenPoints(layerGizmo.handles)} />
+      {#each [0, 1, 2, 3, 4, 5, 6, 7] as handle (handle)}
+        {@const [hx, hy] = toScreen(layerGizmo.handles[handle * 2], layerGizmo.handles[handle * 2 + 1])}
+        <rect class="handle" x={hx - 5} y={hy - 5} width="10" height="10" />
+      {/each}
+      <g class="rotation-origin" transform="translate({layerGizmo.pivot[0]} {layerGizmo.pivot[1]})">
+        <circle r="7" />
+        <path d="M-4 0H4 M0-4V4" />
+      </g>
     </svg>
   {/if}
   {#if displayedHandles && !refiningSelection}
@@ -4548,6 +4672,15 @@
     stroke: var(--accent);
     stroke-width: 1;
     stroke-dasharray: 5 3;
+  }
+  .overlay .frame.layer-frame {
+    stroke-width: 1.5;
+    stroke-dasharray: none;
+  }
+  .overlay.layer-overlay .frame,
+  .overlay.layer-overlay .handle,
+  .overlay.layer-overlay .rotation-origin {
+    stroke: var(--onion-ink);
   }
   .selection-tint {
     fill: var(--accent-tint);

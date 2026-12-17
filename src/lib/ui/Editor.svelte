@@ -19,6 +19,7 @@
   import PanelArranger from './PanelArranger.svelte';
   import SelectionModes from './SelectionModes.svelte';
   import TransformMenu from './TransformMenu.svelte';
+  import LayerTransformMenu from './LayerTransformMenu.svelte';
   import ScaleMenu from './ScaleMenu.svelte';
   import ExportSheet from './ExportSheet.svelte';
   import AudioPanel from './AudioPanel.svelte';
@@ -119,6 +120,10 @@
     open,
     resolveRaster,
     onRasterOpened,
+    mode,
+    onModeChange,
+    hostModeSwitch = false,
+    onCanvasVisibleChange,
   }: {
     onPublish?: (
       doc: ToonDocument,
@@ -139,9 +144,37 @@
     open?: HostDocument;
     resolveRaster?: (restore: (doc: ToonDocument, source: RestoreRaster) => Promise<void>, signal: AbortSignal) => Promise<HostDocument>;
     onRasterOpened?: (open: boolean) => void;
+    /** Optional externally controlled studio mode ('draw' | 'animate'). */
+    mode?: 'draw' | 'animate';
+    /** Fires whenever the editor's mode changes (e.g. via `I` hotkey or doc load). */
+    onModeChange?: (mode: 'draw' | 'animate') => void;
+    /** When true, the host renders the Draw/Animate switcher in its own header. */
+    hostModeSwitch?: boolean;
+    /** Reports whether the drawing/animation stage is active (false while DraftsHub is open). */
+    onCanvasVisibleChange?: (visible: boolean) => void;
   } = $props();
 
   const editor = new EditorState();
+  let lastHostMode: 'draw' | 'animate' | undefined = untrack(() => mode);
+  $effect(() => {
+    const next = mode;
+    if (next && next !== lastHostMode) {
+      lastHostMode = next;
+      if (next !== untrack(() => editor.mode)) {
+        editor.setMode(next);
+        const actual = untrack(() => editor.mode);
+        if (actual !== next) {
+          lastHostMode = actual;
+          onModeChange?.(actual);
+        }
+      }
+    }
+  });
+  $effect(() => {
+    const cur = editor.mode;
+    lastHostMode = cur;
+    onModeChange?.(cur);
+  });
   $effect(() => {
     editor.seasonPalette = seasonPalette ? { id: -2, created: 0, ...seasonPalette } : null;
   });
@@ -465,7 +498,16 @@
   const compact = $derived(step !== 'full');
   let transformDockHeld = $state(false);
   let transformDockRect = $state<DOMRectReadOnly>();
-  const transformDocked = $derived(compact && (!!editor.transform || transformDockHeld));
+  const animating = $derived(editor.mode === 'animate');
+  const layerTransformOpen = $derived(animating && !editor.playing);
+  const transformDocked = $derived(compact && (!!editor.transform || transformDockHeld || layerTransformOpen));
+  const animateInspectorOpen = $derived(animating && !compact && !editor.arranging);
+  const animateAtKey = $derived(editor.hasKeyframeAt(editor.activeLayer, editor.activeFrame));
+  const animateEditable = $derived.by(() => {
+    const cur = editor.doc.layers[editor.activeLayer];
+    return Boolean(cur && !cur.hidden && !editor.layerLocked(editor.activeLayer) && !editor.playing);
+  });
+  const drawToolWindows = $derived(!animating && !transformDocked && (!!editor.transform || (editor.tool === 'loop' && !editor.playing)));
   /** Whether a phone draws the tool's key: the hand is a cursor's tool — two fingers move the sheet (owner, 2026-10-07). */
   const toolDrawn = (tool: string): boolean => (tool !== 'pipette' || editor.pipetteOffered) && !(tool === 'drag' && touch);
   /** Arrangement filtered for the active layer kind (kept whole while arranging). */
@@ -616,6 +658,7 @@
         // The floor is written for a strip and one row; every row beyond that
         // needs its own height, or it is cut off at the panel's edge.
         + Math.max(0, rows - 2) * PANEL_ROW_STEP) * textScale
+        + (animating ? Math.min(Math.max(editor.doc.layers.length, 1), 3) * 22 : 0)
         + wrap
         + rowOver(editor.doc),
     );
@@ -816,6 +859,9 @@
    */
   function sideTrack(id: SideId): number {
     if (id === 'left' && (railLies || transformDocked)) return 0;
+    if (animateInspectorOpen) {
+      return sidePx[id] + (id === 'right' && folded('right') ? 0 : SIDE_GAP * rem);
+    }
     if (!(sideDraws(id) || editor.arranging)) return 0;
     return sidePx[id] + (folded(id) ? 0 : SIDE_GAP * rem);
   }
@@ -1309,15 +1355,17 @@
     }
     // The hand takes the zoom and the arrows before frames and brush size do
     // — the reference's `helpTool.ArrowMove || PrevFrame` order.
-    if (editor.tool === 'drag' && !editor.transform) {
-      if (command === 'brush-bigger' || command === 'brush-smaller') {
-        editor.zoomBy(zoomDelta(editor.view.zoom, command === 'brush-bigger' ? 1 : -1));
-        return;
-      }
-      if (arrow) {
-        const step = far ? 30 : 10;
-        editor.panBy(-arrow[0] * step, arrow[1] * step);
-        return;
+    if (editor.mode !== 'animate') {
+      if (editor.tool === 'drag' && !editor.transform) {
+        if (command === 'brush-bigger' || command === 'brush-smaller') {
+          editor.zoomBy(zoomDelta(editor.view.zoom, command === 'brush-bigger' ? 1 : -1));
+          return;
+        }
+        if (arrow) {
+          const step = far ? 30 : 10;
+          editor.panBy(-arrow[0] * step, arrow[1] * step);
+          return;
+        }
       }
     }
     // The outline is already on its way to becoming an artwork selection.
@@ -1384,6 +1432,7 @@
       }
     }
     if (command.startsWith('tool:')) {
+      if (editor.mode === 'animate') return;
       editor.selectTool(command.slice('tool:'.length));
       return;
     }
@@ -1395,7 +1444,24 @@
       if (fromPointer) void moveFocusToTimeline(fromPointer);
       return;
     }
+    if (editor.mode === 'animate' && command === 'delete-frame') {
+      editor.removeSelectedKeyframes();
+      return;
+    }
+    if (editor.mode === 'animate' && (
+      command === 'select-all' || command === 'deselect' || command === 'pipette-fill'
+      || command === 'brush-bigger' || command === 'brush-smaller' || command === 'tool-box'
+      || command === 'mirror-h' || command === 'mirror-v' || command === 'swap' || command === 'ruler'
+    )) {
+      return;
+    }
     switch (command) {
+      case 'toggle-animate-mode':
+        editor.toggleAnimateMode();
+        break;
+      case 'toggle-keyframe':
+        editor.toggleKeyframeAt();
+        break;
       case 'select-all':
         editor.selectAllArtwork();
         break;
@@ -1946,6 +2012,10 @@
   // the hub when it has them. A first visit is not met by it (owner,
   // 2026-10-10): there is no draft to pick yet, and the sheet is 1280×720.
   let draftsOpen = $state(untrack(() => !editor.presetAsk && (startNew === true || editor.settings.showDraftsOnStart)));
+  $effect(() => {
+    onCanvasVisibleChange?.(!draftsOpen);
+    return () => onCanvasVisibleChange?.(false);
+  });
   // The host's note walks a first visit to its end — a line, a second frame,
   // play — so the host is told how far the toon has come (a line drawn, the
   // count of frames, playing) and says when it has nothing left to say. The
@@ -3585,7 +3655,7 @@
   bind:clientHeight={boxH}
 >
   <span class="rem-probe" aria-hidden="true" bind:this={remProbe}></span>
-  {#if draws(panels.top) || editor.arranging}
+  {#if !animating && (draws(panels.top) || editor.arranging)}
     <!-- The bar over the canvas (toonop: the brush and the colours, a key
          each). Drawn only when it holds something; one row on a phone. -->
     <div class="top" role="group" aria-label={t('panel.top')} data-slot="top" bind:this={topEl} style:--key-h={compact ? `${rowKeySize(boxW, rootFont, panels.top, !!onPublish)}px` : undefined} onpointerdowncapture={() => (rowPressed = true)}>
@@ -3593,7 +3663,83 @@
       {#if noteDue && noteInTop}<div class="top-note">{@render stageNote?.(!isEmptyDocument(editor.doc), frameCount(editor.doc), editor.playing, toolOpensBrush(panels, editor.tool))}</div>{/if}
     </div>
   {/if}
-  {#if !transformDocked && (sideDraws('left') || editor.arranging)}
+  {#if animateInspectorOpen}
+    <aside
+      class="left sidebar animate-rail"
+      class:at-left={atLeft('left')}
+      aria-label={t('mode.animate')}
+      data-over-sheet=""
+      bind:clientWidth={sidePx.left}
+      bind:clientHeight={sideH.left}
+    >
+      <button
+        type="button"
+        class="key rail-rec"
+        class:rec-active={editor.autoKey}
+        aria-pressed={editor.autoKey}
+        disabled={editor.playing}
+        onclick={() => (editor.autoKey = !editor.autoKey)}
+        aria-label={t('keyframes.auto_key')}
+        title={t('keyframes.auto_key_title')}
+      ><Icon name="record" size={18} /></button>
+      <button
+        type="button"
+        class="key rail-kf"
+        class:kf-active={animateAtKey}
+        aria-pressed={animateAtKey}
+        disabled={!animateEditable}
+        onclick={() => editor.toggleKeyframeAt()}
+        data-key={editor.keyLabel('toggle-keyframe')}
+        aria-keyshortcuts={editor.keyAria('toggle-keyframe')}
+        aria-label={animateAtKey ? t('keyframes.remove') : t('keyframes.add')}
+        title={editor.keyHint(animateAtKey ? t('keyframes.remove') : t('keyframes.add'), 'toggle-keyframe')}
+      ><Icon name="diamond" size={17} /></button>
+      <span class="rail-sep" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="key"
+        disabled={!animateAtKey || editor.playing}
+        onclick={() => editor.copyKeyframeAt(editor.activeLayer, editor.activeFrame)}
+        aria-label={t('keyframes.copy')}
+        title={t('keyframes.copy')}
+      ><Icon name="copy" size={17} /></button>
+      <button
+        type="button"
+        class="key"
+        disabled={editor.keyframeClipboard === null || !animateEditable}
+        onclick={() => editor.pasteKeyframeAt(editor.activeLayer, editor.activeFrame)}
+        aria-label={t('keyframes.paste')}
+        title={t('keyframes.paste')}
+      ><Icon name="paste" size={17} /></button>
+      <button
+        type="button"
+        class="key"
+        disabled={!animateEditable}
+        onclick={() => editor.resetActiveLayerTransform()}
+        aria-label={t('keyframes.reset')}
+        title={t('keyframes.reset_title')}
+      ><Icon name="reset" size={17} /></button>
+      <span class="rail-sep" aria-hidden="true"></span>
+      <div class="history" role="group" aria-label={t('panel.item.history')}>
+        <button
+          type="button"
+          class="key"
+          disabled={!editor.canUndo}
+          onclick={() => editor.undo()}
+          aria-label={t('editor.undo')}
+          title={editor.keyHint(t('editor.undo_title'), 'undo')}
+        ><Icon name="undo" size={18} /></button>
+        <button
+          type="button"
+          class="key"
+          disabled={!editor.canRedo}
+          onclick={() => editor.redo()}
+          aria-label={t('editor.redo')}
+          title={editor.keyHint(t('editor.redo_title'), 'redo')}
+        ><Icon name="redo" size={18} /></button>
+      </div>
+    </aside>
+  {:else if !animating && !transformDocked && (sideDraws('left') || editor.arranging)}
     <aside
       class="left"
       class:collapsed={folded('left')}
@@ -3628,10 +3774,38 @@
          under the hub — and not under a phone's «⋯» window either. Nor under
          the first visit's presets, which stand in the same place. -->
     {#if noteDue && !noteInPanel && !noteInTop && !editor.presetAsk && !(compact && !isEmptyDocument(editor.doc))}{@render stageNote?.(!isEmptyDocument(editor.doc), frameCount(editor.doc), editor.playing, toolOpensBrush(panels, editor.tool))}{/if}
+    {#if !hostModeSwitch && !editor.arranging}
+      <div class="inline-mode-switch stage-mode-switch" role="group" aria-label={t('mode.group')}>
+        <button
+          type="button"
+          class="mode-pill draw"
+          class:active={!animating}
+          aria-pressed={!animating}
+          onclick={() => editor.setMode('draw')}
+          title={editor.keyHint(t('mode.draw_title'), 'toggle-animate-mode')}
+        >
+          <Icon name="pencil" size={15} />
+          <span>{t('mode.draw')}</span>
+        </button>
+        <button
+          type="button"
+          class="mode-pill animate"
+          class:active={animating}
+          aria-pressed={animating}
+          onclick={() => editor.setMode('animate')}
+          data-key={editor.keyLabel('toggle-animate-mode')}
+          aria-keyshortcuts={editor.keyAria('toggle-animate-mode')}
+          title={editor.keyHint(t('mode.animate_title'), 'toggle-animate-mode')}
+        >
+          <Icon name="diamond" size={15} />
+          <span>{t('mode.animate')}</span>
+        </button>
+      </div>
+    {/if}
     <!-- The reference's two floating tool windows: the transform fields while
          a selection is live, the zoom window while the hand is up. They sit
          over the canvas, not in the tool rail, which is only 8.4rem wide. -->
-    {#if (!transformDocked && (editor.transform || (editor.tool === 'loop' && !editor.playing))) || pipetteUp || editor.pluginWindow}
+    {#if drawToolWindows || pipetteUp || editor.pluginWindow}
       <!-- Raised by the press or the focus, as a floating window is. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="tool-windows" style:z-index={editor.toolsOnTop ? 'calc(var(--z-float) + 4)' : undefined} onpointerdowncapture={raiseTools} onfocusin={raiseTools}>
@@ -3731,13 +3905,35 @@
     {/if}
   </div>
   {#if transformDocked}
-    <div class="transform-dock" class:beside={!tall} class:at-left={atLeft('left')}
+    <div class="transform-dock" class:beside={!tall} class:over-stage={layerTransformOpen && tall} class:at-left={atLeft('left')}
       bind:contentRect={transformDockRect}
-      style:min-height={tall && transformDockHeld && !editor.transform && transformDockRect ? `${transformDockRect.height}px` : undefined}>
-      <TransformMenu {editor} docked={tall ? 'bottom' : 'side'} />
+      style:min-height={tall && transformDockHeld && !editor.transform && !layerTransformOpen && transformDockRect ? `${transformDockRect.height}px` : undefined}>
+      {#if layerTransformOpen}
+        <LayerTransformMenu {editor} docked={tall ? 'bottom' : 'side'} />
+      {:else}
+        <TransformMenu {editor} docked={tall ? 'bottom' : 'side'} />
+      {/if}
     </div>
   {/if}
-  {#if sideDraws('right') || editor.arranging}
+  {#if animateInspectorOpen}
+    <aside
+      class="right animate-inspector"
+      class:collapsed={folded('right')}
+      aria-label={t('keyframes.title')}
+      data-slot="right"
+      data-folded={folded('right') ? '' : undefined}
+      data-over-sheet={folded('right') ? undefined : ''}
+      class:at-left={atLeft('right')}
+      style={sideStyle('right')}
+      bind:clientWidth={sidePx.right}
+      bind:clientHeight={sideH.right}
+    >
+      {#if !folded('right')}
+        <LayerTransformMenu {editor} docked="side" />
+      {/if}
+    </aside>
+    {@render sideEdge('right', t('keyframes.title'))}
+  {:else if !animating && (sideDraws('right') || editor.arranging)}
     <aside
       class="right"
       class:collapsed={folded('right')}
@@ -3761,8 +3957,8 @@
   {#if panels.rows.length > 0 || editor.arranging}
   <div
     class="panel"
-    class:transform-hidden={transformDocked && tall}
-    data-over-sheet={panelFolded || (transformDocked && tall) ? undefined : ''}
+    class:transform-hidden={transformDocked && tall && !layerTransformOpen}
+    data-over-sheet={panelFolded || (transformDocked && tall && !layerTransformOpen) ? undefined : ''}
     bind:offsetHeight={panelBoxH}
     class:collapsed={panelFolded}
     class:bare={barBare}
@@ -4148,6 +4344,97 @@
     z-index: var(--z-tool);
     /* One row of keys — it takes the width it needs, not a panel's. */
     width: max-content;
+  }
+  .animate-rail {
+    gap: 0.3rem;
+  }
+  .animate-rail .rail-sep {
+    width: 1.4rem;
+    height: 1px;
+    background: var(--hairline);
+    margin: 0.1rem auto;
+  }
+  .animate-rail .key.rail-rec.rec-active {
+    background: color-mix(in srgb, var(--accent) 14%, var(--canvas));
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+  .animate-rail .key.rail-kf.kf-active {
+    background: var(--ghost-2);
+    color: var(--onion-ink);
+    box-shadow: inset 0 0 0 1px var(--onion-ink);
+  }
+  .animate-rail .key.rail-kf.kf-active :global(svg) {
+    fill: currentColor;
+  }
+  .studio .right.animate-inspector:not(.collapsed) {
+    width: 15.75rem;
+    padding: 0.58rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  /* Fallback switcher for standalone embeds or low-height viewports
+     (e.g. landscape phones) where the host site's topbar is hidden.
+     Lives on `.stage` so folding the strip/panel never hides it. */
+  .inline-mode-switch.stage-mode-switch {
+    position: absolute;
+    top: 0.45rem;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: var(--z-tool);
+  }
+  .inline-mode-switch {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    min-height: var(--key-h, 2.75rem);
+    border-radius: var(--r-pill);
+    background: var(--sub);
+  }
+  .inline-mode-switch .mode-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-height: calc(var(--key-h, 2.75rem) - 6px);
+    padding: 0 0.75rem;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--text-2);
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--dur) ease,
+      color var(--dur) ease,
+      transform var(--dur-fast) var(--ease-out);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .inline-mode-switch .mode-pill:hover {
+      color: var(--text);
+    }
+  }
+  .inline-mode-switch .mode-pill:active {
+    transform: scale(0.96);
+  }
+  .inline-mode-switch .mode-pill.active {
+    background: var(--canvas);
+    color: var(--text);
+  }
+  .inline-mode-switch .mode-pill.draw.active :global(svg) {
+    color: var(--accent);
+  }
+  .inline-mode-switch .mode-pill.animate.active {
+    color: var(--onion-ink);
+  }
+  .inline-mode-switch .mode-pill.animate.active :global(svg) {
+    color: var(--onion-ink);
   }
   /* A phone with no room for it under the sidebar: beside the sidebar it
      took its whole column off the sheet's fit — a 97 px sheet on 360×640. In
@@ -4550,8 +4837,15 @@
     display: flex;
     min-width: 0;
     max-height: 42dvh;
+    overflow-y: auto;
     margin: 0 0.6rem max(0.6rem, env(safe-area-inset-bottom));
     --key-h: var(--tap);
+  }
+  .transform-dock.over-stage {
+    grid-row: 1;
+    align-self: end;
+    max-height: 36dvh;
+    margin: 0 0.6rem 0.45rem;
   }
   .transform-dock.beside {
     grid-column: 3;
@@ -6009,6 +6303,9 @@
       transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
     }
     .editor :global(.key:active:not(:disabled)) {
+      transform: none;
+    }
+    .inline-mode-switch .mode-pill:active {
       transform: none;
     }
   }

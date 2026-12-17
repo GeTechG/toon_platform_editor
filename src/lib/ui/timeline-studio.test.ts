@@ -563,10 +563,11 @@ describe('tenth audit: menu items are named without their key letter', () => {
     const menu = timeline.match(/class="frame-menu"[\s\S]*?\n  <\/div>\n\{\/if\}/)?.[0] ?? '';
     const items = [...menu.matchAll(/<button role="menuitem"[\s\S]*?<\/button>/g)].map((m) => m[0]);
     // The column's four (a new frame in every layer, two shifts, delete), the
-    // cell's: add, duplicate, duration −/+, two shifts, delete, copy, paste, merge.
-    expect(items.length).toBe(14);
-    // «Сдвинуть» and the column's items have no key: Alt+←/→ is the browser's «back».
-    for (const item of items.filter((i) => !/shift(Frames|Cells)|setExposureDuration|removeColumns/.test(i))) {
+    // cell's: add, duplicate, duration −/+, two shifts, delete, copy, paste, merge,
+    // plus keyframe actions (toggle, copy, paste).
+    expect(items.length).toBe(17);
+    // «Сдвинуть», column items, and keyframe copy/paste have no default key.
+    for (const item of items.filter((i) => !/shift(Frames|Cells)|setExposureDuration|removeColumns|(toggle|copy|paste)KeyframeAt/.test(i))) {
       expect(item).toMatch(/aria-keyshortcuts=\{/);
       expect(item).toContain('{@render key(');
     }

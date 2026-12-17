@@ -8,6 +8,7 @@
   // aid — six of them, picked per layer, never written to the document.
   import { flushSync, onDestroy, tick, untrack } from 'svelte';
   import { MAX_FRAMES, MAX_LAYER_NAME, MAX_LAYERS } from '../format/constants';
+  import { nextKeyframeTick, prevKeyframeTick } from '../model/keyframes';
   import { budgetLabel } from './format-limit';
   import type { EditorState } from './editor-state.svelte';
   import type { Layer } from '../format/types';
@@ -106,6 +107,9 @@
   /** Whether the layer is laid otherwise than plainly: its letter stands out. */
   function looked(layerIndex: number): boolean {
     return blendOf(layerIndex) !== 'normal' || opacityOf(layerIndex) < 100;
+  }
+  function animated(layerIndex: number): boolean {
+    return Boolean(editor.doc.layers[layerIndex]?.keyframes?.length);
   }
 
   function stop(layerIndex: number, c: number): 0 | -1 {
@@ -675,6 +679,7 @@
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div
         class="row"
+        class:animate-row={editor.mode === 'animate'}
         style:height={rowHeightCss(editor.doc)}
         class:active={layerIndex === editor.activeLayer}
         class:dragging={drag?.currentLayer === layerIndex}
@@ -757,7 +762,7 @@
               : undefined}
             title={`${editor.layerLabel(layerIndex)}\n${t('layer.rename_hint')}`}
             onclick={() => editor.selectLayer(layerIndex)}
-          >{#if editor.doc.layers[layerIndex].kind === 'raster'}<Icon name="pixel" size={12} />{/if}{editor.layerLabel(layerIndex)}</button>
+          >{#if editor.doc.layers[layerIndex].kind === 'raster'}<Icon name="pixel" size={12} />{/if}<span class="name-text">{editor.layerLabel(layerIndex)}</span>{#if editor.mode !== 'animate' && animated(layerIndex)}<span class="kf-inline" aria-hidden="true"><Icon name="diamond" size={10} /></span>{/if}</button>
         {/if}
         </span>
 
@@ -808,6 +813,17 @@
               />
               <span>{t('layer.lock')}</span>
             </label>
+            {#if editor.mode === 'animate' && animated(layerIndex)}
+              <button
+                type="button"
+                class="key merge-layer"
+                disabled={editor.playing || editor.layerLocked(layerIndex)}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  editor.clearActiveLayerKeyframes(layerIndex);
+                }}
+              >{t('keyframes.clear_all')}</button>
+            {/if}
             {#if layerIndex > 0}
               {@const refusal = editor.layerMergeRefusal(layerIndex)}
               <button
@@ -854,6 +870,75 @@
           <Icon name="x" size={14} />
         </button>
         </span>
+
+        {#if editor.mode === 'animate'}
+          {@const layer = editor.doc.layers[layerIndex]}
+          {@const hasKey = editor.hasKeyframeAt(layerIndex, editor.activeFrame)}
+          {@const prevTick = prevKeyframeTick(layer, editor.activeFrame)}
+          {@const nextTick = nextKeyframeTick(layer, editor.activeFrame)}
+          {@const keyDisabled = editor.playing || editor.layerLocked(layerIndex)}
+          <span
+            class="kf-subbar"
+            role="gridcell"
+            ondblclick={(e) => e.stopPropagation()}
+            onpointerdown={(e) => e.stopPropagation()}
+          >
+            <span class="kf-subbar-label">{t('keyframes.track_label')}</span>
+            <span class="kf-subbar-actions">
+              <button
+                type="button"
+                class="kf-mini"
+                tabindex="-1"
+                disabled={prevTick === undefined || editor.playing}
+                aria-label={t('keyframes.prev')}
+                title={t('keyframes.prev')}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (prevTick !== undefined) {
+                    editor.selectLayer(layerIndex);
+                    editor.selectFrame(prevTick);
+                  }
+                }}
+              >
+                <Icon name="chevron-left" size={11} />
+              </button>
+              <button
+                type="button"
+                class="kf-mini kf-mini-key"
+                class:active={hasKey}
+                tabindex="-1"
+                disabled={keyDisabled}
+                aria-pressed={hasKey}
+                aria-label={hasKey ? t('keyframes.remove') : t('keyframes.add')}
+                title={hasKey ? t('keyframes.remove') : t('keyframes.add')}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  editor.selectLayer(layerIndex);
+                  editor.toggleKeyframeAt(layerIndex, editor.activeFrame);
+                }}
+              >
+                <Icon name="diamond" size={10} />
+              </button>
+              <button
+                type="button"
+                class="kf-mini"
+                tabindex="-1"
+                disabled={nextTick === undefined || editor.playing}
+                aria-label={t('keyframes.next')}
+                title={t('keyframes.next')}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (nextTick !== undefined) {
+                    editor.selectLayer(layerIndex);
+                    editor.selectFrame(nextTick);
+                  }
+                }}
+              >
+                <Icon name="chevron-right" size={11} />
+              </button>
+            </span>
+          </span>
+        {/if}
       </div>
   {/each}
 </div>
@@ -944,6 +1029,9 @@
   }
   .name {
     flex: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
     /* The name is what gives way when the column is squeezed. A floor of 3rem
        under it held the name and pushed the handle and the bin out of the
        column instead (owner); the column's own floor (Timeline) is the keys. */
@@ -959,7 +1047,17 @@
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
+  }
+  .name-text {
+    overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .kf-inline {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    color: var(--onion-ink);
+    opacity: 0.48;
   }
   .rename {
     border: 1px solid var(--accent);
@@ -1179,6 +1277,80 @@
     bottom: 0;
     display: grid;
     color: var(--ink);
+  }
+  .row.animate-row {
+    box-sizing: content-box;
+    padding-bottom: 22px;
+  }
+  .row.animate-row.active::before {
+    bottom: 24px;
+  }
+  .kf-subbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 0 5px 0 34px;
+    border-top: 1px solid var(--hairline-soft);
+    background: var(--well);
+    color: var(--ink-2);
+    font-size: 0.72rem;
+    font-weight: 500;
+    cursor: default;
+  }
+  .kf-subbar-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    letter-spacing: 0.01em;
+  }
+  .kf-subbar-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+  }
+  .kf-mini {
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-2);
+    cursor: pointer;
+    transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+  }
+  .kf-mini:disabled {
+    opacity: 0.28;
+    cursor: default;
+  }
+  .kf-mini-key {
+    color: var(--ink-2);
+  }
+  .kf-mini-key.active {
+    color: var(--onion-ink);
+  }
+  .kf-mini-key.active :global(svg) {
+    fill: currentColor;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .kf-mini:hover:not(:disabled) {
+      background: var(--canvas);
+      color: var(--ink);
+    }
+    .kf-mini-key.active:hover:not(:disabled) {
+      background: var(--ghost-2);
+      color: var(--onion-ink);
+    }
   }
   .layer-box {
     display: grid;

@@ -1,6 +1,7 @@
 import { MAX_DOCUMENT_WEIGHT, MAX_STROKES_PER_FRAME } from '../format/constants';
 import type { Cell, Frame, Layer, ToonDocument } from '../format/types';
 import { isEraserTool, sameFlatPaint } from '../render/dispatch';
+import { evaluateLayerKeyframes, sameEvaluatedKeyframe } from './keyframes';
 import { strokesWeight } from './operations';
 
 type FramePair = readonly [lower: Frame, upper: Frame];
@@ -15,12 +16,25 @@ export function planLayerMerge(doc: ToonDocument, upperIndex: number): LayerMerg
   const upper = doc.layers[upperIndex];
   let lowerFrame = lower.frames[0]!;
   let upperFrame = upper.frames[0]!;
-  let needsRaster = Boolean(lower.kind || upper.kind || lower.opacity !== undefined || upper.opacity !== undefined);
+  const hasKeyframes = Boolean(lower.keyframes?.length || upper.keyframes?.length);
+  let needsRaster = Boolean(
+    lower.kind || upper.kind || lower.opacity !== undefined || upper.opacity !== undefined || hasKeyframes,
+  );
   const heldWeights = new WeakMap<Frame, number>();
   let addedWeight = 0;
+  let prevLowerEv = hasKeyframes ? evaluateLayerKeyframes(lower, 0) : undefined;
+  let prevUpperEv = hasKeyframes ? evaluateLayerKeyframes(upper, 0) : undefined;
   const pairs = lower.frames.map((cell, frame): FramePair | null => {
     const upperCell = upper.frames[frame];
-    if (cell === null && upperCell === null) return null;
+    let keyframeChanged = false;
+    if (hasKeyframes && frame > 0) {
+      const lowerEv = evaluateLayerKeyframes(lower, frame);
+      const upperEv = evaluateLayerKeyframes(upper, frame);
+      keyframeChanged = !sameEvaluatedKeyframe(lowerEv, prevLowerEv!) || !sameEvaluatedKeyframe(upperEv, prevUpperEv!);
+      prevLowerEv = lowerEv;
+      prevUpperEv = upperEv;
+    }
+    if (cell === null && upperCell === null && !keyframeChanged) return null;
     lowerFrame = cell ?? lowerFrame;
     upperFrame = upperCell ?? upperFrame;
     if (!needsRaster) {

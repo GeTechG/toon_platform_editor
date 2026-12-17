@@ -148,6 +148,25 @@ import {
   type ResolvedStroke,
 } from '../model/operations';
 import {
+  clearLayerKeyframes,
+  cloneKeyframe,
+  compensatePivotMove,
+  evaluateLayerKeyframes,
+  findKeyframe,
+  governingKeyframeTick,
+  hasKeyframe,
+  IDENTITY_KEYFRAME,
+  keyframeFromEvaluated,
+  moveLayerKeyframe,
+  nextKeyframeTick,
+  prevKeyframeTick,
+  removeLayerKeyframe,
+  setKeyframeEase,
+  setLayerKeyframe,
+  type EvaluatedKeyframe,
+} from '../model/keyframes';
+import type { KeyframeEase, LayerKeyframe } from '../format/types';
+import {
   exposurePack,
   moveExposurePack,
   type ExposurePack,
@@ -600,6 +619,14 @@ export class EditorState {
   /** Layer the next stroke goes into; UI state, not part of the document. */
   activeLayer = $state(0);
   playing = $state(false);
+  /** Studio editing mode: `'draw'` (untransformed sheet, drawing tools) vs `'animate'` (layer keyframes, no drawing). */
+  mode = $state<'draw' | 'animate'>('draw');
+  /** Automatically insert/update a keyframe on `activeFrame` when editing layer transforms in Animate mode. */
+  autoKey = $state(true);
+  /** Preserve X/Y scale ratio while editing scale fields in LayerTransformMenu. */
+  layerTransformLockAspect = $state(false);
+  /** Copied layer keyframe for timeline paste. */
+  keyframeClipboard = $state<LayerKeyframe | null>(null);
   layerMergePending = $state(false);
   /** Frame shown while playback is running. */
   playbackFrame = $state(0);
@@ -2803,7 +2830,9 @@ export class EditorState {
       this.edits = this.edits.slice(0, -1);
       // The drag came back to where it started: no step is left.
       const back = this.doc.layers.every((layer, l) =>
-        layer.opacity === folded.snap.looks[l]?.opacity && layer.blend === folded.snap.looks[l]?.blend);
+        layer.opacity === folded.snap.looks[l]?.opacity
+        && layer.blend === folded.snap.looks[l]?.blend
+        && JSON.stringify(layer.keyframes ?? null) === JSON.stringify(folded.snap.looks[l]?.keyframes ?? null));
       if (back) {
         this.touched = true;
         return;
@@ -2812,6 +2841,232 @@ export class EditorState {
     before.looked = true;
     before.redo = this.takeStructure();
     this.pushStructure(before);
+  }
+
+  /** Switches between Draw mode (clean sheet, drawing tools) and Animate mode (layer keyframes, no drawing). */
+  setMode(next: 'draw' | 'animate'): void {
+    if (this.mode === next) return;
+    if (next === 'animate') {
+      if (this.deferForRasterTransform(() => this.setMode('animate'))) return;
+      if (this.deferForTileSurface(() => this.setMode('animate'))) return;
+      if (!this.leaveTransform()) return;
+    }
+    this.mode = next;
+  }
+
+  toggleAnimateMode(): void {
+    this.setMode(this.mode === 'animate' ? 'draw' : 'animate');
+  }
+
+  /** Evaluates the layer's transform & opacity at `frameIndex` (defaults to active layer & displayed frame). */
+  layerKeyframeState(layerIndex = this.activeLayer, frameIndex = this.displayedFrame): EvaluatedKeyframe {
+    const layer = this.doc.layers[layerIndex];
+    return layer ? evaluateLayerKeyframes(layer, frameIndex) : IDENTITY_KEYFRAME;
+  }
+
+  hasKeyframeAt(layerIndex = this.activeLayer, frameIndex = this.activeFrame): boolean {
+    const layer = this.doc.layers[layerIndex];
+    return layer ? hasKeyframe(layer, frameIndex) : false;
+  }
+
+  keyframeAt(layerIndex = this.activeLayer, frameIndex = this.activeFrame): LayerKeyframe | undefined {
+    const layer = this.doc.layers[layerIndex];
+    return layer ? findKeyframe(layer, frameIndex) : undefined;
+  }
+
+  canEditLayerKeyframes(layerIndex = this.activeLayer, announce = false): boolean {
+    const layer = this.doc.layers[layerIndex];
+    if (!layer || this.playing) return false;
+    if (layer.hidden) {
+      if (announce) this.canvasHint = { text: t('canvas.hidden_layer') };
+      return false;
+    }
+    if (this.layerLocked(layerIndex)) {
+      if (announce) this.canvasHint = { text: t('canvas.locked_layer') };
+      return false;
+    }
+    return true;
+  }
+
+  /** Tick that transform/pivot edits currently target (`activeFrame` when `autoKey` is on or on a keyframe; governing keyframe otherwise). */
+  editableKeyframeTick(layerIndex = this.activeLayer, frameIndex = this.activeFrame): number {
+    return this.#targetKeyframeTick(layerIndex, frameIndex);
+  }
+
+  #targetKeyframeTick(layerIndex: number, frameIndex: number): number {
+    const layer = this.doc.layers[layerIndex];
+    if (!layer) return frameIndex;
+    if (this.autoKey || hasKeyframe(layer, frameIndex)) return frameIndex;
+    return governingKeyframeTick(layer, frameIndex) ?? 0;
+  }
+
+  /** Updates the active layer's transform/opacity keyframe (creating one at `activeFrame` when `autoKey` is on). */
+  setActiveLayerTransform(patch: Partial<EvaluatedKeyframe>, merge = false, announce = false): boolean {
+    const layerIndex = this.activeLayer;
+    if (!this.canEditLayerKeyframes(layerIndex, announce)) return false;
+    const targetTick = this.#targetKeyframeTick(layerIndex, this.activeFrame);
+    const layer = this.doc.layers[layerIndex];
+    const base = evaluateLayerKeyframes(layer, targetTick);
+    const next: EvaluatedKeyframe = {
+      x: patch.x ?? base.x,
+      y: patch.y ?? base.y,
+      sx: patch.sx ?? base.sx,
+      sy: patch.sy ?? base.sy,
+      r: patch.r ?? base.r,
+      px: patch.px ?? base.px,
+      py: patch.py ?? base.py,
+      o: patch.o ?? base.o,
+    };
+    const existingEase = findKeyframe(layer, targetTick)?.ease;
+    this.#writeLook((doc) => {
+      setLayerKeyframe(doc.layers[layerIndex], keyframeFromEvaluated(targetTick, next, existingEase));
+    }, merge);
+    return true;
+  }
+
+  /** Moves the active layer's pivot while compensating `(x, y)` so artwork stays put on this tick. */
+  moveActiveLayerPivot(newPx: number, newPy: number, merge = false, announce = false): boolean {
+    const layerIndex = this.activeLayer;
+    if (!this.canEditLayerKeyframes(layerIndex, announce)) return false;
+    const targetTick = this.#targetKeyframeTick(layerIndex, this.activeFrame);
+    const cur = evaluateLayerKeyframes(this.doc.layers[layerIndex], targetTick);
+    const compensated = compensatePivotMove(cur, newPx, newPy);
+    return this.setActiveLayerTransform(compensated, merge, announce);
+  }
+
+  /** Adds or removes a keyframe at `(layerIndex, frameIndex)`. */
+  toggleKeyframeAt(layerIndex = this.activeLayer, frameIndex = this.activeFrame): boolean {
+    if (!this.canEditLayerKeyframes(layerIndex, true)) return false;
+    const layer = this.doc.layers[layerIndex];
+    if (frameIndex < 0 || frameIndex >= layer.frames.length) return false;
+    if (hasKeyframe(layer, frameIndex)) {
+      this.#writeLook((doc) => {
+        removeLayerKeyframe(doc.layers[layerIndex], frameIndex);
+      });
+    } else {
+      const ev = evaluateLayerKeyframes(layer, frameIndex);
+      this.#writeLook((doc) => {
+        setLayerKeyframe(doc.layers[layerIndex], keyframeFromEvaluated(frameIndex, ev));
+      });
+    }
+    return true;
+  }
+
+  removeKeyframeAt(layerIndex: number, frameIndex: number): boolean {
+    if (!this.canEditLayerKeyframes(layerIndex, true)) return false;
+    if (!this.hasKeyframeAt(layerIndex, frameIndex)) return false;
+    this.#writeLook((doc) => {
+      removeLayerKeyframe(doc.layers[layerIndex], frameIndex);
+    });
+    return true;
+  }
+
+  /**
+   * Removes keyframes covered by the current timeline selection (or active
+   * layer + active frame when nothing is spanned) in one undoable step,
+   * without touching drawing frames.
+   */
+  removeSelectedKeyframes(): boolean {
+    if (this.playing) return false;
+    const { layers, from, count } = deleteReach(this.selection, this.activeFrame, this.activeLayer);
+    const targets: { layer: number; tick: number }[] = [];
+    for (const layerIndex of layers) {
+      if (!this.canEditLayerKeyframes(layerIndex, layers.length === 1 && count === 1)) continue;
+      const layer = this.doc.layers[layerIndex];
+      if (!layer) continue;
+      for (let tick = from; tick < from + count; tick++) {
+        if (hasKeyframe(layer, tick)) targets.push({ layer: layerIndex, tick });
+      }
+    }
+    if (targets.length === 0) return false;
+    this.#writeLook((doc) => {
+      for (const { layer, tick } of targets) {
+        removeLayerKeyframe(doc.layers[layer], tick);
+      }
+    });
+    return true;
+  }
+
+  setKeyframeEaseAt(layerIndex: number, frameIndex: number, ease: KeyframeEase | undefined): boolean {
+    if (!this.canEditLayerKeyframes(layerIndex, true)) return false;
+    const layer = this.doc.layers[layerIndex];
+    if (hasKeyframe(layer, frameIndex)) {
+      this.#writeLook((doc) => {
+        setKeyframeEase(doc.layers[layerIndex], frameIndex, ease);
+      });
+      return true;
+    }
+    const targetTick = this.#targetKeyframeTick(layerIndex, frameIndex);
+    if (hasKeyframe(layer, targetTick)) {
+      this.#writeLook((doc) => {
+        setKeyframeEase(doc.layers[layerIndex], targetTick, ease);
+      });
+      return true;
+    }
+    const ev = evaluateLayerKeyframes(layer, targetTick);
+    this.#writeLook((doc) => {
+      setLayerKeyframe(doc.layers[layerIndex], keyframeFromEvaluated(targetTick, ev, ease));
+    });
+    return true;
+  }
+
+  moveKeyframeAt(layerIndex: number, fromTick: number, toTick: number, merge = false): boolean {
+    if (!this.canEditLayerKeyframes(layerIndex, false)) return false;
+    const layer = this.doc.layers[layerIndex];
+    if (fromTick === toTick || !hasKeyframe(layer, fromTick) || toTick < 0 || toTick >= layer.frames.length) {
+      return false;
+    }
+    this.#writeLook((doc) => {
+      moveLayerKeyframe(doc.layers[layerIndex], fromTick, toTick);
+    }, merge);
+    return true;
+  }
+
+  copyKeyframeAt(layerIndex: number, frameIndex: number): boolean {
+    const kf = this.keyframeAt(layerIndex, frameIndex);
+    if (!kf) return false;
+    this.keyframeClipboard = cloneKeyframe(kf);
+    return true;
+  }
+
+  pasteKeyframeAt(layerIndex: number, frameIndex: number): boolean {
+    if (!this.keyframeClipboard || !this.canEditLayerKeyframes(layerIndex, true)) return false;
+    const layer = this.doc.layers[layerIndex];
+    if (frameIndex < 0 || frameIndex >= layer.frames.length) return false;
+    const pasted = cloneKeyframe({ ...this.keyframeClipboard, f: frameIndex });
+    this.#writeLook((doc) => {
+      setLayerKeyframe(doc.layers[layerIndex], pasted);
+    });
+    return true;
+  }
+
+  resetActiveLayerTransform(): boolean {
+    return this.setActiveLayerTransform(IDENTITY_KEYFRAME, false, true);
+  }
+
+  clearActiveLayerKeyframes(layerIndex = this.activeLayer): boolean {
+    if (!this.canEditLayerKeyframes(layerIndex, true)) return false;
+    if (!this.doc.layers[layerIndex]?.keyframes?.length) return false;
+    this.#writeLook((doc) => {
+      clearLayerKeyframes(doc.layers[layerIndex]);
+    });
+    return true;
+  }
+
+  jumpToPrevKeyframe(): boolean {
+    const layer = this.doc.layers[this.activeLayer];
+    const prev = layer ? prevKeyframeTick(layer, this.activeFrame) : undefined;
+    if (prev === undefined) return false;
+    this.selectFrame(prev);
+    return true;
+  }
+
+  jumpToNextKeyframe(): boolean {
+    const layer = this.doc.layers[this.activeLayer];
+    const next = layer ? nextKeyframeTick(layer, this.activeFrame) : undefined;
+    if (next === undefined) return false;
+    this.selectFrame(next);
+    return true;
   }
 
   /** Locks a layer against new edits, or frees it; desk state, kept in the draft. */
@@ -2948,21 +3203,26 @@ export class EditorState {
 
   /** Whether onion-skin layers should currently render. */
   get showOnionSkin(): boolean {
-    return onionSkinVisible(this.onionSkin, this.playing, this.tool);
+    return onionSkinVisible(this.onionSkin, this.playing, this.mode === 'animate' ? 'pencil' : this.tool);
   }
 
   /** Onion layers for the canvas: fading neighbors, or Tonio's visited frames. */
   get onionSkinLayers(): OnionLayer[] {
-    // The neighbours are the active layer's drawings: over a pause the onion
-    // shows the drawings around the one it continues, not the pause itself.
+    // In Draw mode neighbours follow the active layer's drawings (holds do not
+    // ghost themselves). In Animate mode transforms interpolate per tick even
+    // across a single held drawing, so neighbours step by frame ticks.
     const frames = this.doc.layers[this.activeLayer]?.frames ?? [];
     if (this.ux.onionMode === 'sides') {
-      return onionByDrawings(frames, this.activeFrame, (active, count) => onionSideLayers(active, count, this.settings.onion));
+      return this.mode === 'animate'
+        ? onionSideLayers(this.activeFrame, frames.length, this.settings.onion)
+        : onionByDrawings(frames, this.activeFrame, (active, count) => onionSideLayers(active, count, this.settings.onion));
     }
     return this.ux.onionMode === 'history'
       ? onionHistoryLayers(this.visitedFrames, this.activeFrame, frameCount(this.doc))
-      : onionByDrawings(frames, this.activeFrame, (active, count) =>
-        onionLayers(active, count, ONION_SKIN_ALPHAS, this.ux.onionSides));
+      : this.mode === 'animate'
+        ? onionLayers(this.activeFrame, frames.length, ONION_SKIN_ALPHAS, this.ux.onionSides)
+        : onionByDrawings(frames, this.activeFrame, (active, count) =>
+          onionLayers(active, count, ONION_SKIN_ALPHAS, this.ux.onionSides));
   }
 
   /**
@@ -3275,6 +3535,7 @@ export class EditorState {
     this.lastVectorTool = 'pencil';
     this.lastRasterTool = null;
     this.playing = false;
+    this.mode = 'draw';
     this.playbackFrame = 0;
     this.undone = [];
     this.rasterRedo = [];

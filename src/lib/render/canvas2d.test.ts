@@ -945,3 +945,24 @@ describe('a stroke placed by a matrix', () => {
     }
   });
 });
+
+describe('layer keyframes in Canvas2DFrameRenderer', () => {
+  it('applies interpolated transform matrix and skips zeroScale / zero-opacity layers', () => {
+    const tool: ToolDescriptor = { kind: 'pencil', geometry: 'line', width: 32, color: '#000000' };
+    const doc = docOf([tool], [{ strokes: [{ points: [0, 0, 100, 0], tool_id: 0 }] }, { strokes: [] }, { strokes: [] }]);
+    doc.layers[0].frames[1] = null;
+    doc.layers[0].frames[2] = null;
+    doc.layers[0].keyframes = [{ f: 0, x: 0 }, { f: 2, x: 800, sx: 20000 }];
+
+    const ctx = new RecordingCtx();
+    new Canvas2DFrameRenderer().render(doc, 1, ctx, { scale: 0.25, dpr: 1 });
+    // At tick 1: x = 400, sx = 1.5, sy = 1 around center (2400, 1200) -> e = 2400 + 400 - 1.5*2400 = -800; k=0.25 -> a=0.375, e=-200
+    expect(ctx.log).toContain('setTransform(0.375,0,0,0.25,-200,0)');
+
+    // Zero scale skips painting strokes cleanly.
+    doc.layers[0].keyframes = [{ f: 0, sx: 0 }];
+    const zeroCtx = new RecordingCtx();
+    new Canvas2DFrameRenderer().render(doc, 0, zeroCtx, { scale: 0.25, dpr: 1 });
+    expect(zeroCtx.log.some((entry) => entry === 'stroke()')).toBe(false);
+  });
+});

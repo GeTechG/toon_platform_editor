@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolveCell } from '../model/cells';
+  import { layerKeyframeStamp } from '../model/keyframes';
   import type { ToonDocument } from '../format/types';
   import { Canvas2DFrameRenderer, type Canvas2DLike } from '../render/canvas2d';
   import { cellStamp, fitThumb } from './thumb-size';
@@ -51,7 +52,8 @@
     for (const layer of doc.layers) {
       const cell = frameIndex < layer.frames.length ? resolveCell(layer, frameIndex) : undefined;
       stamp = (Math.imul(stamp, 31) + (layer.hidden || !cell ? -1 : cellStamp(cell))) | 0;
-      if (!layer.hidden && (layer.opacity !== undefined || layer.blend)) looks += `${layer.opacity ?? ''}/${layer.blend ?? ''},`;
+      const kf = layer.hidden ? '' : layerKeyframeStamp(layer, frameIndex);
+      if (!layer.hidden && (layer.opacity !== undefined || layer.blend || kf)) looks += `${layer.opacity ?? ''}/${layer.blend ?? ''}/${kf},`;
       else looks += ',';
     }
     const cells = `${stamp}:${looks}:${box.w}x${box.h}`;

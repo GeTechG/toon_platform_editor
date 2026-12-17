@@ -18,6 +18,7 @@ import {
   MAX_FRAMES,
   STROKE_WEIGHT,
   CELL_WEIGHT,
+  KEYFRAME_WEIGHT,
   SCHEMA_VERSION,
   STROKE_COORD_MAX,
   STROKE_COORD_MIN,
@@ -25,6 +26,12 @@ import {
 import { opacityOf } from '../format/types';
 import type { BlendMode, Cell, Layer, RasterCel, Stroke, Frame, ToonDocument, ToolDescriptor } from '../format/types';
 import { cellHasInk, keyOf, resolveCell } from './cells';
+import {
+  shiftKeyframesOnCopy,
+  shiftKeyframesOnInsert,
+  shiftKeyframesOnMove,
+  shiftKeyframesOnRemove,
+} from './keyframes';
 
 /**
  * A write the format has no room for: the frame's stroke limit. Still a
@@ -227,6 +234,7 @@ function insertEmptyFrame(doc: ToonDocument, at: number): number {
   // Put inside a pause, the new drawing is what the rest of the pause shows.
   for (const layer of doc.layers) {
     layer.frames.splice(at, 0, emptyFrame());
+    shiftKeyframesOnInsert(layer, at, 1);
   }
   return at;
 }
@@ -239,7 +247,8 @@ function insertEmptyFrame(doc: ToonDocument, at: number): number {
 export function removeFrame(doc: ToonDocument, index: number, count = 1): void {
   assertFrameIndex(doc, index);
   assertFrameIndex(doc, index + count - 1);
-  const all = count >= frameCount(doc);
+  const total = frameCount(doc);
+  const all = count >= total;
   for (const layer of doc.layers) {
     if (all) {
       layer.frames.splice(1);
@@ -247,6 +256,7 @@ export function removeFrame(doc: ToonDocument, index: number, count = 1): void {
     } else {
       takeCells(layer.frames, index, count);
     }
+    shiftKeyframesOnRemove(layer, index, count, total);
   }
 }
 
@@ -263,6 +273,7 @@ export function moveFrames(doc: ToonDocument, from: number, count: number, to: n
   assertFrameIndex(doc, to + count - 1);
   for (const layer of doc.layers) {
     layer.frames.splice(to, 0, ...takeCells(layer.frames, from, count));
+    shiftKeyframesOnMove(layer, from, count, to);
   }
 }
 
@@ -283,6 +294,7 @@ export function copyFrames(doc: ToonDocument, from: number, count: number, to: n
     const copies = structuredClone(layer.frames.slice(from, from + count));
     if (copies[0] === null) copies[0] = shownCopy(layer.frames, from);
     layer.frames.splice(to, 0, ...copies);
+    shiftKeyframesOnCopy(layer, from, count, to);
   }
 }
 
@@ -607,6 +619,7 @@ export function documentWeight(doc: ToonDocument): number {
       // A continuation weighs nothing: a pause never did.
       if (frame) total += CELL_WEIGHT + strokesWeight(frame.strokes);
     }
+    if (layer.keyframes) total += layer.keyframes.length * KEYFRAME_WEIGHT;
   }
   return total;
 }

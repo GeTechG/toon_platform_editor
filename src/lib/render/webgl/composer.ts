@@ -10,8 +10,9 @@
 import { FIXED_POINT_SCALE } from '../../format/constants';
 import { opacityOf, type BlendMode, type Frame, type ToolDescriptor } from '../../format/types';
 import { resolveCell } from '../../model/cells';
+import { hasAnyKeyframes } from '../../model/keyframes';
 import { STAMP_BOUNDS_WIDTHS } from '../../tools/pixel';
-import { hasLook, renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from '../canvas2d';
+import { hasLook, layerLookAt, renderLayersStacked, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from '../canvas2d';
 import { extendsFlatRun, hasInteriorPaint, isEraserTool, isFilledLineTool, isFlatPaint, resolveTool, sameFlatPaint } from '../dispatch';
 import type { FrameScene, GhostFrame, LiveLine } from '../frame-compose';
 import type { SheetComposer, SamplePixelRequest, StagePresentParams, StraightRgba } from '../sheet-composer';
@@ -270,6 +271,21 @@ function sameStrokeList(a: readonly unknown[] | undefined, b: readonly unknown[]
   return true;
 }
 
+function composeAffine(a: readonly number[], b: readonly number[]): readonly number[] {
+  return [
+    a[0] * b[0] + a[2] * b[1],
+    a[1] * b[0] + a[3] * b[1],
+    a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3],
+    a[0] * b[4] + a[2] * b[5] + a[4],
+    a[1] * b[4] + a[3] * b[5] + a[5],
+  ];
+}
+
+function transformKey(m: readonly number[] | undefined | null): string {
+  return m ? m.map((v) => Math.round(v * 10000)).join(':') : '';
+}
+
 /**
  * Studio WebGL2 SheetComposer.
  * Owns one context's programs, atlas, working targets, retained layer/ghost/playback
@@ -332,6 +348,7 @@ export class WebGL2SheetComposer implements SheetComposer {
   #aboveComplete = false;
   #stackValid = false;
   #stale = true;
+  #applyKeyframes = true;
   #sheetW = 0;
   #sheetH = 0;
   #lastScene: FrameScene | null = null;
@@ -481,7 +498,7 @@ export class WebGL2SheetComposer implements SheetComposer {
           return this.#presentFlatPlayback(scene, present, playbackKey.key, this.#playbackCanvas);
         }
         this.#budget.reserveWorking(plan.workingBytes);
-      } else if (ordinary) {
+      } else if (ordinary && !((scene.applyKeyframes ?? true) && hasAnyKeyframes(scene.doc.layers))) {
         const cells = this.#playbackCells ??= PlaybackCellTextures.open(this.#gl, this.#budget);
         if (cells) {
           this.#flatPresented = null;
@@ -504,11 +521,13 @@ export class WebGL2SheetComposer implements SheetComposer {
 
     // 4. Rebuild committed stack if stale or resized.
     this.#lastScene = scene;
-    if (this.#stale || this.#sheetW !== sheetWidth || this.#sheetH !== sheetHeight || !this.#stackValid) {
+    const applyKf = scene.applyKeyframes ?? true;
+    if (this.#stale || this.#sheetW !== sheetWidth || this.#sheetH !== sheetHeight || !this.#stackValid || this.#applyKeyframes !== applyKf) {
       if (!this.#rebuildStack(scene, sheetWidth, sheetHeight)) {
         return false;
       }
       this.#stale = false;
+      this.#applyKeyframes = applyKf;
       this.#sheetW = sheetWidth;
       this.#sheetH = sheetHeight;
       this.#stackValid = true;
@@ -561,10 +580,13 @@ export class WebGL2SheetComposer implements SheetComposer {
     } else {
       const [ctx, layer, mask] = source;
       const { canvas } = ctx;
+      const applyKf = scene.applyKeyframes ?? true;
       const visible: Frame[] = [];
-      const looks: LayerLook[] = [];
-      for (const [index, look] of scene.doc.layers.entries()) {
-        if (look.hidden || look.opacity === 0) continue;
+      const looks: (LayerLook | undefined)[] = [];
+      for (const [index, docLayer] of scene.doc.layers.entries()) {
+        if (docLayer.hidden) continue;
+        const look = layerLookAt(docLayer, scene.frame, scene.doc.width, scene.doc.height, applyKf);
+        if (look?.zeroScale || look?.opacity === 0) continue;
         const cell = this.#cell(scene, index);
         if (!cell?.strokes.length) continue;
         visible.push(cell);
@@ -682,9 +704,11 @@ export class WebGL2SheetComposer implements SheetComposer {
       const layer = scene.doc.layers[layerIdx];
       const cell = this.#cell(scene, layerIdx);
       if (!cell || layer?.hidden || cell.strokes.length === 0) return;
+      const look = layerLookAt(layer, scene.frame, scene.doc.width, scene.doc.height, scene.applyKeyframes ?? true);
+      if (look?.zeroScale || look?.opacity === 0) return;
       this.#clearTarget(slotB, 0, 0, 0, 0);
-      this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false);
-      this.#layChunkOnPick(slotB.tex, applyLook && hasLook(layer) ? layer : undefined, u0, v0, du, dv);
+      this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false, null, look?.transform ?? null);
+      this.#layChunkOnPick(slotB.tex, applyLook && hasLook(look) ? look : undefined, u0, v0, du, dv);
     };
 
     if (raster) {
@@ -1036,22 +1060,32 @@ export class WebGL2SheetComposer implements SheetComposer {
 
   #rebuildStack(scene: FrameScene, w: number, h: number): boolean {
     const layers = scene.doc.layers;
+    const applyKf = scene.applyKeyframes ?? true;
     const below: { cell: Frame; look: LayerLook }[] = [];
     const above: { cell: Frame; look: LayerLook }[] = [];
     for (let l = 0; l < layers.length; l++) {
       const cell = this.#cell(scene, l);
       if (!cell || layers[l].hidden || l === scene.activeLayer) continue;
-      if (l < scene.activeLayer) below.push({ cell, look: layers[l] });
-      else above.push({ cell, look: layers[l] });
+      const look = layerLookAt(layers[l], scene.frame, scene.doc.width, scene.doc.height, applyKf);
+      if (look?.zeroScale || look?.opacity === 0) continue;
+      if (l < scene.activeLayer) below.push({ cell, look: look ?? {} });
+      else above.push({ cell, look: look ?? {} });
     }
 
     // Active layer target (retained if headroom allows, else streamed via slotB during compose).
     const activeCell = this.#cell(scene, scene.activeLayer);
     const ownLayer = layers[scene.activeLayer];
-    this.#activeLook = ownLayer && hasLook(ownLayer) ? { opacity: ownLayer.opacity, blend: ownLayer.blend } : undefined;
-    const activeVisible = activeCell && !ownLayer?.hidden ? activeCell : { strokes: [] };
-    // 4 entries per stroke: points, tool, pressure, rigid lasso `place` matrix.
-    const nextInk = activeVisible.strokes.flatMap((s) => [s.points, scene.tools[s.tool_id], s.pressure, (s as PlacedStroke).place]);
+    const ownLook = ownLayer
+      ? layerLookAt(ownLayer, scene.frame, scene.doc.width, scene.doc.height, applyKf)
+      : undefined;
+    this.#activeLook = ownLook && hasLook(ownLook) ? { opacity: ownLook.opacity, blend: ownLook.blend } : undefined;
+    const activeMatrix = ownLook?.transform ?? null;
+    const activeVisible = activeCell && !ownLayer?.hidden && !ownLook?.zeroScale && ownLook?.opacity !== 0
+      ? activeCell
+      : { strokes: [] };
+    // Prefix with transform signature when non-identity; 4 entries per stroke: points, tool, pressure, rigid lasso `place`.
+    const strokeInk = activeVisible.strokes.flatMap((s) => [s.points, scene.tools[s.tool_id], s.pressure, (s as PlacedStroke).place]);
+    const nextInk = activeMatrix ? [transformKey(activeMatrix), ...strokeInk] : strokeInk;
 
     // Phase 1: Acquire/reuse ALL stack targets (`active`, `below`, `above`) BEFORE
     // submitting any rasterization draws, so a single pre-draw `gl.getError()`
@@ -1067,11 +1101,11 @@ export class WebGL2SheetComposer implements SheetComposer {
       this.#budget.touch('layer:active');
     }
 
-    // Below / above chunked layers keyed by exact stroke + look identity.
+    // Below / above chunked layers keyed by exact stroke + look + transform identity.
     const inkOfGroup = (list: { cell: Frame; look: LayerLook }[]): unknown[] => {
       const sig: unknown[] = [w, h, scene.viewport.scale, scene.viewport.dpr];
       for (const item of list) {
-        sig.push(item.look.opacity, item.look.blend, item.cell.strokes.length);
+        sig.push(item.look.opacity, item.look.blend, transformKey(item.look.transform), item.cell.strokes.length);
         for (const s of item.cell.strokes) {
           sig.push(s.points, scene.tools[s.tool_id], s.pressure, (s as PlacedStroke).place);
         }
@@ -1108,9 +1142,11 @@ export class WebGL2SheetComposer implements SheetComposer {
     // Phase 2: Rasterize into the already-validated stack targets.
     if (this.#activeTex) {
       if (!sameStrokeList(this.#activeInk, nextInk)) {
-        // Incremental append fast path when strokes were only appended at the end.
+        // Incremental append fast path when strokes were only appended at the end (identity layer only).
         const prev = this.#activeInk;
-        const canAppend = prev !== undefined
+        const prevTransformed = typeof prev?.[0] === 'string';
+        const canAppend = !activeMatrix && !prevTransformed
+          && prev !== undefined
           && prev.length < nextInk.length
           && prev.every((v, i) => v === nextInk[i])
           && !extendsFlatRun(activeVisible.strokes, prev.length / 4, scene.tools);
@@ -1123,13 +1159,14 @@ export class WebGL2SheetComposer implements SheetComposer {
             false,
           );
         } else if (
-          prev !== undefined
+          !activeMatrix && !prevTransformed
+          && prev !== undefined
           && this.#repaintTaken(this.#activeTex, activeVisible, prev, nextInk, scene, w, h)
         ) {
           // Scissored region undo handled in place.
         } else {
           this.#clearTarget(this.#activeTex, 0, 0, 0, 0);
-          this.#renderCellStrokes(activeVisible, scene.tools, scene.viewport, this.#activeTex, false);
+          this.#renderCellStrokes(activeVisible, scene.tools, scene.viewport, this.#activeTex, false, null, activeMatrix);
         }
         this.#activeInk = nextInk;
       }
@@ -1267,9 +1304,9 @@ export class WebGL2SheetComposer implements SheetComposer {
         const target = plan.targets[idx++];
         this.#clearTarget(target, 0, 0, 0, 0);
         if (entries[i].cell.strokes.length > 0) {
-          this.#renderCellStrokes(entries[i].cell, scene.tools, scene.viewport, target, false);
+          this.#renderCellStrokes(entries[i].cell, scene.tools, scene.viewport, target, false, null, entries[i].look.transform ?? null);
         }
-        out.push({ target, look: entries[i].look, ink: entries[i].cell.strokes.length > 0 });
+        out.push({ target, look: { opacity: entries[i].look.opacity, blend: entries[i].look.blend }, ink: entries[i].cell.strokes.length > 0 });
         i++;
         continue;
       }
@@ -1287,10 +1324,10 @@ export class WebGL2SheetComposer implements SheetComposer {
         anyInk = true;
         const needsIsolate = hasLook(look) || (r > 0 && hasEraser(cell, scene.tools));
         if (!needsIsolate) {
-          this.#renderCellStrokes(cell, scene.tools, scene.viewport, target, false);
+          this.#renderCellStrokes(cell, scene.tools, scene.viewport, target, false, null, look.transform ?? null);
         } else if (this.#slotB) {
           this.#clearTarget(this.#slotB, 0, 0, 0, 0);
-          this.#renderCellStrokes(cell, scene.tools, scene.viewport, this.#slotB, false);
+          this.#renderCellStrokes(cell, scene.tools, scene.viewport, this.#slotB, false, null, look.transform ?? null);
           this.#blitTex(this.#slotB.tex, target, (look.opacity ?? 100) / 100, null, true);
         }
       }
@@ -1307,16 +1344,21 @@ export class WebGL2SheetComposer implements SheetComposer {
     const slotB = this.#slotB!;
     const usePaper = !scene.blend && scene.paper !== undefined && showsBlend(scene);
 
+    const applyKf = scene.applyKeyframes ?? true;
     // Prepare pinned `#under` ghost composite if ghosts are shown (rebuilt only on ghost/stroke change).
     if (hasGhosts && this.#underTex && scene.ghosts) {
-      const ghostInk: unknown[] = [w, h, scene.viewport.scale, scene.viewport.dpr];
+      const ghostInk: unknown[] = [w, h, scene.viewport.scale, scene.viewport.dpr, applyKf];
       for (const g of scene.ghosts.frames) {
         ghostInk.push(g.index, g.alpha, g.tint ?? '');
         for (const l of scene.ghosts.layers) {
           const layer = scene.doc.layers[l];
           const cell = layer && g.index < layer.frames.length ? resolveCell(layer, g.index) : undefined;
           if (!cell || layer.hidden || cell.strokes.length === 0) continue;
-          ghostInk.push(l, cell.strokes.length);
+          const gLook = applyKf
+            ? layerLookAt(layer, g.index, scene.doc.width, scene.doc.height, true)
+            : undefined;
+          if (gLook?.zeroScale) continue;
+          ghostInk.push(l, transformKey(gLook?.transform), cell.strokes.length);
           for (const s of cell.strokes) {
             ghostInk.push(s.points, scene.doc.tools[s.tool_id], s.pressure);
           }
@@ -1362,9 +1404,11 @@ export class WebGL2SheetComposer implements SheetComposer {
         const layer = scene.doc.layers[l];
         const cell = this.#cell(scene, l);
         if (!cell || layer.hidden || cell.strokes.length === 0) continue;
+        const look = layerLookAt(layer, scene.frame, scene.doc.width, scene.doc.height, applyKf);
+        if (look?.zeroScale || look?.opacity === 0) continue;
         this.#clearTarget(slotB, 0, 0, 0, 0);
-        this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false);
-        layLayerTex(slotB.tex, hasLook(layer) ? layer : undefined);
+        this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false, null, look?.transform ?? null);
+        layLayerTex(slotB.tex, hasLook(look) ? look : undefined);
       }
     }
 
@@ -1376,7 +1420,10 @@ export class WebGL2SheetComposer implements SheetComposer {
     // 3. Active layer + live line.
     const activeCell = this.#cell(scene, scene.activeLayer);
     const ownLayer = scene.doc.layers[scene.activeLayer];
-    const activeVisible = activeCell && !ownLayer?.hidden;
+    const ownLook = ownLayer
+      ? layerLookAt(ownLayer, scene.frame, scene.doc.width, scene.doc.height, applyKf)
+      : undefined;
+    const activeVisible = activeCell && !ownLayer?.hidden && !ownLook?.zeroScale && ownLook?.opacity !== 0;
     if (activeVisible) {
       const hasLive = Boolean(scene.live);
       if (this.#activeTex && !hasLive) {
@@ -1390,7 +1437,7 @@ export class WebGL2SheetComposer implements SheetComposer {
         } else if (scene.live?.flat) {
           this.#renderActiveWithLiveFlatCoat(scene.live, activeCell, scene, slotB);
         } else {
-          this.#renderCellStrokes(activeCell, scene.tools, scene.viewport, slotB, false);
+          this.#renderCellStrokes(activeCell, scene.tools, scene.viewport, slotB, false, null, ownLook?.transform ?? null);
           if (scene.live) this.#renderLiveStroke(scene.live, activeCell, scene, slotB);
         }
         layLayerTex(slotB.tex, this.#activeLook);
@@ -1407,9 +1454,11 @@ export class WebGL2SheetComposer implements SheetComposer {
         const layer = scene.doc.layers[l];
         const cell = this.#cell(scene, l);
         if (!cell || layer.hidden || cell.strokes.length === 0) continue;
+        const look = layerLookAt(layer, scene.frame, scene.doc.width, scene.doc.height, applyKf);
+        if (look?.zeroScale || look?.opacity === 0) continue;
         this.#clearTarget(slotB, 0, 0, 0, 0);
-        this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false);
-        layLayerTex(slotB.tex, hasLook(layer) ? layer : undefined);
+        this.#renderCellStrokes(cell, scene.tools, scene.viewport, slotB, false, null, look?.transform ?? null);
+        layLayerTex(slotB.tex, hasLook(look) ? look : undefined);
       }
     }
 
@@ -1458,6 +1507,7 @@ export class WebGL2SheetComposer implements SheetComposer {
     // cells while slotC remains reserved exclusively for flat-coat masks.
     const slotA = this.#slotA!;
     const slotB = this.#slotB!;
+    const applyKf = scene.applyKeyframes ?? true;
     this.#clearTarget(dst, 0, 0, 0, 0);
     for (const ghost of ghosts) {
       this.#clearTarget(slotB, 0, 0, 0, 0);
@@ -1466,13 +1516,18 @@ export class WebGL2SheetComposer implements SheetComposer {
         const layer = scene.doc.layers[l];
         const cell = layer && ghost.index < layer.frames.length ? resolveCell(layer, ghost.index) : undefined;
         if (!cell || layer.hidden || cell.strokes.length === 0) continue;
+        const gLook = applyKf
+          ? layerLookAt(layer, ghost.index, scene.doc.width, scene.doc.height, true)
+          : undefined;
+        if (gLook?.zeroScale) continue;
+        const gMatrix = gLook?.transform ?? null;
         any = true;
         if (hasEraser(cell, scene.doc.tools)) {
           this.#clearTarget(slotA, 0, 0, 0, 0);
-          this.#renderCellStrokes(cell, scene.doc.tools, scene.viewport, slotA, false);
+          this.#renderCellStrokes(cell, scene.doc.tools, scene.viewport, slotA, false, null, gMatrix);
           this.#blitTex(slotA.tex, slotB, 1, null, true);
         } else {
-          this.#renderCellStrokes(cell, scene.doc.tools, scene.viewport, slotB, false);
+          this.#renderCellStrokes(cell, scene.doc.tools, scene.viewport, slotB, false, null, gMatrix);
         }
       }
       if (!any) continue;
@@ -1647,10 +1702,14 @@ export class WebGL2SheetComposer implements SheetComposer {
     dst: TextureTarget,
     opaqueRun: boolean,
     clipRect: readonly [number, number, number, number] | null = null,
+    layerMatrix: readonly number[] | null = null,
   ): void {
     if (cell.strokes.length === 0) return;
     const k = viewport.scale * viewport.dpr;
-    const rasterLevel = k * FIXED_POINT_SCALE;
+    const scaleBoost = layerMatrix
+      ? Math.max(1, Math.hypot(layerMatrix[0], layerMatrix[1]), Math.hypot(layerMatrix[2], layerMatrix[3]))
+      : 1;
+    const rasterLevel = k * FIXED_POINT_SCALE * scaleBoost;
 
     // Detect if any stroke in this cell carries a rigid lasso `place` matrix.
     let placeMatrix: readonly number[] | null = null;
@@ -1658,6 +1717,9 @@ export class WebGL2SheetComposer implements SheetComposer {
       const p = (s as PlacedStroke).place;
       if (p) { placeMatrix = p; break; }
     }
+    const effectivePlace = layerMatrix && placeMatrix
+      ? composeAffine(layerMatrix, placeMatrix)
+      : (placeMatrix ?? layerMatrix);
 
     const mask = this.#slotC!;
     let opId = 0;
@@ -1673,7 +1735,7 @@ export class WebGL2SheetComposer implements SheetComposer {
         let end = i + 1;
         while (extendsFlatRun(cell.strokes, end, tools)) end++;
         this.#clearTarget(mask, 0, 0, 0, 0);
-        this.#renderCellStrokes({ strokes: cell.strokes.slice(i, end) }, tools, viewport, mask, true);
+        this.#renderCellStrokes({ strokes: cell.strokes.slice(i, end) }, tools, viewport, mask, true, null, layerMatrix);
         this.#blitTex(mask.tex, dst, tool.opacity / 100, null, true);
         i = end;
         continue;
@@ -1696,12 +1758,15 @@ export class WebGL2SheetComposer implements SheetComposer {
         );
         const opAlpha = opaqueRun ? 1 : (opacityOf(curTool).opacity ?? 100) / 100;
         const matIdx: 0 | 1 = cur.place ? 1 : 0;
-        this.#pushMeshOps(runOps, nextId, mesh, cur, curTool, matIdx, opAlpha, erase, viewport, cur.place ?? null);
+        const strokeMat = cur.place
+          ? (layerMatrix ? composeAffine(layerMatrix, cur.place) : cur.place)
+          : layerMatrix;
+        this.#pushMeshOps(runOps, nextId, mesh, cur, curTool, matIdx, opAlpha, erase, viewport, strokeMat);
         i++;
       }
 
       if (runOps.length > 0) {
-        this.#executePaintOps(runOps, dst, viewport, placeMatrix, clipRect);
+        this.#executePaintOps(runOps, dst, viewport, effectivePlace, clipRect, layerMatrix);
       }
     }
   }
@@ -1776,6 +1841,7 @@ export class WebGL2SheetComposer implements SheetComposer {
     viewport: FrameScene['viewport'],
     placeMatrix: readonly number[] | null,
     clipRect: readonly [number, number, number, number] | null = null,
+    layerMatrix: readonly number[] | null = null,
   ): void {
     const atlas = this.#atlas!;
     const k = viewport.scale * viewport.dpr;
@@ -1783,7 +1849,16 @@ export class WebGL2SheetComposer implements SheetComposer {
     const oy = (viewport.panY ?? 0) * viewport.dpr;
 
     const matrices = this.#matrices;
-    writeAffineMat3(matrices, 0, k, 0, 0, k, ox, oy);
+    if (layerMatrix) {
+      writeAffineMat3(
+        matrices, 0,
+        k * layerMatrix[0], k * layerMatrix[1],
+        k * layerMatrix[2], k * layerMatrix[3],
+        k * layerMatrix[4] + ox, k * layerMatrix[5] + oy,
+      );
+    } else {
+      writeAffineMat3(matrices, 0, k, 0, 0, k, ox, oy);
+    }
     if (placeMatrix) {
       writeAffineMat3(
         matrices, 9,
@@ -1799,7 +1874,7 @@ export class WebGL2SheetComposer implements SheetComposer {
     let i = 0;
     while (i < ops.length) {
       if (ops[i].mode === 'reference') {
-        this.#compositeReferenceOp(ops[i], dst, viewport, clipRect);
+        this.#compositeReferenceOp(ops[i], dst, viewport, clipRect, layerMatrix);
         i++;
         continue;
       }
@@ -2136,6 +2211,7 @@ export class WebGL2SheetComposer implements SheetComposer {
     dst: TextureTarget,
     viewport: FrameScene['viewport'],
     clipRect: readonly [number, number, number, number] | null = null,
+    layerMatrix: readonly number[] | null = null,
   ): void {
     if (typeof document === 'undefined' || !op.refStroke || !op.refTool) return;
     const x0 = Math.max(0, Math.floor(op.minX) - 2);
@@ -2183,6 +2259,10 @@ export class WebGL2SheetComposer implements SheetComposer {
           [renderTool],
           ctx as unknown as Canvas2DLike,
           shiftedViewport,
+          undefined,
+          undefined,
+          undefined,
+          layerMatrix ?? undefined,
         );
         const rgba = ctx.getImageData(0, 0, tw, th).data;
         let anyAlpha = false;

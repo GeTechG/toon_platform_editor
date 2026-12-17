@@ -1,0 +1,14 @@
+{
+  "schema_version": 8,
+  "width": 4800,
+  "height": 2400,
+  "frame_rate": 12,
+  "tools": [],
+  "layers": [
+    {
+      "hidden": false,
+      "keyframes": [{ "f": 3, "x": 8 }],
+      "frames": [{ "strokes": [] }, null, null]
+    }
+  ]
+}

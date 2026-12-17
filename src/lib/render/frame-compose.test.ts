@@ -1013,3 +1013,22 @@ describe('the composer lays each layer with its look', () => {
   });
 });
 
+describe('layer keyframes in FrameComposer', () => {
+  it('respects applyKeyframes=false in Draw mode and applies animated opacity & transform when true', () => {
+    const built = doc(1);
+    built.layers[0].keyframes = [{ f: 0, x: 400, o: 50 }];
+    const { instance } = composer();
+    const drawTarget = new Recorder('draw');
+    instance.compose(drawTarget.ctx, 100, 50, {
+      doc: built, frame: 0, activeLayer: 0, viewport, tools: built.tools, applyKeyframes: false,
+    });
+    expect(drawTarget.log.some((entry) => entry.includes('@0.5'))).toBe(false);
+
+    const animTarget = new Recorder('anim');
+    instance.compose(animTarget.ctx, 100, 50, {
+      doc: built, frame: 0, activeLayer: 0, viewport, tools: built.tools, applyKeyframes: true,
+    });
+    expect(animTarget.log.some((entry) => entry.includes('@0.5'))).toBe(true);
+  });
+});
+

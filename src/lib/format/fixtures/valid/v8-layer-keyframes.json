@@ -1,0 +1,57 @@
+{
+  "schema_version": 8,
+  "width": 4800,
+  "height": 2400,
+  "frame_rate": 12,
+  "tools": [
+    {
+      "kind": "pencil",
+      "geometry": "smooth",
+      "width": 32,
+      "color": "#000000"
+    }
+  ],
+  "layers": [
+    {
+      "hidden": false,
+      "name": "Hero",
+      "keyframes": [
+        {
+          "f": 0,
+          "x": -160,
+          "y": 80,
+          "sx": 12500,
+          "sy": 12500,
+          "r": -4500,
+          "px": 40,
+          "py": -40,
+          "o": 50,
+          "ease": [420, 0, 580, 1000]
+        },
+        {
+          "f": 2,
+          "ease": "hold"
+        },
+        {
+          "f": 4,
+          "x": 320,
+          "r": 9000
+        }
+      ],
+      "frames": [
+        {
+          "strokes": [
+            {
+              "points": [100, 100, 200, 200],
+              "tool_id": 0
+            }
+          ]
+        },
+        null,
+        null,
+        null,
+        null
+      ]
+    }
+  ]
+}

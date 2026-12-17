@@ -131,6 +131,40 @@ function semanticIssues(doc: ToonDocument): ValidationIssue[] {
         message: 'a layer opens with a drawing, not a continuation',
       });
     }
+    if (layer.keyframes) {
+      let prevF = -1;
+      layer.keyframes.forEach((kf, k) => {
+        const base = `/layers/${l}/keyframes/${k}`;
+        if (kf.f >= layer.frames.length) {
+          issues.push({
+            category: 'semantic',
+            path: `${base}/f`,
+            message: `keyframe tick ${kf.f} exceeds layer length ${layer.frames.length}`,
+          });
+        }
+        if (kf.f <= prevF) {
+          issues.push({
+            category: 'semantic',
+            path: `${base}/f`,
+            message: `keyframe tick ${kf.f} must be strictly greater than previous ${prevF}`,
+          });
+        }
+        prevF = kf.f;
+        if (
+          Array.isArray(kf.ease) &&
+          kf.ease[0] === 0 &&
+          kf.ease[1] === 0 &&
+          kf.ease[2] === 1000 &&
+          kf.ease[3] === 1000
+        ) {
+          issues.push({
+            category: 'semantic',
+            path: `${base}/ease`,
+            message: 'linear cubic-bezier [0,0,1000,1000] must be omitted',
+          });
+        }
+      });
+    }
   });
 
   for (const { path, frames } of cells) {

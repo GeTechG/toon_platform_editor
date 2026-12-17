@@ -540,7 +540,7 @@ describe('palm rejection once a pen has touched the sheet', () => {
 
   it('after the pen, one finger pans the sheet instead of drawing', () => {
     const nav = handler('startNavigation');
-    expect(nav).toContain("editor.tool === 'drag' || editor.panHeld || (e.pointerType === 'touch' && editor.penSeen)");
+    expect(nav).toContain("(editor.mode !== 'animate' && editor.tool === 'drag') || editor.panHeld || (e.pointerType === 'touch' && editor.penSeen)");
   });
 
   it('a palm that lands while the pen is busy neither pans nor pinches', () => {
@@ -567,7 +567,7 @@ describe('palm rejection once a pen has touched the sheet', () => {
 describe('the finger left after a pinch', () => {
   it('keeps panning with the hand or after the pen, without lifting', () => {
     const end = handler('endNavigation');
-    expect(end).toMatch(/touches\.size === 1 && \(editor\.tool === 'drag' \|\| editor\.penSeen\)/);
+    expect(end).toMatch(/touches\.size === 1 && \(\(editor\.mode !== 'animate' && editor\.tool === 'drag'\) \|\| editor\.penSeen\)/);
     expect(end).toContain('panning = { pointerId');
   });
 });

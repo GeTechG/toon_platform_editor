@@ -74,6 +74,15 @@
           "description": "How the layer is laid over what lies under it (W3C Compositing). Absent means normal; normal is never stored.",
           "enum": ["multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"]
         },
+        "keyframes": {
+          "description": "Ordered layer transform & opacity keyframes by tick index f. Absent means no animation; empty array is never stored.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/keyframe"
+          }
+        },
         "frames": {
           "description": "One cell per tick; null continues the layer's drawing before it.",
           "type": "array",
@@ -89,6 +98,94 @@
               }
             ]
           }
+        }
+      }
+    },
+    "keyframe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "f"
+      ],
+      "properties": {
+        "f": {
+          "description": "Zero-based tick index along the layer timeline.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99999
+        },
+        "x": {
+          "description": "Horizontal translation in fixed-point document units. 0 is never stored.",
+          "type": "integer",
+          "minimum": -262144,
+          "maximum": 262144,
+          "not": { "const": 0 }
+        },
+        "y": {
+          "description": "Vertical translation in fixed-point document units. 0 is never stored.",
+          "type": "integer",
+          "minimum": -262144,
+          "maximum": 262144,
+          "not": { "const": 0 }
+        },
+        "sx": {
+          "description": "Horizontal scale in basis points (10000 = 100%). 10000 is never stored.",
+          "type": "integer",
+          "minimum": -100000,
+          "maximum": 100000,
+          "not": { "const": 10000 }
+        },
+        "sy": {
+          "description": "Vertical scale in basis points (10000 = 100%). 10000 is never stored.",
+          "type": "integer",
+          "minimum": -100000,
+          "maximum": 100000,
+          "not": { "const": 10000 }
+        },
+        "r": {
+          "description": "Clockwise rotation in hundredths of a degree (9000 = 90 deg). 0 is never stored.",
+          "type": "integer",
+          "minimum": -3600000,
+          "maximum": 3600000,
+          "not": { "const": 0 }
+        },
+        "px": {
+          "description": "Pivot X offset from sheet center in document units. 0 is never stored.",
+          "type": "integer",
+          "minimum": -262144,
+          "maximum": 262144,
+          "not": { "const": 0 }
+        },
+        "py": {
+          "description": "Pivot Y offset from sheet center in document units. 0 is never stored.",
+          "type": "integer",
+          "minimum": -262144,
+          "maximum": 262144,
+          "not": { "const": 0 }
+        },
+        "o": {
+          "description": "Keyframe opacity percent (0-99). 100 is never stored.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99
+        },
+        "ease": {
+          "description": "Segment easing to the next keyframe: 'hold' or cubic-bezier [x1, y1, x2, y2] in milli-units. Absent means linear.",
+          "oneOf": [
+            { "const": "hold" },
+            {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "prefixItems": [
+                { "type": "integer", "minimum": 0, "maximum": 1000 },
+                { "type": "integer", "minimum": -2000, "maximum": 3000 },
+                { "type": "integer", "minimum": 0, "maximum": 1000 },
+                { "type": "integer", "minimum": -2000, "maximum": 3000 }
+              ],
+              "items": false
+            }
+          ]
         }
       }
     },

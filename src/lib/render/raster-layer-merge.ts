@@ -2,6 +2,7 @@ import { FIXED_POINT_SCALE } from '../format/constants';
 import { rasterSheetSize } from '../format/studio-document';
 import type { Cell, Frame, ToonDocument } from '../format/types';
 import { cellHasInk } from '../model/cells';
+import { evaluateLayerKeyframes, resolveLayerRenderState } from '../model/keyframes';
 import { admitsBucketSheet } from '../raster-brushes/memory-tier';
 import { Canvas2DFrameRenderer, type Canvas2DLike } from './canvas2d';
 import { renderRasterFrame } from './raster-images';
@@ -27,21 +28,41 @@ export async function rasterizeLayerMerge(
     if (!ctx || !('getImageData' in ctx)) throw new Error('Canvas is unavailable');
     const target = ctx as unknown as Canvas2DLike;
     const viewport = { scale: 1 / FIXED_POINT_SCALE, dpr: 1, background: null };
-    const layers = doc.layers.slice(upperIndex - 1, upperIndex + 1).map((layer) => ({ ...layer, frames: [] as Cell[] }));
+    const sourceLayers = doc.layers.slice(upperIndex - 1, upperIndex + 1);
+    const layers = sourceLayers.map((layer) => ({ ...layer, frames: [] as Cell[] }));
     const pairDoc = { ...doc, layers };
     const frames: Cell[] = [];
-    for (const pair of pairs) {
+    for (let tick = 0; tick < pairs.length; tick++) {
+      const pair = pairs[tick];
       if (!current()) return undefined;
       if (!pair) {
         frames.push(null);
         continue;
       }
-      if (!pair.some((cell, index) => layers[index].opacity !== 0 && cellHasInk(cell))) {
+      const states = sourceLayers.map((layer) => resolveLayerRenderState(layer, tick, doc.width, doc.height, true));
+      if (!pair.some((cell, index) => !states[index].zeroScale && states[index].opacity > 0 && cellHasInk(cell))) {
         frames.push({ strokes: [] });
         continue;
       }
-      layers[0].frames[0] = pair[0];
-      layers[1].frames[0] = pair[1];
+      for (let i = 0; i < 2; i++) {
+        layers[i].frames[0] = pair[i];
+        if (sourceLayers[i].keyframes?.length) {
+          const ev = evaluateLayerKeyframes(sourceLayers[i], tick);
+          layers[i].keyframes = [{
+            f: 0,
+            x: ev.x,
+            y: ev.y,
+            sx: ev.sx,
+            sy: ev.sy,
+            r: ev.r,
+            px: ev.px,
+            py: ev.py,
+            o: ev.o,
+          }];
+        } else {
+          delete layers[i].keyframes;
+        }
+      }
       await renderRasterFrame(renderer, pairDoc, 0, target, viewport);
       if (!current()) return undefined;
       const pixels = ctx.getImageData(0, 0, width, height).data;

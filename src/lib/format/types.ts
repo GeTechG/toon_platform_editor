@@ -160,6 +160,40 @@ export const BLEND_MODES = [
 export type BlendMode = (typeof BLEND_MODES)[number];
 
 /**
+ * Easing applied to the segment from a keyframe to the next keyframe.
+ * Absent means linear; `'hold'` holds the value until the next keyframe;
+ * a 4-tuple `[x1, y1, x2, y2]` is a cubic Bézier curve in milli-units (`1000 = 1.0`).
+ */
+export type KeyframeEase = 'hold' | readonly [number, number, number, number];
+
+/**
+ * A layer transform & opacity keyframe at tick `f`.
+ * Every field is an integer and defaults are omitted for canonical RFC 8785 JSON.
+ */
+export interface LayerKeyframe {
+  /** Zero-based tick index along the layer timeline (`0 .. layer.frames.length - 1`). */
+  f: number;
+  /** Horizontal translation in fixed-point doc units (×8). Absent means 0. */
+  x?: number;
+  /** Vertical translation in fixed-point doc units (×8). Absent means 0. */
+  y?: number;
+  /** Horizontal scale in basis points (`10000 = 100%`). Absent means 10000. */
+  sx?: number;
+  /** Vertical scale in basis points (`10000 = 100%`). Absent means 10000. */
+  sy?: number;
+  /** Clockwise rotation in centidegrees (`9000 = 90°`). Absent means 0. */
+  r?: number;
+  /** Pivot X offset from sheet center in doc units. Absent means 0. */
+  px?: number;
+  /** Pivot Y offset from sheet center in doc units. Absent means 0. */
+  py?: number;
+  /** Keyframe opacity percent (`0..99`). Absent means 100. */
+  o?: number;
+  /** Segment easing to the next keyframe. Absent means linear. */
+  ease?: KeyframeEase;
+}
+
+/**
  * A layer's cell on one tick: a drawing, or `null` — a continuation, which
  * shows the layer's nearest drawing before it. The first cell of a layer is
  * never a continuation; an empty start is an empty drawing.
@@ -181,6 +215,8 @@ export interface Layer {
   opacity?: number;
   /** How the layer is laid over what lies under it, paper included. Absent — normal, never stored. */
   blend?: BlendMode;
+  /** Ordered transform & opacity keyframes. Absent when none; empty array is never stored. */
+  keyframes?: LayerKeyframe[];
   /** Cells in tick order; every layer of a document has the same length. */
   frames: Cell[];
 }

@@ -251,3 +251,72 @@ describe('tool opacity', () => {
     expect(validateDocument(withTool({ kind: 'eraser', geometry: 'smooth', width: 32, opacity: 50 })).ok).toBe(false);
   });
 });
+
+describe('layer keyframes', () => {
+  function withKeyframes(keyframes: unknown, frames = 6): unknown {
+    const doc = layeredDoc(1, frames) as { layers: Record<string, unknown>[] };
+    doc.layers[0].keyframes = keyframes;
+    return doc;
+  }
+
+  it('accepts valid layer keyframes with integer fields and easing', () => {
+    expect(validateDocument(withKeyframes([
+      { f: 0, x: 160, y: -80, sx: 15000, sy: -10000, r: 4500, px: 40, py: -40, o: 50, ease: [420, 0, 580, 1000] },
+      { f: 3, ease: 'hold' },
+      { f: 5, x: -262144, y: 262144, sx: 0, sy: 100000, r: -3600000, o: 0 },
+    ]))).toEqual({ ok: true, issues: [] });
+  });
+
+  it('rejects empty keyframes array and default values (schema)', () => {
+    expect(validateDocument(withKeyframes([])).ok).toBe(false);
+    for (const bad of [
+      [{ f: 0, x: 0 }],
+      [{ f: 0, y: 0 }],
+      [{ f: 0, px: 0 }],
+      [{ f: 0, py: 0 }],
+      [{ f: 0, sx: 10000 }],
+      [{ f: 0, sy: 10000 }],
+      [{ f: 0, r: 0 }],
+      [{ f: 0, o: 100 }],
+      [{ f: 0, o: -1 }],
+      [{ f: 0, x: 1.5 }],
+      [{ f: 0, extra: 1 }],
+      [{ f: 0, ease: 'linear' }],
+      [{ f: 0, ease: [0, 0, 1000] }],
+      [{ f: 0, ease: [-1, 0, 500, 1000] }],
+      [{ f: 0, ease: [1001, 0, 500, 1000] }],
+      [{ f: 0, ease: [500, -2001, 500, 1000] }],
+      [{ f: 0, ease: [500, 3001, 500, 1000] }],
+    ]) {
+      const res = validateDocument(withKeyframes(bad));
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.category === 'schema')).toBe(true);
+    }
+  });
+
+  it('rejects out-of-range f, unsorted/duplicate f, and linear bezier tuple (semantic)', () => {
+    const outOfBounds = validateDocument(withKeyframes([{ f: 6, x: 8 }], 6));
+    expect(outOfBounds.ok).toBe(false);
+    expect(outOfBounds.issues).toContainEqual(
+      expect.objectContaining({ category: 'semantic', path: '/layers/0/keyframes/0/f' }),
+    );
+
+    const dup = validateDocument(withKeyframes([{ f: 2, x: 8 }, { f: 2, y: 8 }], 6));
+    expect(dup.ok).toBe(false);
+    expect(dup.issues).toContainEqual(
+      expect.objectContaining({ category: 'semantic', path: '/layers/0/keyframes/1/f' }),
+    );
+
+    const unsorted = validateDocument(withKeyframes([{ f: 4, x: 8 }, { f: 2, y: 8 }], 6));
+    expect(unsorted.ok).toBe(false);
+    expect(unsorted.issues).toContainEqual(
+      expect.objectContaining({ category: 'semantic', path: '/layers/0/keyframes/1/f' }),
+    );
+
+    const linearTuple = validateDocument(withKeyframes([{ f: 0, ease: [0, 0, 1000, 1000] }], 6));
+    expect(linearTuple.ok).toBe(false);
+    expect(linearTuple.issues).toContainEqual(
+      expect.objectContaining({ category: 'semantic', path: '/layers/0/keyframes/0/ease' }),
+    );
+  });
+});

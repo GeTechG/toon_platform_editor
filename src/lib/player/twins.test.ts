@@ -48,4 +48,12 @@ describe('двойники кадров', () => {
     expect(frameTwins(doc)).toEqual([0, 1, 2, 1]);
     expect(serializations).toBe(1);
   });
+
+  it('distinguishes frames with identical strokes when keyframe transforms differ', () => {
+    const doc = film([{
+      frames: [{ strokes: [line(1)] }, { strokes: [line(1)] }, { strokes: [line(1)] }],
+    }]);
+    doc.layers[0].keyframes = [{ f: 0 }, { f: 1, x: 80 }, { f: 2 }];
+    expect(frameTwins(doc)).toEqual([0, 1, 0]);
+  });
 });

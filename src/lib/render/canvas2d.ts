@@ -4,9 +4,10 @@
  */
 
 import { resolveCell } from '../model/cells';
+import { resolveLayerRenderState } from '../model/keyframes';
 import { BACKGROUND_COLOR, FIXED_POINT_SCALE } from '../format/constants';
 import { opacityOf } from '../format/types';
-import type { BlendMode, Frame, RasterCel, ToonDocument, ToolDescriptor } from '../format/types';
+import type { BlendMode, Frame, Layer, RasterCel, ToonDocument, ToolDescriptor } from '../format/types';
 import type { FrameRenderer, Viewport } from './contract';
 import { emitGeometry, emitGeometryFrom, isDot, type PathSink } from './smoothing';
 import type { StrokeGeometry } from './smoothing';
@@ -133,13 +134,15 @@ export class Canvas2DFrameRenderer implements FrameRenderer<Canvas2DLike> {
   render(doc: ToonDocument, frameIndex: number, target: Canvas2DLike, viewport: Viewport): void {
     clearToBackground(target, viewport.background);
     const cells: Frame[] = [];
-    const looks: LayerLook[] = [];
+    const looks: (LayerLook | undefined)[] = [];
     for (const layer of doc.layers) {
       // A continuation is drawn as the drawing it shows.
       const cell = layer.frames.length > frameIndex ? resolveCell(layer, frameIndex) : undefined;
       if (!layer.hidden && cell) {
+        const look = layerLookAt(layer, frameIndex, doc.width, doc.height, true);
+        if (look?.zeroScale || look?.opacity === 0) continue;
         cells.push(cell);
-        looks.push(layer);
+        looks.push(look);
       }
     }
     const mask = () => this.#cleared(2, target.canvas.width, target.canvas.height);
@@ -147,7 +150,7 @@ export class Canvas2DFrameRenderer implements FrameRenderer<Canvas2DLike> {
     // erase — draw it straight into the target (identical result, no buffer).
     if (cells.length <= 1 && !cells.some((cell) => hasEraser(cell, doc.tools)) && !looks.some(hasLook)) {
       if (cells.length === 1) {
-        renderStrokesLayer(cells[0], doc.tools, target, viewport, undefined, undefined, mask);
+        renderStrokesLayer(cells[0], doc.tools, target, viewport, undefined, undefined, mask, looks[0]?.transform);
       } else {
         applyDocTransform(target, viewport);
       }
@@ -156,7 +159,7 @@ export class Canvas2DFrameRenderer implements FrameRenderer<Canvas2DLike> {
     const { width, height } = target.canvas;
     // A blend mode is laid over the paper too: the stack is built on the
     // target the paper is on, not in a transparent buffer laid over it.
-    if (viewport.background !== null && looks.some((look) => look.blend)) {
+    if (viewport.background !== null && looks.some((look) => look?.blend)) {
       renderLayersStacked(cells, doc.tools, target, viewport, () => this.#cleared(1, width, height), undefined, looks, true, mask);
       return;
     }
@@ -175,24 +178,29 @@ export class Canvas2DFrameRenderer implements FrameRenderer<Canvas2DLike> {
   ): Promise<void> {
     clearToBackground(target, viewport.background);
     const { width, height } = target.canvas;
-    const layers = doc.layers.filter((layer) => !layer.hidden && layer.opacity !== 0);
-    const frame = viewport.background !== null && layers.some((layer) => layer.blend)
+    const entries: { layer: Layer; look: LayerLook | undefined }[] = [];
+    for (const layer of doc.layers) {
+      if (layer.hidden || frameIndex >= layer.frames.length) continue;
+      const look = layerLookAt(layer, frameIndex, doc.width, doc.height, true);
+      if (look?.zeroScale || look?.opacity === 0) continue;
+      entries.push({ layer, look });
+    }
+    const frame = viewport.background !== null && entries.some((entry) => entry.look?.blend)
       ? undefined : this.#cleared(0, width, height);
     const into = frame?.ctx ?? target;
     const scratch = () => this.#cleared(1, width, height);
     const mask = () => this.#cleared(2, width, height);
-    for (const layer of layers) {
-      if (frameIndex >= layer.frames.length) continue;
+    for (const { layer, look } of entries) {
       const cell = resolveCell(layer, frameIndex);
       if (cell.raster) {
         const image = await load(cell.raster);
         try {
-          drawRasterCel(cell.raster, into, { ...viewport, raster: () => image }, layer);
+          drawRasterCel(cell.raster, into, { ...viewport, raster: () => image }, look);
         } finally {
           image.close();
         }
       } else {
-        renderLayersStacked([cell], doc.tools, into, viewport, scratch, undefined, [layer], true, mask);
+        renderLayersStacked([cell], doc.tools, into, viewport, scratch, undefined, [look], true, mask);
       }
     }
     if (frame) blitLayer(frame.image, target);
@@ -210,10 +218,35 @@ export class Canvas2DFrameRenderer implements FrameRenderer<Canvas2DLike> {
   }
 }
 
-/** What a layer looks like when it is laid: how strongly it shows and how it blends. */
+/** What a layer looks like when it is laid: how strongly it shows, how it blends, and its transform. */
 export interface LayerLook {
   readonly opacity?: number;
   readonly blend?: BlendMode;
+  /** Optional 2D affine matrix `[a, b, c, d, e, f]` in document units. */
+  readonly transform?: readonly number[];
+  /** True when evaluated keyframe scale is zero along either axis. */
+  readonly zeroScale?: boolean;
+}
+
+/** Evaluates a layer's look & transform at `frameIndex` (canonical `undefined` when plain). */
+export function layerLookAt(
+  layer: Pick<Layer, 'opacity' | 'blend' | 'keyframes'>,
+  frameIndex: number,
+  docWidth: number,
+  docHeight: number,
+  applyKeyframes = true,
+): LayerLook | undefined {
+  const state = resolveLayerRenderState(layer, frameIndex, docWidth, docHeight, applyKeyframes);
+  const opacity = state.opacity < 100 ? state.opacity : undefined;
+  if (opacity === undefined && state.blend === undefined && state.matrix === undefined && !state.zeroScale) {
+    return undefined;
+  }
+  return {
+    ...(opacity !== undefined ? { opacity } : {}),
+    ...(state.blend !== undefined ? { blend: state.blend } : {}),
+    ...(state.matrix !== undefined ? { transform: state.matrix } : {}),
+    ...(state.zeroScale ? { zeroScale: true } : {}),
+  };
 }
 
 /** A layer that is not laid plainly: translucent, or with a blend mode. */
@@ -247,16 +280,17 @@ export function renderLayersStacked(
 ): void {
   for (const [index, cell] of cells.entries()) {
     const look = looks?.[index];
+    if (look?.zeroScale || look?.opacity === 0) continue;
     if (cell.raster) {
       drawRasterCel(cell.raster, target, viewport, look);
       continue;
     }
     if (!hasLook(look) && ((index === 0 && !onPaper) || !hasEraser(cell, tools))) {
-      renderStrokesLayer(cell, tools, target, viewport, undefined, paths, mask);
+      renderStrokesLayer(cell, tools, target, viewport, undefined, paths, mask, look?.transform);
       continue;
     }
     const own = apart();
-    renderStrokesLayer(cell, tools, own.ctx, viewport, undefined, paths, mask);
+    renderStrokesLayer(cell, tools, own.ctx, viewport, undefined, paths, mask, look?.transform);
     layLayer(own.image, target, look);
   }
 }
@@ -268,8 +302,8 @@ function drawRasterCel(
   look?: LayerLook,
 ): void {
   const image = viewport.raster?.(cel);
-  if (!image || look?.opacity === 0) return;
-  applyDocTransform(target, viewport);
+  if (!image || look?.opacity === 0 || look?.zeroScale) return;
+  applyDocTransform(target, viewport, look?.transform);
   if (look?.opacity !== undefined) target.globalAlpha = look.opacity / 100;
   if (look?.blend) target.globalCompositeOperation = look.blend;
   target.drawImage(image, cel.x * FIXED_POINT_SCALE, cel.y * FIXED_POINT_SCALE,
@@ -395,13 +429,14 @@ export function renderStrokesLayer(
    */
   paths?: PathKeeper<StrokePaths>,
   makeMask?: () => ScratchLayer,
+  layerTransform?: readonly number[],
 ): void {
   if (frame.raster) {
-    drawRasterCel(frame.raster, target, viewport);
+    drawRasterCel(frame.raster, target, viewport, layerTransform ? { transform: layerTransform } : undefined);
     return;
   }
   let mask: ScratchLayer | undefined;
-  applyDocTransform(target, viewport);
+  applyDocTransform(target, viewport, layerTransform);
   for (let i = 0; i < frame.strokes.length;) {
     const stroke = frame.strokes[i];
     const tool = resolveTool(tools, stroke);
@@ -415,7 +450,7 @@ export function renderStrokesLayer(
       && (target.withOpacityGroup || (target.canvas && typeof target.drawImage === 'function'))) {
       let end = next;
       while (extendsFlatRun(frame.strokes, end, tools)) end++;
-      const draw = (ctx: Canvas2DLike) => renderOpaqueRun(frame.strokes, i, end, tools, ctx, viewport, tint, paths);
+      const draw = (ctx: Canvas2DLike) => renderOpaqueRun(frame.strokes, i, end, tools, ctx, viewport, tint, paths, layerTransform);
       if (target.withOpacityGroup) {
         target.withOpacityGroup(tool.opacity / 100, () => draw(target));
       } else {
@@ -424,7 +459,7 @@ export function renderStrokesLayer(
         mask.ctx.clearRect(0, 0, target.canvas.width, target.canvas.height);
         draw(mask.ctx);
         layLayer(mask.image, target, tool);
-        applyDocTransform(target, viewport);
+        applyDocTransform(target, viewport, layerTransform);
       }
       i = end;
       continue;
@@ -434,7 +469,7 @@ export function renderStrokesLayer(
     const { opacity } = opacityOf(tool);
     if (erase) target.globalCompositeOperation = 'destination-out';
     if (opacity !== undefined) target.globalAlpha = opacity / 100;
-    drawPlacedStroke(stroke, tool, target, viewport, tint, paths);
+    drawPlacedStroke(stroke, tool, target, viewport, tint, paths, layerTransform);
     if (opacity !== undefined) target.globalAlpha = 1;
     if (erase) target.globalCompositeOperation = 'source-over';
     i++;
@@ -444,28 +479,43 @@ export function renderStrokesLayer(
 export function renderOpaqueRun(
   strokes: Frame['strokes'], start: number, end: number, tools: readonly ToolDescriptor[],
   target: Canvas2DLike, viewport: Viewport, tint?: string, paths?: PathKeeper<StrokePaths>,
+  layerTransform?: readonly number[],
 ): void {
-  applyDocTransform(target, viewport);
+  applyDocTransform(target, viewport, layerTransform);
   for (let i = start; i < end; i++) {
-    drawPlacedStroke(strokes[i], resolveTool(tools, strokes[i]), target, viewport, tint, paths);
+    drawPlacedStroke(strokes[i], resolveTool(tools, strokes[i]), target, viewport, tint, paths, layerTransform);
   }
+}
+
+function multiplyAffine(a: readonly number[], b: readonly number[]): readonly number[] {
+  return [
+    a[0] * b[0] + a[2] * b[1],
+    a[1] * b[0] + a[3] * b[1],
+    a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3],
+    a[0] * b[4] + a[2] * b[5] + a[4],
+    a[1] * b[4] + a[3] * b[5] + a[5],
+  ];
 }
 
 function drawPlacedStroke(
   stroke: PlacedStroke, tool: ToolDescriptor, target: Canvas2DLike, viewport: Viewport,
-  tint?: string, paths?: PathKeeper<StrokePaths>,
+  tint?: string, paths?: PathKeeper<StrokePaths>, layerTransform?: readonly number[],
 ): void {
   let scale = viewport.scale * viewport.dpr;
+  const effective = layerTransform && stroke.place
+    ? multiplyAffine(layerTransform, stroke.place)
+    : (stroke.place ?? layerTransform);
   if (stroke.place) {
-    placeTransform(target, viewport, stroke.place);
-    if (isGecko) {
-      const [a, b, c, d] = stroke.place;
-      // The Frobenius norm bounds the largest stretch of the placement.
-      scale *= Math.hypot(a, b, c, d);
-    }
+    placeTransform(target, viewport, effective!);
+  }
+  if (effective && isGecko) {
+    const [a, b, c, d] = effective;
+    // The Frobenius norm bounds the largest stretch of the placement.
+    scale *= Math.hypot(a, b, c, d);
   }
   drawResolvedStroke(target, stroke.points, tool, tint && !isEraserTool(tool) ? tint : toolColor(tool), scale, stroke.pressure, paths);
-  if (stroke.place) applyDocTransform(target, viewport);
+  if (stroke.place) applyDocTransform(target, viewport, layerTransform);
 }
 
 /**
@@ -748,8 +798,12 @@ function clearToBackground(target: Canvas2DLike, background: string | null = BAC
   target.fillRect(0, 0, target.canvas.width, target.canvas.height);
 }
 
-/** Maps document units to device pixels: k = scale × dpr, offset by the pan. */
-export function applyDocTransform(target: Canvas2DLike, viewport: Viewport): void {
+/** Maps document units to device pixels: k = scale × dpr, offset by the pan (and optional layer matrix). */
+export function applyDocTransform(target: Canvas2DLike, viewport: Viewport, layerTransform?: readonly number[]): void {
+  if (layerTransform) {
+    placeTransform(target, viewport, layerTransform);
+    return;
+  }
   const k = viewport.scale * viewport.dpr;
   target.setTransform(k, 0, 0, k, (viewport.panX ?? 0) * viewport.dpr, (viewport.panY ?? 0) * viewport.dpr);
 }

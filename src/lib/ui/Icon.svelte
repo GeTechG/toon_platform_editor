@@ -64,6 +64,12 @@
     | 'save'
     | 'hand'
     | 'transform'
+    | 'diamond'
+    | 'link'
+    | 'unlink'
+    | 'record'
+    | 'reset'
+    | 'rotate'
     | 'lasso'
     | 'jitter'
     | 'note'
@@ -251,6 +257,14 @@
     more: 'M5 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2zM12 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2zM19 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2z',
     // The floppy nobody has held in twenty years and everybody still reads.
     save: 'M4 4h12l4 4v12H4zM8 4v5h7V4M8 20v-7h8v7',
+    // Keyframe diamond marker.
+    diamond: 'M12 4l8 8-8 8-8-8z',
+    // Pro Animate inspector & rail icons.
+    link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+    unlink: 'M18.84 12.25l1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71M5.16 11.75l-1.72 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71M8 2v3M2 8h3M16 19v3M19 16h3',
+    record: 'M12 4a8 8 0 1 0 0 16a8 8 0 0 0 0-16zM12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5z',
+    reset: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5',
+    rotate: 'M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5',
   };
 
   // A name the vocabulary lacks — a plugin tool's `icon: "star"`, a word and

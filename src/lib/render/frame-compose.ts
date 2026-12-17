@@ -16,7 +16,7 @@
 import { resolveCell } from '../model/cells';
 import type { Frame, ToolDescriptor, ToonDocument } from '../format/types';
 import { BufferRing } from '../ui/buffer-ring';
-import { applyDocTransform, blitLayer, hasLook, renderOpaqueRun, layLayer, renderLayersStacked, renderLivePart, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from './canvas2d';
+import { applyDocTransform, blitLayer, hasLook, layerLookAt, renderOpaqueRun, layLayer, renderLayersStacked, renderLivePart, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from './canvas2d';
 import { extendsFlatRun, hasInteriorPaint, isFlatPaint, sameFlatPaint, type FlatPaint } from './dispatch';
 import { CellCache, cellBudget, type Ink } from './cell-cache';
 import type { Viewport } from './contract';
@@ -185,6 +185,22 @@ export interface FrameScene {
    * it; absent, every mode is laid over transparency.
    */
   readonly paper?: string;
+  /**
+   * Whether layer keyframe transforms and animated opacity are applied.
+   * Defaults to `true`; studio Draw mode sets `false` while not playing so
+   * artists draw on an untransformed sheet.
+   */
+  readonly applyKeyframes?: boolean;
+}
+
+function hasTransform(look: LayerLook | undefined): boolean {
+  return Boolean(look?.transform || look?.zeroScale);
+}
+
+function lookSignature(look: LayerLook | undefined): string {
+  if (!look || (!hasLook(look) && !hasTransform(look))) return '';
+  const m = look.transform ? look.transform.map((v) => Math.round(v * 10000)).join(':') : '';
+  return `${look.opacity ?? ''}/${look.blend ?? ''}/${m}/${look.zeroScale ? '0' : ''}`;
 }
 
 /** Part of the stack drawn in one buffer and laid in one blit, with the look of its one layer if it has one. */
@@ -206,7 +222,11 @@ function chunked(cells: readonly Frame[], looks: readonly LayerLook[]): { cells:
   for (const [i, cell] of cells.entries()) {
     const look = looks[i];
     if (look.blend) {
-      groups.push({ cells: [cell], looks: [undefined], look });
+      groups.push({
+        cells: [cell],
+        looks: [look.transform ? { transform: look.transform } : undefined],
+        look: { opacity: look.opacity, blend: look.blend },
+      });
       run = null;
       continue;
     }
@@ -215,7 +235,7 @@ function chunked(cells: readonly Frame[], looks: readonly LayerLook[]): { cells:
       groups.push(run);
     }
     run.cells.push(cell);
-    run.looks.push(hasLook(look) ? look : undefined);
+    run.looks.push(hasLook(look) || hasTransform(look) ? look : undefined);
   }
   return groups;
 }
@@ -303,6 +323,7 @@ export class FrameComposer {
   // needs an origin threaded through the blits, the live tail and the
   // pipette's reads of `layers`; worth it if a low-memory device reloads.
   #stale = true;
+  #applyKeyframes = true;
   #width = 0;
   #height = 0;
   /** Bumped by every rebuild of the stack, so the live buffer knows to start over. */
@@ -406,9 +427,11 @@ export class FrameComposer {
   }
 
   #prepareActive(width: number, height: number, scene: FrameScene): ComposeBuffer {
-    if (this.#stale || this.#width !== width || this.#height !== height) {
+    const applyKf = scene.applyKeyframes ?? true;
+    if (this.#stale || this.#width !== width || this.#height !== height || this.#applyKeyframes !== applyKf) {
       this.#rebuild(scene, width, height);
       this.#stale = false;
+      this.#applyKeyframes = applyKf;
       this.#width = width;
       this.#height = height;
     } else if (this.#active) {
@@ -417,8 +440,11 @@ export class FrameComposer {
       if (nextRev !== this.#activeSurfaceRevision || nextImg !== this.#activeSurfaceImage) {
         const cell = this.#cell(scene, scene.activeLayer);
         const own = scene.doc.layers[scene.activeLayer];
-        const visible = cell && !own?.hidden ? [cell] : [];
-        if (this.#paint(this.#active, visible, scene, width, height)) {
+        const applyKf = scene.applyKeyframes ?? true;
+        const ownLook = own ? layerLookAt(own, scene.frame, scene.doc.width, scene.doc.height, applyKf) : undefined;
+        const visible = cell && !own?.hidden && !ownLook?.zeroScale && ownLook?.opacity !== 0 ? [cell] : [];
+        const activeTransform = ownLook?.transform ? [{ transform: ownLook.transform }] : undefined;
+        if (this.#paint(this.#active, visible, scene, width, height, false, activeTransform)) {
           this.#serial += 1;
         }
       }
@@ -430,8 +456,11 @@ export class FrameComposer {
   directLayerSource(width: number, height: number, scene: FrameScene): CanvasImageSource | undefined {
     const layer = scene.doc.layers[scene.activeLayer];
     const live = scene.live;
+    const activeLook = layer
+      ? layerLookAt(layer, scene.frame, scene.doc.width, scene.doc.height, scene.applyKeyframes ?? true)
+      : undefined;
     if (!layer || layer.hidden
-      || hasLook(layer) || (scene.alpha ?? 1) !== 1 || scene.blend || scene.ghosts
+      || hasLook(activeLook) || hasTransform(activeLook) || (scene.alpha ?? 1) !== 1 || scene.blend || scene.ghosts
       || (scene.paper !== undefined && showsBlend(scene.doc))
       || (live && (!live.incremental || live.paint || live.points || live.flat))) return undefined;
     const active = this.#prepareActive(width, height, scene);
@@ -508,6 +537,7 @@ export class FrameComposer {
   /** Rasterizes the frame into the buffers of the stack. */
   #rebuild(scene: FrameScene, width: number, height: number): void {
     const layers = scene.doc.layers;
+    const applyKf = scene.applyKeyframes ?? true;
     const below: Frame[] = [];
     const belowLooks: LayerLook[] = [];
     const above: Frame[] = [];
@@ -517,12 +547,14 @@ export class FrameComposer {
       if (!cell || layers[l].hidden || l === scene.activeLayer) {
         continue;
       }
+      const look = layerLookAt(layers[l], scene.frame, scene.doc.width, scene.doc.height, applyKf);
+      if (look?.zeroScale || look?.opacity === 0) continue;
       if (l < scene.activeLayer) {
         below.push(cell);
-        belowLooks.push(layers[l]);
+        belowLooks.push(look ?? {});
       } else {
         above.push(cell);
-        aboveLooks.push(layers[l]);
+        aboveLooks.push(look ?? {});
       }
     }
     // Made in this order before anything else: below, active, above.
@@ -550,9 +582,11 @@ export class FrameComposer {
     this.#belowInk = this.#belowChunks.some((c) => c.ink);
     const cell = this.#cell(scene, scene.activeLayer);
     const own = layers[scene.activeLayer];
-    const visible = cell && !own?.hidden ? [cell] : [];
-    this.#activeLook = own && hasLook(own) ? { opacity: own.opacity, blend: own.blend } : undefined;
-    if (this.#paint(this.#active, visible, scene, width, height)) {
+    const ownLook = own ? layerLookAt(own, scene.frame, scene.doc.width, scene.doc.height, applyKf) : undefined;
+    const visible = cell && !own?.hidden && !ownLook?.zeroScale && ownLook?.opacity !== 0 ? [cell] : [];
+    this.#activeLook = ownLook && hasLook(ownLook) ? { opacity: ownLook.opacity, blend: ownLook.blend } : undefined;
+    const activeTransform = ownLook?.transform ? [{ transform: ownLook.transform }] : undefined;
+    if (this.#paint(this.#active, visible, scene, width, height, false, activeTransform)) {
       this.#serial += 1;
     }
   }
@@ -589,8 +623,8 @@ export class FrameComposer {
     looks?: readonly (LayerLook | undefined)[],
   ): boolean {
     const { viewport } = scene;
-    const lookKey = looks?.map((look) => (hasLook(look) ? `${look!.opacity ?? ''}/${look!.blend ?? ''}` : '')).join(',') ?? '';
-    const plain = !looks?.some(hasLook);
+    const lookKey = looks?.map(lookSignature).join(',') ?? '';
+    const plain = !looks?.some((look) => hasLook(look) || hasTransform(look));
     const view = `${width}x${height}@${viewport.scale}:${viewport.dpr}:${viewport.panX ?? 0}:${viewport.panY ?? 0}`;
     // A stroke is its points, its tool and its pressure: an edit in place
     // (the distort brush) swaps the points of a stroke that stays where it was.
@@ -660,7 +694,8 @@ export class FrameComposer {
     // empty one) goes through the cache, so it is kept like any other.
     const grown = (ink[0]?.length ?? 0) - had;
     const mask = () => this.#paintMask(width, height);
-    if (kept && was && !looks?.some(hasLook) && cells.length === 1 && (grown <= 3 * 8 || grown <= had)) {
+    const hasTransformed = Boolean(looks?.some(hasTransform));
+    if (kept && was && !looks?.some(hasLook) && !hasTransformed && cells.length === 1 && (grown <= 3 * 8 || grown <= had)) {
       const strokes = cells[0].strokes;
       const start = had / 3;
       // A matching tail is already translucent on the buffer. Rebuild its coat together.
@@ -692,7 +727,7 @@ export class FrameComposer {
     if (ink.length === 1 && ink[0][0] === RASTER_SURFACE_INK) {
       const liveImg = ink[0][2] as CanvasImageSource | null;
       if (liveImg) {
-        applyDocTransform(buffer.ctx, scene.viewport);
+        applyDocTransform(buffer.ctx, scene.viewport, looks?.[0]?.transform);
         buffer.ctx.drawImage(liveImg, 0, 0, scene.doc.width, scene.doc.height);
       }
       return true;
@@ -703,7 +738,7 @@ export class FrameComposer {
       scratch.clear();
       return scratch;
     };
-    if (this.#cells && !raster) {
+    if (this.#cells && !raster && !hasTransformed) {
       // Each cell from the kept ones, or rasterized into one and kept: a cell
       // in its own buffer is a layer apart, so an eraser cuts only its own.
       const kept = this.#cells;
@@ -1130,13 +1165,21 @@ export class FrameComposer {
     height: number,
   ): { buffer: ComposeBuffer; key: string } | null {
     const raster = scene.ghosts?.raster ?? scene.viewport.raster;
+    const applyKf = scene.applyKeyframes ?? true;
     const cells: Frame[] = [];
+    const ghostLooks: (LayerLook | undefined)[] = [];
     const keys: string[] = [];
     for (const index of layers) {
       const layer = scene.doc.layers[index];
       const cell = layer && frame < layer.frames.length ? resolveCell(layer, frame) : undefined;
       if (cell && !layer.hidden && (cell.raster || cell.strokes.length > 0)) {
+        const evaluated = applyKf
+          ? layerLookAt(layer, frame, scene.doc.width, scene.doc.height, true)
+          : undefined;
+        if (evaluated?.zeroScale) continue;
+        const ghostLook = evaluated?.transform ? { transform: evaluated.transform } : undefined;
         cells.push(cell);
+        ghostLooks.push(ghostLook);
         // The first and the last stroke too: undo one line and draw another,
         // and the cell and its count are what they were. A transform writes
         // fresh strokes (operations.ts `mapStrokes`), so it shows here as well.
@@ -1144,7 +1187,7 @@ export class FrameComposer {
         const ink = cell.raster
           ? `${nodeId(cell.raster)}:${image ? nodeId(image) : ''}`
           : `${cell.strokes.length}:${nodeId(cell.strokes[0])}:${nodeId(cell.strokes[cell.strokes.length - 1])}`;
-        keys.push(`${index}:${nodeId(layer)}:${nodeId(cell)}:${ink}`);
+        keys.push(`${index}:${nodeId(layer)}:${nodeId(cell)}:${ink}:${lookSignature(ghostLook)}`);
       }
     }
     if (cells.length === 0) {
@@ -1159,7 +1202,8 @@ export class FrameComposer {
     }
     // Layer by layer through the scratch, as the stack is: an eraser on one
     // layer must not cut the line of the layer under it in the ghost either.
-    this.#paint(buffer, cells, { ...scene, viewport, tools: scene.doc.tools }, width, height, true);
+    const anyGhostTransform = ghostLooks.some(hasTransform);
+    this.#paint(buffer, cells, { ...scene, viewport, tools: scene.doc.tools }, width, height, true, anyGhostTransform ? ghostLooks : undefined);
     if (tint) {
       // Over what is there only: the lines take the colour and keep their alpha.
       const ctx = buffer.ctx;

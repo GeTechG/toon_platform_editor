@@ -333,6 +333,8 @@ export function studioCommands(tools: readonly ToolKeys[]): Command[] {
     held('add-layer-before', 'Ctrl+Shift+a', 'Ctrl+Shift+F7'),
     held('delete-layer', 'Shift+Delete', 'Shift+Backspace'),
     once('onion', 'k'),
+    once('toggle-animate-mode', 'i'),
+    once('toggle-keyframe', 'Shift+k'),
     once('ruler', 'Alt+r'),
     held('strip-zoom-in', 'Alt++'),
     held('strip-zoom-out', 'Alt+-'),
