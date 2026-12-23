@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { aheadReady, firstUnready, playbackWindow, startNeed, windowFrames } from './playback-window';
+import { aheadReady, firstUnready, playbackWindow, startNeed, windowFrames, windowTwinFrames } from './playback-window';
 
 describe('playbackWindow', () => {
   it('holds as many sheets of 1280×720 as the device memory step allows', () => {
@@ -12,6 +12,13 @@ describe('playbackWindow', () => {
   it('never holds fewer than two frames, however large the sheet', () => {
     expect(playbackWindow(undefined, 20000, 20000)).toBe(2);
   });
+
+  it('uses desktop 128 MB tier when deviceMemory is absent on non-coarse pointers', () => {
+    expect(playbackWindow(undefined, 1280, 720, false)).toBe(36);
+    expect(playbackWindow(undefined, 1280, 720, true)).toBe(18);
+    expect(playbackWindow(undefined, 1280, 1280, false)).toBe(20);
+    expect(playbackWindow(undefined, 1280, 1280, true)).toBe(10);
+  });
 });
 
 describe('windowFrames', () => {
@@ -21,6 +28,28 @@ describe('windowFrames', () => {
 
   it('is the whole film when it fits', () => {
     expect(windowFrames(4, 2, 10)).toEqual([2, 3, 0, 1]);
+  });
+});
+
+describe('windowTwinFrames', () => {
+  it('counts unique twins toward the window so duplicate runs share one slot', () => {
+    const twins = [0, 1, 2, 3, 4, 4, 4, 5, 6];
+    expect(windowTwinFrames(twins, 2, 4)).toEqual([2, 3, 4, 5, 6, 7]);
+  });
+
+  it('wraps around the loop and keeps a shared twin alive across its copies', () => {
+    const twins = [0, 1, 2, 3, 4, 4, 4];
+    expect(windowTwinFrames(twins, 4, 3)).toEqual([4, 5, 6, 0, 1]);
+    expect(windowTwinFrames(twins, 5, 3)).toEqual([5, 6, 0, 1]);
+  });
+
+  it('covers the whole film when unique twins fit inside the window', () => {
+    const twins = [0, 0, 1, 1, 2, 2, 0, 0];
+    expect(windowTwinFrames(twins, 3, 3)).toEqual([3, 4, 5, 6, 7, 0, 1, 2]);
+  });
+
+  it('returns an empty list for an empty film', () => {
+    expect(windowTwinFrames([], 0, 4)).toEqual([]);
   });
 });
 

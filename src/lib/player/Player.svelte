@@ -9,8 +9,10 @@
   import { Canvas2DFrameRenderer, type Canvas2DLike } from '../render/canvas2d';
   import { renderDensity, sheetRaster } from '../ui/viewport';
   import { FrameCache } from './frame-cache';
+  import { CompressedFrameCache, compressedFrameBudget } from './compressed-cache';
   import { canWarmApart, warmApart, warmCrew, type Crew } from './warm';
-  import { aheadReady, firstUnready, playbackWindow, startNeed, windowFrames } from '../render/playback-window';
+  import { aheadReady, firstUnready, playbackWindow, startNeed, windowFrames, windowTwinFrames } from '../render/playback-window';
+  import { detectedCoarsePointer } from '../render/cell-cache';
   import { frameTwins } from './twins';
   import { LoopPlayer } from './player';
   import { playLength, replayAt, replayEnded, replayStart } from './replay';
@@ -40,6 +42,10 @@
    */
   function prefersReducedMotion(): boolean {
     return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function deviceMemoryGb(): number | undefined {
+    return typeof navigator === 'undefined' ? undefined : (navigator as { deviceMemory?: number }).deviceMemory;
   }
 
   let {
@@ -80,10 +86,11 @@
   const still = $derived(stills(doc));
   const view = $derived(still.film);
   const mixed = $derived(hasRasterLayers(view));
-  const mixedTwins = $derived(mixed ? frameTwins(view) : []);
   // A one-frame drawing is replayed stroke by stroke: then the "frames" below
   // are its strokes and the rate is the replay's own.
   const length = $derived(playLength(view));
+  const twins = $derived(length.replay ? [] : frameTwins(view));
+  const uniqueCount = $derived(twins.filter((twin, index) => twin === index).length);
   const total = $derived(length.frames);
   const fps = $derived(length.fps);
   // Time is ticks: a held frame stays on screen its ticks, and the track
@@ -153,11 +160,7 @@
    */
   const windowSize = $derived(!mixed && audioSrc && audioSync
     ? Infinity
-    : playbackWindow(
-      typeof navigator === 'undefined' ? undefined : (navigator as { deviceMemory?: number }).deviceMemory,
-      raster.width,
-      raster.height,
-    ));
+    : playbackWindow(deviceMemoryGb(), raster.width, raster.height, detectedCoarsePointer()));
   /**
    * Whether the page shows the bitmap at twice its size or more: then its
    * pixels are shown as they are. The density capped like the editor's; the
@@ -170,7 +173,7 @@
   const bitmapHeight = $derived(raster.height);
 
   function cached(index: number): ImageData | undefined {
-    return cache.get(mixedTwins[index] ?? index);
+    return cache.get(twins[index] ?? index);
   }
 
   /** One frame of the show — a frame of the film or a step of the replay. */
@@ -252,12 +255,19 @@
     const size = windowSize;
     // Frames shown a second, the held ones counted by their ticks.
     const playRate = (fps * total) / timing.total;
-    // A frame held by copying it is rasterized once, and its copies are
-    // given the same pixels.
-    const twins = frameTwins(view);
+    // A frame held by copying it is rasterized once, and its copies share
+    // the same twin slot in the cache.
+    const filmTwins = twins;
+    const own = uniqueCount;
+    const fitsAll = own <= size;
+    const windowFor = (from: number): number[] =>
+      fitsAll ? windowFrames(total, from, total) : windowTwinFrames(filmTwins, from, size);
+    const compressed = !fitsAll
+      ? new CompressedFrameCache<Blob>(compressedFrameBudget(deviceMemoryGb(), detectedCoarsePointer()))
+      : undefined;
     const asked = new Set<number>();
     const arrivals: number[] = [];
-    const has = (index: number): boolean => cache.get(index) !== undefined;
+    const has = (index: number): boolean => cache.get(filmTwins[index] ?? index) !== undefined;
     const measured = (): number | undefined => arrivals.length < 2
       ? undefined
       : ((arrivals.length - 1) * 1000) / Math.max(1, arrivals[arrivals.length - 1] - arrivals[0]);
@@ -265,7 +275,7 @@
     const settle = (): void => {
       if (live) return;
       const ahead = aheadReady(has, total, untrack(() => current) % total);
-      const need = startNeed({ total, window: size, playRate, rasterRate: measured() });
+      const need = fitsAll ? total : startNeed({ total, window: size, playRate, rasterRate: measured() });
       warmed = Math.min(1, ahead / need);
       if (!ready && ahead >= need) {
         ready = true;
@@ -274,20 +284,20 @@
     };
     /** The frame to rasterize next: one of the window not held or asked for yet. */
     const pick = (): number | null => {
-      for (const index of windowFrames(total, untrack(() => current) % total, size)) {
-        const twin = twins[index] ?? index;
-        if (has(index) || asked.has(twin)) continue;
+      for (const index of windowFor(untrack(() => current) % total)) {
+        const twin = filmTwins[index] ?? index;
+        if (cache.get(twin) !== undefined || asked.has(twin)) continue;
         asked.add(twin);
         return twin;
       }
       return null;
     };
-    const hold = (index: number, frame: ImageData): void => {
-      asked.delete(index);
+    const hold = (twin: number, frame: ImageData): void => {
+      asked.delete(twin);
       arrivals.push(performance.now());
       if (arrivals.length > 8) arrivals.shift();
-      for (const [copy, twin] of twins.entries()) {
-        if (twin === index) cache.put(copy, frame);
+      if (fitsAll || windowFor(untrack(() => current) % total).some((index) => (filmTwins[index] ?? index) === twin)) {
+        cache.put(twin, frame);
       }
       settle();
     };
@@ -338,6 +348,7 @@
       crew = null;
       // What a fallen crew had been asked for is the page's to draw.
       asked.clear();
+      compressed?.clear();
       timer ??= setTimeout(warm, 0);
     };
     wake = () => {
@@ -352,7 +363,6 @@
         throw new Error('no workers here');
       }
       cache.fit(view, raster.width, raster.height);
-      const own = twins.filter((twin, index) => twin === index).length;
       crew = warmApart(
         view,
         warmCrew(navigator.hardwareConcurrency, Math.min(own, size)),
@@ -363,6 +373,30 @@
           hold(index, frame);
         },
         onPage,
+        undefined,
+        compressed
+          ? {
+            compressed: {
+              width: raster.width,
+              height: raster.height,
+              cache: compressed,
+              canEncode: () => untrack(() => shown),
+              pickEncode: (eligible) => {
+                for (const index of windowFor(untrack(() => current) % total)) {
+                  const twin = filmTwins[index] ?? index;
+                  if (!eligible(twin)) continue;
+                  const frame = cache.get(twin);
+                  if (frame) return { index: twin, frame };
+                }
+                return null;
+              },
+            },
+            onDecodeFail: (index) => {
+              if (gone) return;
+              asked.delete(index);
+            },
+          }
+          : undefined,
       );
     } catch {
       onPage();
@@ -375,6 +409,7 @@
       scratch.width = 0;
       scratch.height = 0;
       cache.clear();
+      compressed?.clear();
     };
   });
 
@@ -401,7 +436,7 @@
     if (target >= total) return;
     const source = readRaster;
     const starts = still.starts;
-    const keep = mixedTwins;
+    const keep = twins;
     const { width, height, level } = raster;
     const wantsNext = playing;
     void rasterRetry;
@@ -489,7 +524,9 @@
     void playing;
     if (mixed || length.replay || live || frame >= total) return;
     untrack(() => {
-      if (total > windowSize) cache.trim(windowFrames(total, frame, windowSize));
+      if (uniqueCount > windowSize) {
+        cache.trim(windowTwinFrames(twins, frame, windowSize).map((index) => twins[index] ?? index));
+      }
       wake();
     });
   });

@@ -268,15 +268,25 @@ export class CellCache {
 
 const MB = 1024 * 1024;
 
+/** Detects whether the primary input pointer is coarse (touch), when available. */
+export function detectedCoarsePointer(): boolean | undefined {
+  return typeof matchMedia === 'function' ? matchMedia('(pointer: coarse)').matches : undefined;
+}
+
 /**
  * The budget for kept cells on a device of `deviceMemory` GB, as the browser
  * reports it (`navigator.deviceMemory`, Chrome only and never above 8): the
  * more memory, the more of a long drawing stays rasterized (owner,
- * 2026-11-14). Where it is not told — Safari, Firefox — the 64 MB a phone is
- * safe with.
+ * 2026-11-14). Where it is not told — Safari, Firefox, Waterfox — desktop
+ * browsers (`coarsePointer === false`) get 128 MB, while touch devices and
+ * unknown pointers stay at the 64 MB a phone is safe with.
  */
-export function cellBudget(deviceMemory: number | undefined): number {
-  if (deviceMemory !== undefined && deviceMemory >= 8) return 256 * MB;
-  if (deviceMemory !== undefined && deviceMemory >= 4) return 128 * MB;
+export function cellBudget(deviceMemory: number | undefined, coarsePointer?: boolean): number {
+  if (deviceMemory !== undefined) {
+    if (deviceMemory >= 8) return 256 * MB;
+    if (deviceMemory >= 4) return 128 * MB;
+    return 64 * MB;
+  }
+  if (coarsePointer === false) return 128 * MB;
   return 64 * MB;
 }

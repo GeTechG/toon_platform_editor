@@ -18,7 +18,7 @@ import type { Frame, ToolDescriptor, ToonDocument } from '../format/types';
 import { BufferRing } from '../ui/buffer-ring';
 import { applyDocTransform, blitLayer, hasLook, layerLookAt, renderOpaqueRun, layLayer, renderLayersStacked, renderLivePart, renderStrokesLayer, STUDIO_PATHS, type Canvas2DLike, type LayerLook, type PlacedStroke } from './canvas2d';
 import { extendsFlatRun, hasInteriorPaint, isFlatPaint, sameFlatPaint, type FlatPaint } from './dispatch';
-import { CellCache, cellBudget, type Ink } from './cell-cache';
+import { CellCache, cellBudget, detectedCoarsePointer, type Ink } from './cell-cache';
 import type { Viewport } from './contract';
 import type { StrokeGeometry } from './smoothing';
 import type { DeclarativeLiveStroke } from './sheet-composer';
@@ -48,6 +48,7 @@ export type BufferFactory = () => ComposeBuffer;
  */
 export const CELL_CACHE_BYTES = cellBudget(
   typeof navigator === 'undefined' ? undefined : (navigator as { deviceMemory?: number }).deviceMemory,
+  detectedCoarsePointer(),
 );
 
 export interface ComposerOptions {

@@ -15,14 +15,42 @@ import { cellBudget } from './cell-cache';
 const WINDOW_MIN = 2;
 
 /** How many sheets of `width` × `height` the device's memory step holds. */
-export function playbackWindow(deviceMemory: number | undefined, width: number, height: number): number {
-  return Math.max(WINDOW_MIN, Math.floor(cellBudget(deviceMemory) / (width * height * 4)));
+export function playbackWindow(
+  deviceMemory: number | undefined,
+  width: number,
+  height: number,
+  coarsePointer?: boolean,
+): number {
+  return Math.max(WINDOW_MIN, Math.floor(cellBudget(deviceMemory, coarsePointer) / (width * height * 4)));
 }
 
 /** The frames the window holds: from the one on screen onwards, round the loop. */
 export function windowFrames(total: number, from: number, window: number): number[] {
   const frames: number[] = [];
   for (let step = 0; step < Math.min(total, window); step++) frames.push((from + step) % total);
+  return frames;
+}
+
+/**
+ * The contiguous stretch of frames ahead of `from` round the loop that fits
+ * within `window` unique twin slots. Duplicate copies of a twin share a single
+ * slot, so they stay in the window together without evicting live pixels.
+ */
+export function windowTwinFrames(twins: readonly number[], from: number, window: number): number[] {
+  const total = twins.length;
+  if (total === 0 || window <= 0) return [];
+  const start = ((from % total) + total) % total;
+  const frames: number[] = [];
+  const seen = new Set<number>();
+  for (let step = 0; step < total; step++) {
+    const index = (start + step) % total;
+    const twin = twins[index] ?? index;
+    if (!seen.has(twin)) {
+      if (seen.size >= window) break;
+      seen.add(twin);
+    }
+    frames.push(index);
+  }
   return frames;
 }
 

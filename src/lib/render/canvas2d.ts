@@ -26,7 +26,7 @@ import {
 import { emitPressuredOutline, flattenPressured } from './pressure';
 import { RoundTurnSink } from './curve-stroke';
 import { PathKeeper, pathCost } from './path-keeper';
-import { cellBudget } from './cell-cache';
+import { cellBudget, detectedCoarsePointer } from './cell-cache';
 
 /**
  * Subset of CanvasRenderingContext2D used by the renderer.
@@ -561,7 +561,10 @@ export interface StrokePaths {
  * go first.
  */
 export const STUDIO_PATHS = new PathKeeper<StrokePaths>(
-  cellBudget(typeof navigator === 'undefined' ? undefined : (navigator as { deviceMemory?: number }).deviceMemory),
+  cellBudget(
+    typeof navigator === 'undefined' ? undefined : (navigator as { deviceMemory?: number }).deviceMemory,
+    detectedCoarsePointer(),
+  ),
   (paths) => paths.extraBytes ?? 0,
 );
 
