@@ -1056,7 +1056,7 @@
     flex: none;
     display: inline-grid;
     place-items: center;
-    color: var(--onion-ink);
+    color: var(--text-2);
     opacity: 0.48;
   }
   .rename {
@@ -1280,22 +1280,22 @@
   }
   .row.animate-row {
     box-sizing: content-box;
-    padding-bottom: 22px;
+    padding-bottom: 28px;
   }
   .row.animate-row.active::before {
-    bottom: 24px;
+    bottom: 30px;
   }
   .kf-subbar {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    height: 22px;
+    height: 28px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
-    padding: 0 5px 0 34px;
+    gap: 2px;
+    padding: 0 4px;
     border-top: 1px solid var(--hairline-soft);
     background: var(--well);
     color: var(--ink-2);
@@ -1319,8 +1319,8 @@
   .kf-mini {
     display: inline-grid;
     place-items: center;
-    width: 20px;
-    height: 18px;
+    width: 24px;
+    height: 24px;
     padding: 0;
     border: 0;
     border-radius: var(--r-sm);
@@ -1337,7 +1337,7 @@
     color: var(--ink-2);
   }
   .kf-mini-key.active {
-    color: var(--onion-ink);
+    color: var(--accent-ink);
   }
   .kf-mini-key.active :global(svg) {
     fill: currentColor;
@@ -1348,8 +1348,8 @@
       color: var(--ink);
     }
     .kf-mini-key.active:hover:not(:disabled) {
-      background: var(--ghost-2);
-      color: var(--onion-ink);
+      background: var(--accent-wash);
+      color: var(--accent-ink);
     }
   }
   .layer-box {

@@ -6,7 +6,8 @@
   // not what it is.
   import { tick, untrack } from 'svelte';
   import type { Frame, Layer, LayerKeyframe } from '../format/types';
-  import { EASE_PRESETS, easePresetName, previewMovedKeyframes } from '../model/keyframes';
+  import EasePicker from './EasePicker.svelte';
+  import { previewMovedKeyframes } from '../model/keyframes';
   import type { EditorState } from './editor-state.svelte';
   import { cellSize, rowHeight, rowHeightCss } from './thumb-size';
   import { fitZoom, numberEvery, scrollToFrame, stripLevel, stripTabStop, stripTail, stripWindow, wheelOnStrip, zoomAnchor, zoomBy, zoomScroll, ZOOM_MAX, ZOOM_MIN } from './strip-window';
@@ -373,7 +374,7 @@
   $effect(() => {
     const frame = editor.activeFrame;
     const layer = editor.activeLayer;
-    if (editor.playing || editor.settings.continuationTipShown) return;
+    if (editor.mode === 'animate' || editor.playing || editor.settings.continuationTipShown) return;
     const frames = editor.doc.layers[layer]?.frames;
     if (!frames || frames[frame] !== null) return;
     untrack(() => {
@@ -1271,9 +1272,12 @@
     return editor.menuKey(action, editor.ux.quickPalette !== null);
   }
 
-  function run(action: () => void): void {
+  function run(action: (layer: number, frame: number) => void): void {
+    if (!menu) return;
+    // Capture the target before closing invalidates the menu's reactive bindings.
+    const { layer, frame } = menu;
     closeMenu(true);
-    action();
+    action(layer, frame);
   }
 
   function onMenuKey(e: KeyboardEvent): void {
@@ -1555,7 +1559,9 @@
   function onKeyframeLaneDblClick(e: MouseEvent, layerIndex: number): void {
     if (editor.mode !== 'animate' || editor.playing) return;
     if ((e.target as Element)?.closest?.('.kf-diamond')) return;
-    const tick = tickOf(e);
+    // The lane spans the film, unlike the virtualized band canvas.
+    const tick = pointedTick(e.clientX);
+    if (tick < 0 || tick >= frameTotal) return;
     editor.selectLayer(layerIndex);
     editor.selectFrame(tick);
     editor.toggleKeyframeAt(layerIndex, tick);
@@ -1658,7 +1664,7 @@
         }
         if (b.keyframes && b.keyframes.length > 0) {
           const canvasBg = look.getPropertyValue('--canvas').trim() || '#fff';
-          const kfColor = look.getPropertyValue('--onion-ink').trim() || '#134bd6';
+          const kfColor = look.getPropertyValue('--text-2').trim() || '#544b47';
           const y = b.animate ? b.height - 6 : b.height - 4;
           ctx.save();
           if (!b.animate) ctx.globalAlpha = 0.42;
@@ -1696,7 +1702,7 @@
               ctx.lineTo(cx - r, y);
             }
             ctx.closePath();
-            ctx.fillStyle = b.animate && kf.f === b.now ? kfColor : canvasBg;
+            ctx.fillStyle = b.animate && kf.f === b.now ? accent : canvasBg;
             ctx.fill();
             ctx.strokeStyle = kfColor;
             ctx.lineWidth = 1.25;
@@ -1842,6 +1848,7 @@
       bind:this={strip}
       bind:clientWidth={stripWidth}
       style:--gap="{gap}px"
+      style:--film-end="{markAt()}px"
       onpointerdowncapture={onPinchDown}
       onpointerdown={resetSelection}
       onfocusin={(e) => (lastCell = (e.target as HTMLElement).closest('.cell'))}
@@ -2022,6 +2029,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="kf-lane"
+              style:min-width="{markAt()}px"
               class:editable={animateMode}
               class:readonly={!animateMode}
               aria-hidden={!animateMode || editor.playing ? 'true' : undefined}
@@ -2156,6 +2164,34 @@
         <Icon name="trash" size={16} /><span>{span.from === span.to ? t('panel.item.delete_column') : t('panel.item.delete_columns', span)}</span>
       </button>
     {:else}
+    {#if editor.mode === 'animate'}
+      {@const kfLayer = menu.layer}
+      {@const kfFrame = menu.frame}
+      {@const hasKf = editor.hasKeyframeAt(kfLayer, kfFrame)}
+      {@const kfEditable = editor.canEditLayerKeyframes(kfLayer)}
+      <button role="menuitem" disabled={!kfEditable} onclick={() => run((layer, frame) => editor.toggleKeyframeAt(layer, frame))}>
+        <Icon name="diamond" size={16} /><span>{hasKf ? t('keyframes.remove') : t('keyframes.add')}</span>
+      </button>
+      {#if hasKf}
+        <button role="menuitem" onclick={() => run((layer, frame) => editor.copyKeyframeAt(layer, frame))}>
+          <Icon name="copy" size={16} /><span>{t('keyframes.copy')}</span>
+        </button>
+      {/if}
+      {@const transition = editor.keyframeTransitionAt(kfLayer, kfFrame)}
+      {#if transition}
+        <EasePicker menu {...transition} disabled={!kfEditable}
+          onchange={(ease) => {
+            const from = transition.source.f;
+            run((layer) => editor.setKeyframeEaseAt(layer, from, ease));
+          }} />
+      {/if}
+      {#if editor.keyframeClipboard}
+        <button role="menuitem" disabled={!kfEditable} onclick={() => run((layer, frame) => editor.pasteKeyframeAt(layer, frame))}>
+          <Icon name="paste" size={16} /><span>{t('keyframes.paste')}</span>
+        </button>
+      {/if}
+      <hr class="menu-sep" />
+    {/if}
     <button role="menuitem" aria-keyshortcuts={menuKey('add')?.aria} disabled={!editor.canAddFrame} onclick={() => run(() => editor.addFrameAfterActive())}>
       <Icon name="plus" size={16} /><span>{t('panel.item.add_frame')}</span>{@render key('add')}
     </button>
@@ -2197,42 +2233,6 @@
     <button role="menuitemcheckbox" aria-checked={picking} onclick={() => run(() => (picking = !picking))}>
       <Icon name="expand" size={16} /><span>{t('timeline.pick')}</span>
     </button>
-    {#if editor.mode === 'animate'}
-    <hr class="menu-sep" />
-    {@const kfLayer = menu.layer}
-    {@const kfFrame = menu.frame}
-    {@const hasKf = editor.hasKeyframeAt(kfLayer, kfFrame)}
-    {@const kfEditable = editor.canEditLayerKeyframes(kfLayer)}
-    <button role="menuitem" disabled={!kfEditable} onclick={() => run(() => editor.toggleKeyframeAt(kfLayer, kfFrame))}>
-      <Icon name="diamond" size={16} /><span>{hasKf ? t('keyframes.remove') : t('keyframes.add')}</span>
-    </button>
-    {#if hasKf}
-      {@const curEase = easePresetName(editor.keyframeAt(kfLayer, kfFrame)?.ease)}
-      <button role="menuitem" onclick={() => run(() => editor.copyKeyframeAt(kfLayer, kfFrame))}>
-        <Icon name="copy" size={16} /><span>{t('keyframes.copy')}</span>
-      </button>
-      <div class="kf-ease-menu" role="group" aria-label={t('keyframes.ease')}>
-        {#each ([
-          ['linear', 'keyframes.ease_linear'],
-          ['hold', 'keyframes.ease_hold'],
-          ['ease-in-out', 'keyframes.ease_in_out'],
-        ] as const) as [preset, labelKey] (preset)}
-          <button
-            role="menuitemradio"
-            aria-checked={curEase === preset}
-            class:active={curEase === preset}
-            disabled={!kfEditable}
-            onclick={() => run(() => editor.setKeyframeEaseAt(kfLayer, kfFrame, EASE_PRESETS[preset]))}
-          >{t(labelKey)}</button>
-        {/each}
-      </div>
-    {/if}
-    {#if editor.keyframeClipboard}
-      <button role="menuitem" disabled={!kfEditable} onclick={() => run(() => editor.pasteKeyframeAt(kfLayer, kfFrame))}>
-        <Icon name="paste" size={16} /><span>{t('keyframes.paste')}</span>
-      </button>
-    {/if}
-    {/if}
     {/if}
   </div>
 {/if}
@@ -2474,14 +2474,15 @@
     touch-action: none;
     z-index: 2;
   }
-  /* The hatching past the end, down through the rows. */
-  .end-mark::after {
+  /* Paint the hatch on each row. Extending the sticky header by 100vh
+     created vertical overflow which syncRowScroll copied to the layer list. */
+  .cells::after {
     content: '';
     position: absolute;
-    left: 0;
-    top: 100%;
+    left: var(--film-end);
+    inset-block: 0;
     width: 48px;
-    height: 100vh;
+    z-index: 1;
     background: repeating-linear-gradient(135deg, var(--hairline) 0 2px, transparent 2px 7px);
     pointer-events: none;
   }
@@ -3115,7 +3116,7 @@
   /* --- Keyframe markers on layer rows ------------------------------------ */
   .cells.animate-row {
     box-sizing: content-box;
-    padding: 0 2px 22px;
+    padding: 0 2px 28px;
     align-items: center;
   }
   .cells.animate-row .cell {
@@ -3128,9 +3129,9 @@
     bottom: 0;
     z-index: 4;
   }
-  /* Animate mode: dedicated 22px keyframe track beneath the drawing cells. */
+  /* Animate mode: dedicated 28px keyframe track beneath the drawing cells. */
   .kf-lane.editable {
-    height: 22px;
+    height: 28px;
     border-top: 1px solid var(--hairline-soft);
     background: var(--well);
     pointer-events: auto;
@@ -3147,7 +3148,7 @@
     height: 6px;
     border-radius: 3px;
     transform: translateY(-50%);
-    background: var(--ghost-2);
+    background: var(--accent-wash);
     pointer-events: none;
   }
   .kf-span::after {
@@ -3158,12 +3159,12 @@
     top: 50%;
     height: 1.5px;
     transform: translateY(-50%);
-    background: var(--onion-ink);
+    background: var(--text-2);
     opacity: 0.65;
   }
   .kf-span.hold {
     background: transparent;
-    border-top: 1.5px dashed var(--onion-ink);
+    border-top: 1.5px dashed var(--text-2);
     border-radius: 0;
     height: 0;
     opacity: 0.7;
@@ -3173,7 +3174,7 @@
   }
   .kf-lane.readonly .kf-span {
     height: 1.5px;
-    background: var(--onion-ink);
+    background: var(--text-2);
     opacity: 0.75;
   }
   .kf-lane.readonly .kf-span::after {
@@ -3206,7 +3207,7 @@
   .kf-diamond svg {
     display: block;
     fill: var(--canvas);
-    stroke: var(--onion-ink);
+    stroke: var(--text-2);
     stroke-width: 1.75;
     stroke-linejoin: round;
     transition: fill var(--dur-fast) var(--ease-out), stroke var(--dur-fast) var(--ease-out);
@@ -3216,12 +3217,12 @@
       transform: translate(-50%, -50%) scale(1.18);
     }
     .kf-diamond:hover svg {
-      fill: var(--ghost-2);
+      fill: var(--accent-tint);
     }
   }
   .kf-diamond.now svg {
-    fill: var(--onion-ink);
-    stroke: var(--onion-ink);
+    fill: var(--accent);
+    stroke: var(--accent);
   }
   .kf-diamond.active,
   .kf-diamond.dragging {
@@ -3230,7 +3231,7 @@
   }
   .kf-diamond.active svg,
   .kf-diamond.dragging svg {
-    fill: var(--onion-ink);
+    fill: var(--accent);
     stroke: var(--canvas);
     stroke-width: 1.3;
   }
@@ -3252,7 +3253,7 @@
   .kf-ghost svg {
     display: block;
     fill: var(--canvas);
-    stroke: var(--onion-ink);
+    stroke: var(--accent);
     stroke-width: 1.8;
     stroke-linejoin: round;
   }
@@ -3265,29 +3266,6 @@
     border: 0;
     border-top: 1px solid var(--hairline);
     margin: 0.2rem 0;
-  }
-  .kf-ease-menu {
-    display: flex;
-    gap: 0.2rem;
-    padding: 0.15rem 0.4rem;
-  }
-  .kf-ease-menu button {
-    flex: 1;
-    min-height: 1.75rem;
-    padding: 0.15rem 0.35rem;
-    border: 1px solid var(--edge);
-    border-radius: var(--r-sm);
-    background: var(--canvas);
-    color: var(--text);
-    font: inherit;
-    font-size: 0.75rem;
-    cursor: pointer;
-  }
-  .kf-ease-menu button.active {
-    border-color: var(--accent);
-    background: var(--accent-wash);
-    color: var(--accent-ink);
-    font-weight: 600;
   }
   /* Newly added frames can still appear by tone alone. */
   @media (prefers-reduced-motion: reduce) {

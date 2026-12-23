@@ -20,6 +20,56 @@ Bun.plugin({
 const { EditorState } = await import('./editor-state.svelte');
 
 describe('EditorState: Animate mode and layer keyframes', () => {
+  it('offers the transition just completed at the last key and the outgoing one at an internal key', () => {
+    const editor = new EditorState();
+    editor.setFilmLength(9);
+    editor.setMode('animate');
+    editor.toggleKeyframeAt(0, 0);
+    expect(editor.keyframeTransitionAt(0, 0)).toBeUndefined();
+    editor.toggleKeyframeAt(0, 4);
+    const pair = editor.keyframeTransitionAt(0, 4);
+    expect(pair?.source.f).toBe(0);
+    expect(pair?.end).toBe(4);
+    editor.toggleKeyframeAt(0, 8);
+    expect(editor.keyframeTransitionAt(0, 4)?.end).toBe(8);
+    expect(editor.keyframeTransitionAt(0, 4)?.source.f).toBe(4);
+    expect(editor.keyframeTransitionAt(0, 6)?.source.f).toBe(4);
+  });
+
+  it('changes the whole transition from an in-between frame without inserting an auto-key', () => {
+    const editor = new EditorState();
+    editor.setFilmLength(10);
+    editor.setMode('animate');
+    editor.toggleKeyframeAt();
+    editor.selectFrame(8);
+    editor.setActiveLayerTransform({ x: 800 });
+    editor.selectFrame(4);
+    expect(editor.setKeyframeEaseAt(0, 4, 'hold')).toBe(true);
+    expect(editor.hasKeyframeAt()).toBe(false);
+    expect(editor.layerKeyframeState(0, 7).x).toBe(0);
+    expect(editor.layerKeyframeState(0, 8).x).toBe(800);
+    editor.undo();
+    expect(editor.layerKeyframeState(0, 4).x).toBe(400);
+    editor.redo();
+    expect(editor.keyframeAt(0, 0)?.ease).toBe('hold');
+  });
+
+  it('only assigns easing to existing keys, including the last key for a future transition', () => {
+    const editor = new EditorState();
+    editor.setFilmLength(9);
+    editor.setMode('animate');
+    expect(editor.setKeyframeEaseAt(0, 0, 'hold')).toBe(false);
+    editor.toggleKeyframeAt(0, 2);
+    editor.toggleKeyframeAt(0, 6);
+    editor.autoKey = false;
+    expect(editor.setKeyframeEaseAt(0, 1, 'hold')).toBe(false);
+    expect(editor.setKeyframeEaseAt(0, 7, 'hold')).toBe(false);
+    expect(editor.setKeyframeEaseAt(0, 4, 'hold')).toBe(true);
+    expect(editor.keyframeAt(0, 2)?.ease).toBe('hold');
+    expect(editor.setKeyframeEaseAt(0, 6, EASE_PRESETS['ease-in'])).toBe(true);
+    expect(editor.keyframeAt(0, 6)?.ease).toEqual([420, 0, 1000, 1000]);
+  });
+
   it('toggles between draw and animate mode and resets to draw on replaceDoc', () => {
     const editor = new EditorState();
     expect(editor.mode).toBe('draw');

@@ -65,6 +65,8 @@
     | 'hand'
     | 'transform'
     | 'diamond'
+    | 'motion-curve'
+    | 'add-key'
     | 'link'
     | 'unlink'
     | 'record'
@@ -259,6 +261,8 @@
     save: 'M4 4h12l4 4v12H4zM8 4v5h7V4M8 20v-7h8v7',
     // Keyframe diamond marker.
     diamond: 'M12 4l8 8-8 8-8-8z',
+    'add-key': 'M10 4l8 8-8 8-8-8zM19 2v6m-3-3h6',
+    'motion-curve': 'M3 20C14 20 10 4 21 4M2 19h2v2H2zM20 3h2v2h-2z',
     // Pro Animate inspector & rail icons.
     link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
     unlink: 'M18.84 12.25l1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71M5.16 11.75l-1.72 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71M8 2v3M2 8h3M16 19v3M19 16h3',

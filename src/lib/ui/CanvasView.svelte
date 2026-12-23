@@ -4680,7 +4680,7 @@ import { dragLayerGizmo, hitLayerGizmo, layerGizmoBox, layerGizmoHandles, layerG
   .overlay.layer-overlay .frame,
   .overlay.layer-overlay .handle,
   .overlay.layer-overlay .rotation-origin {
-    stroke: var(--onion-ink);
+    stroke: var(--accent);
   }
   .selection-tint {
     fill: var(--accent-tint);

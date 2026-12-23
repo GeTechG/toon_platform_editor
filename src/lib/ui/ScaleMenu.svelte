@@ -11,7 +11,7 @@
   import Icon from './Icon.svelte';
   import { formatPercent, t } from '../i18n';
 
-  let { editor }: { editor: EditorState } = $props();
+  let { editor, docked = false }: { editor: EditorState; docked?: boolean } = $props();
 
   const percent = $derived(formatPercent(editor.view.zoom));
   // aria-disabled, not disabled: a key disabled under the hand that pressed
@@ -27,7 +27,7 @@
   class:up={editor.scaleMenuVisible}
   role="group"
   aria-label={t('scale.group')}
-  data-drag-handle
+  data-drag-handle={docked ? undefined : ''}
   use:draggable
 >
   <button
@@ -81,6 +81,7 @@
     cursor: move;
     touch-action: none;
   }
+  .scale-menu:not([data-drag-handle]) { cursor: default; }
   .scale-menu.up,
   .scale-menu:focus-within {
     background: var(--paper);

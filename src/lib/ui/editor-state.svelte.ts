@@ -2987,25 +2987,23 @@ export class EditorState {
     return true;
   }
 
+  /** At the last key, offer the movement the artist just finished. */
+  keyframeTransitionAt(layerIndex = this.activeLayer, frameIndex = this.activeFrame) {
+    const keys = this.doc.layers[layerIndex]?.keyframes;
+    if (!keys || keys.length < 2 || frameIndex < keys[0].f) return;
+    const last = keys.length - 1;
+    const end = frameIndex === keys[last].f ? last : keys.findIndex((key) => key.f > frameIndex);
+    if (end > 0) return { source: keys[end - 1], end: keys[end].f };
+  }
+
   setKeyframeEaseAt(layerIndex: number, frameIndex: number, ease: KeyframeEase | undefined): boolean {
     if (!this.canEditLayerKeyframes(layerIndex, true)) return false;
-    const layer = this.doc.layers[layerIndex];
-    if (hasKeyframe(layer, frameIndex)) {
-      this.#writeLook((doc) => {
-        setKeyframeEase(doc.layers[layerIndex], frameIndex, ease);
-      });
-      return true;
-    }
-    const targetTick = this.#targetKeyframeTick(layerIndex, frameIndex);
-    if (hasKeyframe(layer, targetTick)) {
-      this.#writeLook((doc) => {
-        setKeyframeEase(doc.layers[layerIndex], targetTick, ease);
-      });
-      return true;
-    }
-    const ev = evaluateLayerKeyframes(layer, targetTick);
+    // An explicit key may prepare a future transition. Between keys, edit
+    // the outgoing easing of the previous key regardless of auto-key.
+    const source = this.keyframeAt(layerIndex, frameIndex) ?? this.keyframeTransitionAt(layerIndex, frameIndex)?.source;
+    if (!source) return false;
     this.#writeLook((doc) => {
-      setLayerKeyframe(doc.layers[layerIndex], keyframeFromEvaluated(targetTick, ev, ease));
+      setKeyframeEase(doc.layers[layerIndex], source.f, ease);
     });
     return true;
   }
